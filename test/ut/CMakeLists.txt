@@ -218,6 +218,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND SKITY_MTL_BACKEND)
       PROPERTIES COMPILE_FLAGS "-fobjc-arc")
   set_source_files_properties(render/hw/transformed_text_test.mm
       PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+  target_sources(skity_unit_test PRIVATE render/hw/text_atlas_sampling_test.mm)
+  set_source_files_properties(render/hw/text_atlas_sampling_test.mm
+      PROPERTIES COMPILE_FLAGS "-fobjc-arc")
   target_link_libraries(skity_unit_test PRIVATE "-framework Metal")
 endif()
 
