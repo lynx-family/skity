@@ -18,6 +18,16 @@
 
 namespace skity {
 
+// Largest device coordinate magnitude the software raster represents without
+// wrapping. SWEdge::SetLine and SWQuadEdge::SetQuad truncate a scalar times
+// 2^8 and shift it left by 10 bits into 32-bit fixed point, so any magnitude
+// below 8192 fits. The limit is the largest whole pixel below that, because
+// clipped edges are pinned to whole-pixel scan bounds.
+constexpr float kFixedPointSafeLimit = 8191.f;
+constexpr Rect kFixedPointSafeBounds =
+    Rect::MakeLTRB(-kFixedPointSafeLimit, -kFixedPointSafeLimit,
+                   kFixedPointSafeLimit, kFixedPointSafeLimit);
+
 void WalkEdges(SWEdge* prev_head, SWEdge* next_tail,
                Path::PathFillType fill_type, CoverageRowBuffer* buffer,
                int start_y, int stop_y, SWFixed left_clip, SWFixed right_clip);
