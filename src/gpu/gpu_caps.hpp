@@ -21,6 +21,11 @@ struct GPUCaps {
   // purely through pipeline blend state, so their native-blend fragment shader
   // is identical to the plain one and must NOT occupy a separate cache slot.
   bool native_blend_shader_variant = false;
+  // A buffer can be larger than the range exposed by one storage binding.
+  uint32_t max_buffer_size = 0;
+  uint32_t max_storage_buffer_binding_size = 0;
+  bool supports_vertex_storage_buffer = false;
+  bool supports_fragment_storage_buffer = false;
 };
 
 // Features a shader function may request at CreateShaderFunction time.
