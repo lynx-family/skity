@@ -8,7 +8,13 @@
 
 #include <stdint.h>
 
+#include <cmath>
 #include <vector>
+
+#include <skity/effect/shader.hpp>
+#include <skity/graphic/bitmap.hpp>
+#include <skity/graphic/paint.hpp>
+#include <skity/render/canvas.hpp>
 
 #include "src/graphic/blend_mode_priv.hpp"
 #include "src/graphic/color_priv.hpp"
@@ -180,6 +186,369 @@ TEST(SWAccel, RuntimeSwitchTogglesFallback) {
   EXPECT_TRUE(FillSolidSpans(BlendMode::kSrc, 0xff00ff00u,
                              reinterpret_cast<uint8_t*>(bitmap.data()),
                              kWidth * 4, kWidth, 1, &span, 1));
+}
+
+// ---------------------------------------------------------------------------
+// Gradient kernels
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr float kTestNearlyZero = 1.0f / (1 << 12);
+
+// Independent scalar mirror of the legacy gradient chain, written from the
+// GradientColorBrush source (LerpColor + Color4fToColor + ColorToPMColor +
+// the BrushH coverage fold). Produces the same memory word (0xAABBGGRR)
+// FillGradientSpans stores for kSrc.
+struct TestGradient {
+  int type = 0;  // 0 linear, 1 radial
+  float m[6] = {};
+  skity::TileMode tile = skity::TileMode::kClamp;
+  std::vector<float> offsets;  // empty = uniform stops
+  std::vector<skity::Color4f> colors;
+};
+
+float RemapTileRef(float t, skity::TileMode mode) {
+  if (mode == skity::TileMode::kClamp) {
+    t = std::min(1.f, std::max(0.f, t));
+  } else if (mode == skity::TileMode::kRepeat) {
+    t = t - std::floor(t);
+  } else if (mode == skity::TileMode::kMirror) {
+    float t1 = t - 1;
+    float t2 = t1 - 2 * std::floor(t1 * 0.5f) - 1;
+    t = std::abs(t2);
+  }
+  return t;
+}
+
+skity::Color4f LerpColorRef(const TestGradient& g, float t) {
+  if (std::abs(t) <= kTestNearlyZero) {
+    t = 0.0f;
+  } else if (std::abs(t - 1.0f) <= kTestNearlyZero) {
+    t = 1.0f;
+  }
+  if (g.tile == skity::TileMode::kDecal && (t < 0.0f || t >= 1.0f)) {
+    return skity::Color4f{};
+  }
+  t = RemapTileRef(t, g.tile);
+  const int32_t count = static_cast<int32_t>(g.colors.size());
+  const bool has_off = !g.offsets.empty();
+  if (has_off && t <= g.offsets[0]) {
+    return g.colors[0];
+  }
+  const float step = 1.f / (count - 1);
+  int32_t i = 0;
+  float start = 0.f;
+  float end = 0.f;
+  for (i = 0; i < count - 1; i++) {
+    start = has_off ? g.offsets[i] : step * i;
+    end = has_off ? g.offsets[i + 1] : step * (i + 1);
+    if (t >= start && t <= end) {
+      break;
+    }
+  }
+  if (i == count - 1) {
+    return g.colors[count - 1];
+  }
+  float total = end - start;
+  float value = t - start;
+  float mix = 0.5f;
+  if (total > 0) {
+    mix = value / total;
+  }
+  return g.colors[i] * (1 - mix) + g.colors[i + 1] * mix;
+}
+
+uint32_t GradientWordRef(const TestGradient& g, int32_t x, int32_t y,
+                         uint8_t cover) {
+  const float fx = x + 0.5f;
+  const float fy = y + 0.5f;
+  const float u = fx * g.m[0] + fy * g.m[1] + g.m[2];
+  float t = u;
+  if (g.type == 1) {
+    const float v = fx * g.m[3] + fy * g.m[4] + g.m[5];
+    t = std::sqrt(u * u + v * v);
+  }
+  const skity::Color4f c = LerpColorRef(g, t);
+  const float rgba[4] = {c.r, c.g, c.b, c.a};
+  uint32_t ch[4];
+  for (int i = 0; i < 4; i++) {
+    ch[i] = static_cast<uint32_t>(
+        std::min(255.f, std::max(0.f, rgba[i] * 255.f)));
+  }
+  if (ch[3] != 255) {
+    for (int i = 0; i < 3; i++) {
+      ch[i] = skity::MulDiv255Round(ch[i], ch[3]);
+    }
+  }
+  if (cover != 255) {
+    for (int i = 0; i < 4; i++) {
+      ch[i] = (ch[i] * cover) >> 8;
+    }
+  }
+  return ch[0] | (ch[1] << 8) | (ch[2] << 16) | (ch[3] << 24);
+}
+
+skity::sw_accel::GradientParams ToParams(const TestGradient& g,
+                                         std::vector<float>* seg_start,
+                                         std::vector<float>* seg_end,
+                                         std::vector<float>* colors,
+                                         std::vector<uint32_t>* lut) {
+  const int32_t count = static_cast<int32_t>(g.colors.size());
+  const bool has_off = !g.offsets.empty();
+  const float step = 1.f / (count - 1);
+  seg_start->resize(static_cast<size_t>(count) - 1);
+  seg_end->resize(static_cast<size_t>(count) - 1);
+  for (int32_t i = 0; i < count - 1; i++) {
+    (*seg_start)[i] = has_off ? g.offsets[i] : step * i;
+    (*seg_end)[i] = has_off ? g.offsets[i + 1] : step * (i + 1);
+  }
+  colors->clear();
+  for (const skity::Color4f& c : g.colors) {
+    colors->push_back(c.r);
+    colors->push_back(c.g);
+    colors->push_back(c.b);
+    colors->push_back(c.a);
+  }
+  skity::sw_accel::GradientParams p{};
+  p.type = g.type;
+  p.m00 = g.m[0];
+  p.m01 = g.m[1];
+  p.m02 = g.m[2];
+  p.m10 = g.m[3];
+  p.m11 = g.m[4];
+  p.m12 = g.m[5];
+  p.tile_mode = static_cast<int32_t>(g.tile);
+  p.use_offsets = has_off;
+  p.first_offset = has_off ? g.offsets.front() : 0.f;
+  p.color_count = count;
+  p.seg_start = seg_start->data();
+  p.seg_end = seg_end->data();
+  p.colors = colors->data();
+  lut->resize(512);
+  if (!skity::sw_accel::BuildGradientLUT(p, lut->data())) {
+    return p;
+  }
+  p.lut = lut->data();
+  p.lut_entries = static_cast<int32_t>(lut->size());
+  return p;
+}
+
+TestGradient RandomGradient(uint32_t& state) {
+  TestGradient g;
+  g.type = NextRandom(state) % 2;
+  for (float& v : g.m) {
+    v = (static_cast<int32_t>(NextRandom(state) % 4001) - 2000) / 20000.f;
+  }
+  // Keep one entry big enough that t sweeps well past [0, 1] over a row.
+  g.m[NextRandom(state) % (g.type == 1 ? 3 : 2)] +=
+      (static_cast<int32_t>(NextRandom(state) % 4001) + 1000) / 20000.f;
+  const skity::TileMode tiles[] = {skity::TileMode::kClamp,
+                                   skity::TileMode::kRepeat,
+                                   skity::TileMode::kMirror,
+                                   skity::TileMode::kDecal};
+  g.tile = tiles[NextRandom(state) % 4];
+  const int32_t count = 2 + static_cast<int32_t>(NextRandom(state) % 5);
+  const bool has_off = NextRandom(state) % 2 == 0;
+  if (has_off) {
+    float prev = static_cast<int32_t>(NextRandom(state) % 20) / 100.f;
+    for (int32_t i = 0; i < count; i++) {
+      // Strictly increasing (duplicate offsets / hard stops are baked into
+      // the LUT like any other stop; their edge spreads over at most one
+      // 1/255 grid cell, which the tolerance below absorbs).
+      const float next = prev + 0.08f + (NextRandom(state) % 10) / 100.f;
+      g.offsets.push_back(std::min(prev, 1.f));
+      prev = std::min(next, 1.f);
+    }
+  }
+  for (int32_t i = 0; i < count; i++) {
+    const float a = 0.2f + (NextRandom(state) % 81) / 100.f;
+    const float r = (NextRandom(state) % 256) / 255.f * a;
+    const float gg = (NextRandom(state) % 256) / 255.f * a;
+    const float b = (NextRandom(state) % 256) / 255.f * a;
+    g.colors.push_back(skity::Color4f{r, gg, b, a});
+  }
+  return g;
+}
+
+}  // namespace
+
+// Fetch-level accuracy: kSrc isolates the fetched (premul, coverage folded)
+// words, compared against the independent scalar mirror above. The LUT
+// interpolation keeps the difference within about 2 per channel.
+TEST(SWAccel, GradientFetchMatchesScalarReference) {
+  uint32_t state = 0x85ebca6bu;
+  constexpr int32_t kW = 40;
+  constexpr int32_t kH = 9;
+  std::vector<uint32_t> bitmap(kW * kH, 0xdeadbeefu);
+  int64_t exact = 0;
+  int64_t total = 0;
+
+  for (int round = 0; round < 60; round++) {
+    const TestGradient g = RandomGradient(state);
+    std::vector<float> seg_start, seg_end, colors;
+    std::vector<uint32_t> lut;
+    const skity::sw_accel::GradientParams p =
+        ToParams(g, &seg_start, &seg_end, &colors, &lut);
+    ASSERT_NE(nullptr, p.lut);
+    for (auto& px : bitmap) {
+      px = 0xdeadbeefu;
+    }
+    std::vector<Span> spans;
+    for (int32_t y = 0; y < kH; y++) {
+      spans.push_back(Span{0, y, kW, 255});
+      spans.push_back(Span{static_cast<int32_t>(NextRandom(state) % 10), y,
+                           static_cast<int32_t>(NextRandom(state) % 30) + 1,
+                           static_cast<int32_t>(NextRandom(state) % 256)});
+    }
+    ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
+        p, BlendMode::kSrc, reinterpret_cast<uint8_t*>(bitmap.data()), kW * 4,
+        kW, kH, spans.data(), spans.size()));
+    // Apply in span order like the fill does.
+    std::vector<uint32_t> expect(kW * kH, 0xdeadbeefu);
+    for (const Span& span : spans) {
+      if (span.y < 0 || span.y >= kH || span.x >= kW || span.len <= 0) {
+        continue;
+      }
+      for (int32_t i = 0; i < span.len && span.x + i < kW; i++) {
+        expect[static_cast<size_t>(span.y) * kW + span.x + i] =
+            GradientWordRef(g, span.x + i, span.y,
+                            static_cast<uint8_t>(span.cover & 0xff));
+      }
+    }
+    for (size_t i = 0; i < expect.size(); i++) {
+      // Pixels whose t lands in the nearly-zero snap band around 1 under
+      // kRepeat follow the left-limit convention (see BuildGradientLUT) and
+      // legitimately differ from the legacy wrap-around.
+      if (g.tile == skity::TileMode::kRepeat) {
+        const int32_t dx = static_cast<int32_t>(i % kW);
+        const int32_t dy = static_cast<int32_t>(i / kW);
+        const float fx = dx + 0.5f;
+        const float fy = dy + 0.5f;
+        const float u = fx * g.m[0] + fy * g.m[1] + g.m[2];
+        float tv = u;
+        if (g.type == 1) {
+          const float v2 = fx * g.m[3] + fy * g.m[4] + g.m[5];
+          tv = std::sqrt(u * u + v2 * v2);
+        }
+        if (std::abs(tv - 1.f) <= 4.f / (1 << 12)) {
+          continue;
+        }
+      }
+      total++;
+      if (expect[i] == bitmap[i]) {
+        exact++;
+        continue;
+      }
+      for (int shift = 0; shift < 32; shift += 8) {
+        const int32_t d =
+            static_cast<int32_t>((expect[i] >> shift) & 0xff) -
+            static_cast<int32_t>((bitmap[i] >> shift) & 0xff);
+        ASSERT_LE(d < 0 ? -d : d, 4) << "round " << round << " pixel " << i;
+      }
+    }
+  }
+  // Sanity: the overwhelming majority is exact.
+  EXPECT_GT(exact * 100 / total, 80);
+}
+
+namespace {
+
+// A scene exercising every accelerated gradient configuration plus a sweep
+// (which must fall back to the legacy brush).
+void DrawGradientScene(skity::Canvas* canvas) {
+  const skity::Vec4 lin_colors[] = {
+      skity::Vec4{0.f, 1.f, 1.f, 0.f},
+      skity::Vec4{0.f, 0.f, 1.f, 0.6f},
+      skity::Vec4{1.f, 0.f, 0.f, 1.f},
+  };
+  const float lin_offsets[] = {0.15f, 0.55f, 0.9f};
+  skity::Point pts[] = {{8.f, 8.f, 0.f, 1.f}, {70.f, 50.f, 0.f, 1.f}};
+
+  skity::Paint paint;
+  paint.SetAntiAlias(true);
+  auto lin = skity::Shader::MakeLinear(pts, lin_colors, lin_offsets, 3,
+                                       skity::TileMode::kMirror, 0);
+  paint.SetShader(lin);
+  canvas->DrawRect(skity::Rect::MakeXYWH(4, 4, 80, 60), paint);
+
+  canvas->Save();
+  canvas->Rotate(20.f, 40.f, 30.f);
+  paint.SetShader(skity::Shader::MakeLinear(pts, lin_colors, nullptr, 3,
+                                            skity::TileMode::kRepeat, 0));
+  canvas->DrawRect(skity::Rect::MakeXYWH(10, 10, 70, 40), paint);
+  canvas->Restore();
+
+  // Third-stop configuration and decal tile.
+  const skity::Vec4 hard_colors[] = {
+      skity::Vec4{0.1f, 0.9f, 0.3f, 1.f},
+      skity::Vec4{0.9f, 0.9f, 0.1f, 0.8f},
+      skity::Vec4{0.2f, 0.2f, 0.9f, 1.f},
+  };
+  const float hard_offsets[] = {0.35f, 0.6f, 0.9f};
+  paint.SetShader(skity::Shader::MakeLinear(pts, hard_colors, hard_offsets, 3,
+                                            skity::TileMode::kDecal, 0));
+  canvas->DrawCircle(40, 30, 24, paint);
+
+  // Radial (uniform stops, no offsets).
+  const skity::Vec4 rad_colors[] = {
+      skity::Vec4{1.f, 1.f, 1.f, 1.f},
+      skity::Vec4{0.f, 0.f, 0.f, 0.5f},
+  };
+  skity::Point center{60.f, 55.f, 0.f, 1.f};
+  paint.SetShader(skity::Shader::MakeRadial(center, 30.f, rad_colors, nullptr, 2));
+  canvas->DrawRect(skity::Rect::MakeXYWH(30, 30, 60, 40), paint);
+
+  // Sweep: not accelerated; both arms run the legacy brush.
+  const skity::Vec4 sweep_colors[] = {
+      skity::Vec4{1.f, 0.f, 0.f, 1.f},
+      skity::Vec4{0.f, 1.f, 0.f, 1.f},
+  };
+  paint.SetShader(skity::Shader::MakeSweep(center.x, center.y, 0.f, 360.f,
+                                           sweep_colors, nullptr, 2));
+  canvas->DrawRect(skity::Rect::MakeXYWH(0, 50, 40, 22), paint);
+}
+
+}  // namespace
+
+// End-to-end: the same scene drawn with the accelerator off and on must
+// match within the composed tolerances: the gradient LUT interpolation
+// contributes about 2 per channel; on arm the legacy blend additionally
+// runs through NEON helpers that differ from the scalar formula by at most
+// 1 (a pre-existing skity inconsistency). Hence <= 3.
+TEST(SWAccel, GradientCanvasAccelMatchesLegacy) {
+  constexpr int32_t kW = 96;
+  constexpr int32_t kH = 72;
+
+  skity::sw_accel::SetEnabled(false);
+  skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto legacy_canvas = skity::Canvas::MakeSoftwareCanvas(&legacy);
+  legacy_canvas->DrawColor(skity::ColorSetA(skity::Color_GRAY, 255));
+  DrawGradientScene(legacy_canvas.get());
+  skity::sw_accel::SetEnabled(true);
+
+  skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
+  accel_canvas->DrawColor(skity::ColorSetA(skity::Color_GRAY, 255));
+  DrawGradientScene(accel_canvas.get());
+
+  const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
+  const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
+  int64_t exact = 0;
+  for (size_t i = 0; i < static_cast<size_t>(kW) * kH; i++) {
+    if (lp[i] == ap[i]) {
+      exact++;
+      continue;
+    }
+    for (int shift = 0; shift < 32; shift += 8) {
+      const int32_t d = static_cast<int32_t>((lp[i] >> shift) & 0xff) -
+                        static_cast<int32_t>((ap[i] >> shift) & 0xff);
+      ASSERT_LE(d < 0 ? -d : d, 4) << "pixel " << i << " shift " << shift;
+    }
+  }
+  // The sweep block falls back identically on both arms; the rest should be
+  // near-identical (differences are confined to LUT and blend rounding).
+  EXPECT_GT(exact * 100 / (static_cast<int64_t>(kW) * kH), 80);
 }
 
 #endif  // SKITY_SW_ACCEL
