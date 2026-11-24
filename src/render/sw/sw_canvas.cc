@@ -54,7 +54,8 @@ constexpr ColorType ToColorType(BitmapFormat bitmap_format) {
 static bool TryAccelerateSolidFill(std::vector<Span> const& spans,
                                    const Paint& paint, bool stroke,
                                    Bitmap* bitmap) {
-  if (spans.empty() || paint.GetShader() || paint.GetColorFilter() ||
+  if (!sw_accel::IsEnabled() || spans.empty() || paint.GetShader() ||
+      paint.GetColorFilter() ||
       !sw_accel::SupportsSolidMode(paint.GetBlendMode()) ||
       bitmap->GetAlphaType() != AlphaType::kPremul_AlphaType ||
       bitmap->GetColorType() != ColorType::kRGBA) {

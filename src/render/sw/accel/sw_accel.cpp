@@ -12,7 +12,6 @@
 
 #include <hwy/foreach_target.h>
 
-#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -205,7 +204,6 @@ float ReferenceGradientT(const GradientParams& p, int32_t x, int32_t y) {
 
 std::once_flag g_validate_once;
 bool g_available = false;
-std::atomic<bool> g_runtime_enabled{true};
 
 void ValidateGradients();
 
@@ -391,16 +389,12 @@ bool SupportsSolidMode(BlendMode mode) {
   return mode <= BlendMode::kLastCoeffMode;
 }
 
-void SetEnabled(bool enabled) {
-  g_runtime_enabled.store(enabled, std::memory_order_relaxed);
-}
-
-bool IsEnabled() { return g_runtime_enabled.load(std::memory_order_relaxed); }
-
 bool FillSolidSpans(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
                     size_t row_bytes, int32_t width, int32_t height,
                     const Span* spans, size_t span_count) {
-  if (!IsEnabled() || !Available()) {
+  // Callers gate on IsEnabled() (the runtime switch lives in the skity
+  // target, not this archive); only the Validate fuse is checked here.
+  if (!Available()) {
     return false;
   }
   RunKernelFn kernel = SelectRunKernel(mode);
@@ -557,7 +551,8 @@ const uint32_t* AcquireGradientLUT(const GradientParams& params) {
 bool FillGradientSpans(const GradientParams& params, BlendMode mode,
                        uint8_t* dst_base, size_t row_bytes, int32_t width,
                        int32_t height, const Span* spans, size_t span_count) {
-  if (!IsEnabled() || !Available()) {
+  // Same contract as FillSolidSpans: the caller checked IsEnabled().
+  if (!Available()) {
     return false;
   }
   GradientKernelFn kernel = SelectGradientKernel(params, mode);
