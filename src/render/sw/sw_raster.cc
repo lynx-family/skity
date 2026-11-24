@@ -164,8 +164,13 @@ static void blit_single_alpha(CoverageRowBuffer* buffer, int y, int x,
 
 static void blit_two_alphas(CoverageRowBuffer* buffer, int y, int x, Alpha a1,
                             Alpha a2, Alpha fullAlpha) {
-  a1 = scale_partial_alpha(a1, fullAlpha);
-  a2 = scale_partial_alpha(a2, fullAlpha);
+  // The raw a1/a2 are already expressed per sub-scanline slice by the
+  // caller's geometry, and the legacy accumulator received them unscaled on
+  // both paths (the direct path is unscaled too; scale_partial_alpha would
+  // be a no-op there). Scaling them for the accumulated path halved the
+  // coverage of diagonal stroke edges - the ClipPathDifference golden
+  // regression - so they pass through untouched, exactly like the legacy
+  // SpanBuilder sink.
   if (fullAlpha == 0xFF) {
     buffer->AddDirectRun(x, y, 1, a1);
     buffer->AddDirectRun(x + 1, y, 1, a2);
