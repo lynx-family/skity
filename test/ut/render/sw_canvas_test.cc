@@ -161,9 +161,11 @@ TEST(SWCanvas, ImageFilterMovesAndTintsTextBlob) {
     Bitmap expected(48, 40, kPremul_AlphaType);
     Bitmap actual(48, 40, kPremul_AlphaType);
     Paint paint;
-    paint.SetColor(Color_BLUE);
-    draw(expected, 12, 27, paint);
+    // Both draws share the text color: glyph masks are contrast-tuned for
+    // the foreground color on Windows, so a differently colored reference
+    // would disagree by a few LSB on anti-aliased edges.
     paint.SetColor(Color_RED);
+    draw(expected, 12, 27, paint);
     paint.SetImageFilter(filter);
     draw(actual, 4, 24, paint);
     for (uint32_t y = 0; y < actual.Height(); ++y) {
