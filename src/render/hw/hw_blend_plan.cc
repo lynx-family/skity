@@ -165,6 +165,11 @@ std::optional<HWBlendPlan> ResolveCoveragePlan(
                       GPUBlendFactor::kOneMinusSrc, GPUBlendOperation::kAdd,
                       DstReadStrategy::kNonRequired);
     case BlendMode::kPlus:
+      // shortcut: Rely on UNORM saturation until float targets need clamping.
+      return MakePlan(blend_mode, HWBlendOutput::kSourceTimesCoverage,
+                      HWBlendOutput::kNone, GPUBlendFactor::kOne,
+                      GPUBlendFactor::kOne, GPUBlendOperation::kAdd,
+                      DstReadStrategy::kNonRequired);
     default:
       break;
   }
