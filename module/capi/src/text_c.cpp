@@ -174,10 +174,13 @@ skity_typeface skity_typeface_make_from_data(skity_data data) {
 }
 
 /*
- * skity_typeface_make_from_ct_font / _without_cache (skity_text_ct.h).
- * CTFontRef is a plain CoreFoundation C type, so the typed entry points need
- * no Objective-C++ glue and forward straight to skity::TypefaceCT, which
- * retains the font unconditionally — NULL is rejected here.
+ * skity_typeface_make_from_ct_font / _without_cache and the reverse
+ * skity_typeface_get_ct_font (skity_text_ct.h). CTFontRef is a plain
+ * CoreFoundation C type, so the typed entry points need no Objective-C++
+ * glue and forward straight to skity::TypefaceCT, which retains the font
+ * unconditionally — NULL is rejected here. The reverse direction returns the
+ * typeface's own font as a borrowed (unretained) reference, so the handle
+ * must outlive its use.
  */
 #if defined(SKITY_CT_FONT)
 skity_typeface skity_typeface_make_from_ct_font(CTFontRef ct_font) {
@@ -196,6 +199,13 @@ skity_typeface skity_typeface_make_from_ct_font_without_cache(
   return skity::capi::alloc_handle<skity_typeface_s>(
       SKITY_OBJECT_TYPE_TYPEFACE, SKITY_HANDLE_OWNING, std::move(sp));
 }
+
+CTFontRef skity_typeface_get_ct_font(skity_typeface typeface) {
+  auto tf = skity::capi::get_impl<skity_typeface_s, skity::Typeface>(
+      typeface, SKITY_OBJECT_TYPE_TYPEFACE);
+  if (tf == nullptr) return nullptr;
+  return skity::TypefaceCT::CTFontFromTypeface(tf);
+}
 #else
 // Portable NULL stubs. The public declaration is left out of this
 // configuration — skity_text_ct.h pulls in <CoreText/CoreText.h>, which only
@@ -209,6 +219,11 @@ SKITY_C_API skity_typeface skity_typeface_make_from_ct_font(void* ct_font) {
 SKITY_C_API skity_typeface
 skity_typeface_make_from_ct_font_without_cache(void* ct_font) {
   (void)ct_font;
+  return nullptr;
+}
+
+SKITY_C_API void* skity_typeface_get_ct_font(skity_typeface typeface) {
+  (void)typeface;
   return nullptr;
 }
 #endif

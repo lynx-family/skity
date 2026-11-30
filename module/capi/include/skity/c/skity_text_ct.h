@@ -68,6 +68,22 @@ SKITY_C_API skity_typeface skity_typeface_make_from_ct_font(CTFontRef ct_font);
 SKITY_C_API skity_typeface
 skity_typeface_make_from_ct_font_without_cache(CTFontRef ct_font);
 
+/**
+ * @brief Return the CoreText font backing this typeface.
+ *
+ * Mirrors skity::TypefaceCT::CTFontFromTypeface — in a CoreText build every
+ * skity typeface wraps exactly one CTFont. The returned reference is
+ * borrowed: no retain is taken, so it stays valid only as long as the
+ * typeface is alive (through this handle or any font / paint / text blob
+ * holding it). CFRetain it before storing it beyond that, and never release
+ * it without retaining first — it is the typeface's own reference.
+ *
+ * @param typeface  the typeface to unwrap
+ * @return the borrowed CTFontRef, or NULL on an invalid handle or a skity
+ *         build without the CoreText font backend (SKITY_CT_FONT=OFF)
+ */
+SKITY_C_API CTFontRef skity_typeface_get_ct_font(skity_typeface typeface);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

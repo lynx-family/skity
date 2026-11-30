@@ -9,5 +9,6 @@ int skity_test_text_ct_c_smoke(void) {
      forwards to retains the font unconditionally and would crash instead. */
   if (skity_typeface_make_from_ct_font(NULL) != NULL) return 1;
   if (skity_typeface_make_from_ct_font_without_cache(NULL) != NULL) return 2;
+  if (skity_typeface_get_ct_font(NULL) != NULL) return 3;
   return 0;
 }
