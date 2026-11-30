@@ -250,6 +250,8 @@ TEST(HWBlendPlan, ResolvesCoverageFixedFunctionFormulas) {
       {BlendMode::kScreen, HWBlendOutput::kSourceTimesCoverage,
        GPUBlendFactor::kOne, GPUBlendFactor::kOneMinusSrc,
        GPUBlendOperation::kAdd},
+      {BlendMode::kPlus, HWBlendOutput::kSourceTimesCoverage,
+       GPUBlendFactor::kOne, GPUBlendFactor::kOne, GPUBlendOperation::kAdd},
   };
 
   for (const auto& test : kCases) {
@@ -408,22 +410,16 @@ TEST(HWBlendPlan, LegacyCoverageFallbackFoldsRegularSourceOutput) {
                 GPUBlendFactor::kOne, GPUBlendFactor::kZero);
 }
 
-TEST(HWBlendPlan, PlusWithCoverageAlwaysUsesProgrammableBlending) {
+TEST(HWBlendPlan, PlusWithCoverageSkipsAvailableDstRead) {
   GPUCaps caps = {};
   caps.supports_dual_source_blending = true;
   caps.supports_framebuffer_fetch = true;
   auto plus = Resolve(BlendMode::kPlus, /*has_fragment_mask=*/true,
                       /*source_is_opaque=*/true, caps,
                       /*supports_texture_copy=*/true);
-  EXPECT_EQ(plus.dst_read_strategy, DstReadStrategy::kFramebufferFetch);
-  EXPECT_EQ(plus.formula.primary_output, HWBlendOutput::kSource);
-
-  caps.supports_framebuffer_fetch = false;
-  auto unsupported =
-      skity::ResolveHWBlendPlan(BlendMode::kPlus, /*has_fragment_mask=*/true,
-                                /*source_is_opaque=*/true, caps,
-                                /*supports_texture_copy_dst_read=*/false);
-  EXPECT_FALSE(unsupported.has_value());
+  EXPECT_EQ(plus.dst_read_strategy, DstReadStrategy::kNonRequired);
+  ExpectFormula(plus, HWBlendOutput::kSourceTimesCoverage, GPUBlendFactor::kOne,
+                GPUBlendFactor::kOne);
 }
 
 TEST(HWBlendPlan, FragmentMaskDoesNotUseNativeAdvancedBlend) {
