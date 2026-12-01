@@ -49,6 +49,8 @@ class GPURenderPipelineGL : public GPURenderPipeline {
 
   GLuint GetProgramId() const { return program_->GetProgram(); }
 
+  bool UsesFramebufferFetch() const;
+
   std::shared_ptr<GLProgram> GetProgram() const { return program_; }
 
   bool IsValid() const override {

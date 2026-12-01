@@ -104,4 +104,10 @@ GPURenderPipelineGL::GPURenderPipelineGL(
     const skity::GPURenderPipelineDescriptor& desc)
     : GPURenderPipeline(desc), program_(std::move(program)) {}
 
+bool GPURenderPipelineGL::UsesFramebufferFetch() const {
+  return static_cast<const GPUShaderFunctionGL*>(
+             GetDescriptor().fragment_function.get())
+      ->UsesFramebufferFetch();
+}
+
 }  // namespace skity

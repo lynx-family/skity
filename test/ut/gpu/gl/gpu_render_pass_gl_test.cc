@@ -204,6 +204,79 @@ TEST_F(GPURenderPassGLTest, InvalidatesDiscardedDepthStencilBeforeUnbinding) {
   EXPECT_EQ(bound_fbo, 0u);
 }
 
+TEST_P(GPURenderPassGLTest, FlushesEvery128FramebufferFetchDrawsOnAdreno7xx) {
+  const bool adreno_7xx = GetParam();
+  if (adreno_7xx) {
+    gl_.fGetString = [](GLenum name) {
+      const char* value = name == GL_VENDOR     ? "Qualcomm"
+                          : name == GL_RENDERER ? "Adreno (TM) 710"
+                                                : "OpenGL ES 3.2";
+      return reinterpret_cast<const GLubyte*>(value);
+    };
+  }
+  static std::vector<size_t> flushes;
+  flushes.clear();
+  gl_.fFlush = [] { flushes.push_back(draws_.size()); };
+  gl_.fCreateShader = [](GLenum) -> GLuint { return 1; };
+  gl_.fShaderSource = [](GLuint, GLsizei, const GLchar* const*, const GLint*) {
+  };
+  gl_.fCompileShader = gl_.fDeleteShader = [](GLuint) {};
+  gl_.fGetShaderiv = [](GLuint, GLenum, GLint* value) { *value = GL_TRUE; };
+  gl_.ext_shader_framebuffer_fetch = true;
+
+  GPUDeviceGL device;
+  GPUShaderSourceWGX source;
+  source.module = device.CreateShaderModule({{}, R"(
+    @fragment fn plain() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+    @fragment fn fetch(@color(0) dst: vec4<f32>) -> @location(0) vec4<f32> {
+      return dst;
+    })"});
+  GPUShaderFunctionDescriptor shader;
+  shader.stage = GPUShaderStage::kFragment;
+  shader.source_type = GPUShaderSourceType::kWGX;
+  shader.shader_source = &source;
+  std::vector<GPUVertexBufferLayout> layouts;
+  GPURenderPipelineDescriptor desc;
+  desc.vertex_function = std::make_shared<TestShaderFunction>();
+  desc.buffers = &layouts;
+  source.entry_point = "plain";
+  desc.fragment_function = device.CreateShaderFunction(shader);
+  ASSERT_TRUE(desc.fragment_function);
+  GPURenderPipelineGL plain_pipeline(std::make_shared<GLProgram>(1, true),
+                                     desc);
+  source.entry_point = "fetch";
+  shader.features.framebuffer_fetch = true;
+  desc.fragment_function = device.CreateShaderFunction(shader);
+  ASSERT_TRUE(desc.fragment_function);
+  GPURenderPipelineGL fetch_pipeline(std::make_shared<GLProgram>(2, true),
+                                     desc);
+
+  auto buffer = device.CreateBuffer({});
+  Command plain{}, fetch{}, instanced{}, skipped{};
+  for (Command* command : {&plain, &fetch, &instanced, &skipped}) {
+    command->pipeline = &fetch_pipeline;
+    command->vertex_buffer.buffer = command->index_buffer.buffer = buffer.get();
+    command->index_count = 3;
+  }
+  plain.pipeline = &plain_pipeline;
+  instanced.instance_buffer.buffer = buffer.get();
+  instanced.instance_count = 4;
+  GPURenderPassGL pass({}, 0, &device);
+  pass.AddCommand(&skipped);
+  skipped.index_count = 0;
+  // Each group issues three draws, two of which fetch the framebuffer.
+  for (int i = 0; i < 129; ++i) {
+    pass.AddCommand(&plain);
+    pass.AddCommand(&fetch);
+    pass.AddCommand(&instanced);
+  }
+  pass.EncodeCommands(std::nullopt, std::nullopt);
+  EXPECT_EQ(draws_.size(), 387u);
+  const std::vector<size_t> expected =
+      adreno_7xx ? std::vector<size_t>{192, 384} : std::vector<size_t>{};
+  EXPECT_EQ(flushes, expected);
+}
+
 TEST_P(GPURenderPassGLTest,
        ReleasesPreviousIndexOnlyAfterDifferentIndexedDraw) {
   gl_.fGetString = [](GLenum name) {

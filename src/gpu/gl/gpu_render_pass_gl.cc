@@ -76,8 +76,8 @@ void GPURenderPassGL::EncodeCommands(std::optional<GPUViewport> viewport,
     after_cleanup_action_();
   }
 
-  const bool retain_last_index_buffer =
-      device_->GetDriverWorkarounds().retain_last_index_buffer;
+  const auto& workarounds = device_->GetDriverWorkarounds();
+  uint32_t fetch_draws = 0;
   for (auto command : GetCommands()) {
     SKITY_TRACE_EVENT(GPURenderPassGL_Drawcommand);
     if (!command->IsValid()) {
@@ -220,8 +220,14 @@ void GPURenderPassGL::EncodeCommands(std::optional<GPUViewport> viewport,
       GL_CALL(DrawElements, GL_TRIANGLES, command->index_count, GL_UNSIGNED_INT,
               reinterpret_cast<void*>(command->index_buffer.offset));
     }
+    if (workarounds.max_fetch_draws_per_flush &&
+        pipeline->UsesFramebufferFetch() &&
+        ++fetch_draws == workarounds.max_fetch_draws_per_flush) {
+      GL_CALL(Flush);
+      fetch_draws = 0;
+    }
     // VirGL skips incomplete triangles before updating its index buffer.
-    if (retain_last_index_buffer && command->index_count >= 3) {
+    if (workarounds.retain_last_index_buffer && command->index_count >= 3) {
       if (auto owner = index_buffer->weak_from_this().lock()) {
         device_->DidDrawIndexedBuffer(std::move(owner));
       }

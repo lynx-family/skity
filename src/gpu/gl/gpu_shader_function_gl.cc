@@ -28,8 +28,9 @@ GPUShaderFunctionGL::~GPUShaderFunctionGL() {
 
 GPUShaderFunctionGL::GPUShaderFunctionGL(
     GPULabel label, GPUShaderStage stage, const char* source,
-    GPUShaderFunctionErrorCallback error_callback)
-    : GPUShaderFunction(std::move(label)) {
+    GPUShaderFunctionErrorCallback error_callback, bool uses_framebuffer_fetch)
+    : GPUShaderFunction(std::move(label)),
+      uses_framebuffer_fetch_(uses_framebuffer_fetch) {
   GLenum type = GetShaderType(stage);
   GLuint shader = GL_CALL(CreateShader, type);
   if (shader == 0) {
