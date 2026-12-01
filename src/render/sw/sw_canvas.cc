@@ -615,11 +615,12 @@ void SWCanvas::FillGlyphs(uint32_t count, const GlyphID* glyphs,
               glyph_bitmap.buffer,
               row_bytes * static_cast<size_t>(glyph_bitmap.height)),
           row_bytes, glyph_bitmap.width, glyph_bitmap.height,
-          AlphaType::kOpaque_AlphaType, ToColorType(glyph_bitmap.format));
+          AlphaType::kPremul_AlphaType, ToColorType(glyph_bitmap.format));
 
+      Paint bitmap_paint;
+      bitmap_paint.SetAlphaF(paint.GetAlphaF());
       this->DrawImage(Image::MakeImage(pixmap),
-                      skity::Rect::MakeXYWH(x, y, w, h), SamplingOptions{},
-                      nullptr);
+                      skity::Rect::MakeXYWH(x, y, w, h), &bitmap_paint);
     } else {
       SWRaster raster;
 

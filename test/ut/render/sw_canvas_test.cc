@@ -15,9 +15,11 @@
 #include <skity/io/data.hpp>
 #include <skity/render/canvas.hpp>
 #include <skity/text/font.hpp>
+#include <skity/text/font_manager.hpp>
 #include <skity/text/text_blob.hpp>
 #include <skity/text/typeface.hpp>
 
+#include "src/graphic/color_priv.hpp"
 #include "src/graphic/path_priv.hpp"
 #include "src/render/sw/sw_edge.hpp"
 #include "src/render/sw/sw_render_target.hpp"
@@ -51,6 +53,54 @@ TEST(SWCanvas, DrawGlyphsWithZeroCountLeavesPixelsUnchanged) {
   canvas->DrawGlyphs(0, nullptr, nullptr, nullptr, skity::Font{},
                      skity::Paint{});
   EXPECT_EQ(bitmap.GetPixel(0, 0), skity::Color_BLUE);
+}
+
+TEST(SWCanvas, TextPaintAlphaScalesColorAndOutlineGlyphs) {
+  using namespace skity;
+  constexpr Unichar kBanana = 0x1F34C;
+#if SKITY_TEST_CT_FONT
+  auto emoji = FontManager::RefDefault()->MatchFamilyStyleCharacter(
+      nullptr, FontStyle::Normal(), nullptr, 0, kBanana);
+#else
+  auto emoji = Typeface::MakeFromFile(SKITY_FONT_DIR
+                                      "fonts/resources/NotoColorEmoji.ttf");
+#endif
+  auto latin = Typeface::MakeFromFile(SKITY_FONT_DIR
+                                      "fonts/resources/Roboto-Regular.ttf");
+  ASSERT_TRUE(emoji && emoji->ContainsColorTable());
+  ASSERT_TRUE(latin);
+  constexpr int kColumnWidth = 72;
+  constexpr int kRowHeight = 64;
+  const TextBlob blob({
+      TextRun(Font(emoji, 32), {emoji->UnicharToGlyph(kBanana)}, {0.f}),
+      TextRun(Font(latin, 32), {latin->UnicharToGlyph('A')}, {kColumnWidth}),
+  });
+
+  Bitmap bitmap(2 * kColumnWidth, 2 * kRowHeight, kPremul_AlphaType);
+  auto canvas = Canvas::MakeSoftwareCanvas(&bitmap);
+  canvas->Clear(Color_TRANSPARENT);
+  Paint paint;
+  canvas->DrawTextBlob(&blob, 8, 48, paint);
+  paint.SetFillColor(0x80000000);
+  canvas->DrawTextBlob(&blob, 8, 48 + kRowHeight, paint);
+
+  bool has_emoji_color = false;
+  bool has_outline = false;
+  for (int y = 0; y < kRowHeight; ++y) {
+    for (uint32_t x = 0; x < bitmap.Width(); ++x) {
+      const Color full = bitmap.GetPixel(x, y);
+      const Color half = bitmap.GetPixel(x, y + kRowHeight);
+      ASSERT_EQ(half, PMColorScale(full, 128)) << "x=" << x << " y=" << y;
+      if (x < kColumnWidth) {
+        has_emoji_color |=
+            ColorGetA(half) == 128 && ColorGetR(half) != ColorGetB(half);
+      } else {
+        has_outline |= ColorGetA(half) == 128;
+      }
+    }
+  }
+  EXPECT_TRUE(has_emoji_color);
+  EXPECT_TRUE(has_outline);
 }
 
 TEST(SWCanvas, ComposedImageFiltersKeepOrderAndLocalBounds) {
