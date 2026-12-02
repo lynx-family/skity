@@ -154,6 +154,9 @@ if (NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "OHOS" AND NOT ${SKITY_CT_
 
   set(PNG_CONFIG_ARGS
     -DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}/third_party/libpng
+    # libpng installs into GNUInstallDirs' CMAKE_INSTALL_LIBDIR, which
+    # defaults to lib64 on 64-bit non-Debian Linux; consumers expect lib.
+    -DCMAKE_INSTALL_LIBDIR=lib
     -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
     -DPNG_EXECUTABLES=OFF
     -DPNG_SHARED=OFF

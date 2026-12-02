@@ -131,6 +131,8 @@ endif()
 
 set(SKITY_LIBJPEG_ARGS
   -DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}/third_party/libjpeg-turbo
+  # Same lib64 default as libpng (ThirdPartyDep.cmake); consumers expect lib.
+  -DCMAKE_INSTALL_LIBDIR=lib
   -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
   -DCMAKE_C_FLAGS=${SKITY_LIBJPEG_C_FLAGS}
   -DENABLE_SHARED=OFF
@@ -168,6 +170,8 @@ if (SKITY_ENABLE_CODEC_WEBP)
 
   set(SKITY_LIBWEBP_ARGS
     -DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}/third_party/libwebp
+    # Same lib64 default as libpng (ThirdPartyDep.cmake); consumers expect lib.
+    -DCMAKE_INSTALL_LIBDIR=lib
     -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
     -DCMAKE_C_FLAGS=${CMAKE_C_FLAGS}
     -DENABLE_SHARED=OFF
