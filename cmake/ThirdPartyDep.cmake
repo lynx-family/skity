@@ -113,12 +113,13 @@ if (NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND NOT ANDROID AND NOT CMAKE_SYSTEM
   set(SKITY_ZLIB_NAME "z")
 
   if (WIN32)
-    # FIXME: zlib in msvc output a different name
-    if (NOT CMAKE_BUILD_TYPE OR CMAKE_BUILD_TYPE STREQUAL "Debug")
-      set(SKITY_ZLIB_NAME zlibstaticd)
-    else()
-      set(SKITY_ZLIB_NAME zlibstatic)
-    endif()
+    # zlib's static library carries a "d" postfix in Debug configurations
+    # (MSVC, and the Debug CRT that comes with it). Pick the name per
+    # configuration rather than from CMAKE_BUILD_TYPE: the multi-config VS
+    # generators leave CMAKE_BUILD_TYPE empty even for Release builds, which
+    # pinned the Debug libraries into the Release binaries - and left a fresh
+    # tree unable to link Release at all until a Debug build had been made.
+    set(SKITY_ZLIB_NAME "$<IF:$<CONFIG:Debug>,zlibstaticd,zlibstatic>")
   endif()
 
   set(USE_THIRD_PARTY_ZLIB ON)
@@ -178,11 +179,9 @@ if (NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "OHOS" AND NOT ${SKITY_CT_
   set(SKITY_LIBPNG_NAME "png")
 
   if (WIN32)
-    if (NOT CMAKE_BUILD_TYPE OR CMAKE_BUILD_TYPE STREQUAL "Debug")
-      set(SKITY_LIBPNG_NAME libpng16_staticd)
-    else()
-      set(SKITY_LIBPNG_NAME libpng16_static)
-    endif()
+    # Same "d" postfix logic as SKITY_ZLIB_NAME above.
+    set(SKITY_LIBPNG_NAME
+        "$<IF:$<CONFIG:Debug>,libpng16_staticd,libpng16_static>")
   endif()
 
 endif()
