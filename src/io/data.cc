@@ -67,6 +67,9 @@ static void file_mapping_releaseproc(const void* ptr, void* ctx) {
 }
 
 std::shared_ptr<Data> Data::MakeFromFileMapping(const char path[]) {
+  if (path == nullptr) {
+    return MakeEmpty();
+  }
   std::unique_ptr<FileMapping> file_mapping = FileMapping::CreateReadOnly(path);
   if (!file_mapping || !file_mapping->IsValid() ||
       file_mapping->GetSize() <= 0) {

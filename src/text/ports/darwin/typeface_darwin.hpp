@@ -12,6 +12,7 @@
 
 #include <CoreText/CoreText.h>
 
+#include <mutex>
 #include <skity/text/typeface.hpp>
 
 #include "src/text/ports/darwin/types_darwin.hpp"
@@ -23,28 +24,29 @@ class TypefaceDarwin : public Typeface {
   static constexpr FourByteTag kFontFactoryID =
       SetFourByteTag('c', 't', 'x', 't');
 
-  static std::shared_ptr<TypefaceDarwin> Make(const FontStyle &style,
-                                              UniqueCTFontRef ct_font,
-                                              int collection_index = 0);
+  static std::shared_ptr<TypefaceDarwin> Make(
+      const FontStyle& style, UniqueCTFontRef ct_font, int collection_index = 0,
+      std::shared_ptr<Data> source_data = nullptr);
   static std::shared_ptr<TypefaceDarwin> MakeWithoutCache(
-      const FontStyle &style, UniqueCTFontRef ct_font,
-      int collection_index = 0);
+      const FontStyle& style, UniqueCTFontRef ct_font, int collection_index = 0,
+      std::shared_ptr<Data> source_data = nullptr);
 
   ~TypefaceDarwin() override;
 
   CTFontRef GetCTFont() const;
 
  protected:
-  TypefaceDarwin(FontStyle const &style, UniqueCTFontRef ct_font,
-                 int collection_index);
+  TypefaceDarwin(FontStyle const& style, UniqueCTFontRef ct_font,
+                 int collection_index,
+                 std::shared_ptr<Data> source_data = nullptr);
 
-  int OnGetTableTags(FontTableTag *tags) const override;
+  int OnGetTableTags(FontTableTag* tags) const override;
 
   size_t OnGetTableData(FontTableTag tag, size_t offset, size_t length,
-                        void *data) const override;
+                        void* data) const override;
 
-  void OnCharsToGlyphs(const uint32_t *chars, int count,
-                       GlyphID *glyphs) const override;
+  void OnCharsToGlyphs(const uint32_t* chars, int count,
+                       GlyphID* glyphs) const override;
 
   std::shared_ptr<Data> OnGetData() override;
 
@@ -53,15 +55,15 @@ class TypefaceDarwin : public Typeface {
   bool OnContainsColorTable() const override;
 
   std::unique_ptr<ScalerContext> OnCreateScalerContext(
-      const ScalerContextDesc *desc) const override;
+      const ScalerContextDesc* desc) const override;
 
   VariationPosition OnGetVariationDesignPosition() const override;
   std::vector<VariationAxis> OnGetVariationDesignParameters() const override;
 
   std::shared_ptr<Typeface> OnMakeVariation(
-      const FontArguments &args) const override;
+      const FontArguments& args) const override;
 
-  void OnGetFontDescriptor(FontDescriptor &desc) const override;
+  void OnGetFontDescriptor(FontDescriptor& desc) const override;
 
  private:
   void SerializeData();
@@ -70,9 +72,10 @@ class TypefaceDarwin : public Typeface {
   UniqueCTFontRef ct_font_;
   int collection_index_;
   bool has_color_glyphs_;
-  UniqueCFRef<CFDataRef> ct_data_;
   UniqueCFRef<CFArrayRef> variation_axes_;
+  std::shared_ptr<Data> source_data_;
 
+  std::once_flag serialized_data_once_;
   std::shared_ptr<Data> serialized_data_ = {};
 };
 

@@ -119,32 +119,38 @@ int32_t compute_metric(const FontStyle& a, const FontStyle& b) {
 }
 
 UniqueCFRef<CFDataRef> cfdata_from_skdata(std::shared_ptr<Data> const& data) {
-  size_t const size = data->Size();
+  if (!data || data->Size() == 0 || !data->RawData()) {
+    return nullptr;
+  }
 
-  void* addr = std::malloc(size);
-  std::memcpy(addr, data->RawData(), size);
+  auto* owned_data = new std::shared_ptr<Data>(data);
 
   CFAllocatorContext ctx = {
-      0,        // CFIndex version
-      addr,     // void* info
-      nullptr,  // const void *(*retain)(const void *info);
-      nullptr,  // void (*release)(const void *info);
+      0,           // CFIndex version
+      owned_data,  // void* info
+      nullptr,     // const void *(*retain)(const void *info);
+      [](const void* info) -> void {  // void (*release)(const void *info);
+        delete static_cast<const std::shared_ptr<Data>*>(info);
+      },
       nullptr,  // CFStringRef (*copyDescription)(const void *info);
       nullptr,  // void * (*allocate)(CFIndex size, CFOptionFlags hint, void
                 // *info);
       nullptr,  // void*(*reallocate)(void* ptr,CFIndex newsize,CFOptionFlags
                 // hint,void* info);
-      [](void*,
-         void* info) -> void {  // void (*deallocate)(void *ptr, void *info);
-        std::free(info);
+      [](void*, void*) -> void {  // void (*deallocate)(void *ptr, void *info);
       },
       nullptr,  // CFIndex (*preferredSize)(CFIndex size, CFOptionFlags hint,
                 // void *info);
   };
   UniqueCFRef<CFAllocatorRef> alloc(
       CFAllocatorCreate(kCFAllocatorDefault, &ctx));
+  if (!alloc) {
+    delete owned_data;
+    return nullptr;
+  }
   return UniqueCFRef<CFDataRef>(CFDataCreateWithBytesNoCopy(
-      kCFAllocatorDefault, (const UInt8*)addr, size, alloc.get()));
+      kCFAllocatorDefault, static_cast<const UInt8*>(data->RawData()),
+      static_cast<CFIndex>(data->Size()), alloc.get()));
 }
 
 uint32_t read_big_endian_u32(const uint8_t* bytes) {
@@ -186,7 +192,8 @@ CFIndex descriptor_index_for_collection_index(CFIndex descriptor_count,
 }
 
 std::shared_ptr<TypefaceDarwin> typeface_from_data_desc(
-    CTFontDescriptorRef desc, int collection_index) {
+    CTFontDescriptorRef desc, int collection_index,
+    std::shared_ptr<Data> source_data) {
   if (!desc) {
     return nullptr;
   }
@@ -200,8 +207,8 @@ std::shared_ptr<TypefaceDarwin> typeface_from_data_desc(
       CTFontCopyFontDescriptor(ct_font.get()));
   FontStyle style;
   ct_desc_to_font_style(font_desc ? font_desc.get() : desc, &style, true);
-  return TypefaceDarwin::MakeWithoutCache(style, std::move(ct_font),
-                                          collection_index);
+  return TypefaceDarwin::MakeWithoutCache(
+      style, std::move(ct_font), collection_index, std::move(source_data));
 }
 
 std::shared_ptr<TypefaceDarwin> typeface_from_data(
@@ -223,7 +230,7 @@ std::shared_ptr<TypefaceDarwin> typeface_from_data(
   UniqueCFRef<CTFontDescriptorRef> desc;
   if (ttc_index == 0) {
     desc.reset(CTFontManagerCreateFontDescriptorFromData(cf_data.get()));
-    return typeface_from_data_desc(desc.get(), ttc_index);
+    return typeface_from_data_desc(desc.get(), ttc_index, data);
   }
 
   UniqueCFRef<CFArrayRef> descriptors(
@@ -244,7 +251,7 @@ std::shared_ptr<TypefaceDarwin> typeface_from_data(
   }
   desc.reset(static_cast<CTFontDescriptorRef>(CFRetain(raw_desc)));
 
-  return typeface_from_data_desc(desc.get(), ttc_index);
+  return typeface_from_data_desc(desc.get(), ttc_index, data);
 }
 
 UniqueCFRef<CTFontDescriptorRef> create_descriptor(CFStringRef cf_family_name,
@@ -536,7 +543,10 @@ std::shared_ptr<Typeface> FontManagerDarwin::OnMakeFromData(
 
 std::shared_ptr<Typeface> FontManagerDarwin::OnMakeFromFile(
     const char path[], int ttcIndex) const {
-  return OnMakeFromData(Data::MakeFromFileName(path), ttcIndex);
+  if (path == nullptr) {
+    return nullptr;
+  }
+  return OnMakeFromData(Data::MakeFromFileMapping(path), ttcIndex);
 }
 
 std::shared_ptr<Typeface> FontManagerDarwin::OnGetDefaultTypeface(

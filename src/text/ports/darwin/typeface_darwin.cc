@@ -7,6 +7,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -81,6 +82,46 @@ uint32_t CalcTableChecksum(uint32_t* data, size_t length) {
   return sum;
 }
 
+bool IsSfntOrCollectionData(const std::shared_ptr<Data>& data) {
+  if (!data || data->Size() < 4 || !data->RawData()) {
+    return false;
+  }
+  const uint8_t* bytes = data->Bytes();
+  const uint32_t tag = (static_cast<uint32_t>(bytes[0]) << 24) |
+                       (static_cast<uint32_t>(bytes[1]) << 16) |
+                       (static_cast<uint32_t>(bytes[2]) << 8) |
+                       static_cast<uint32_t>(bytes[3]);
+  constexpr uint32_t kTrueTypeCollectionTag =
+      SetFourByteTag('t', 't', 'c', 'f');
+  return tag == kWindowsTrueTypeTag || tag == kMacTrueTypeTag ||
+         tag == kOpenTypeCFFTag || tag == kPostScriptTag ||
+         tag == kTrueTypeCollectionTag;
+}
+
+std::shared_ptr<Data> MapCTFontFile(CTFontRef ct_font) {
+  if (!ct_font) {
+    return nullptr;
+  }
+  UniqueCFRef<CFURLRef> url(
+      static_cast<CFURLRef>(CTFontCopyAttribute(ct_font, kCTFontURLAttribute)));
+  if (!url || CFGetTypeID(url.get()) != CFURLGetTypeID()) {
+    return nullptr;
+  }
+
+  char path_buf[PATH_MAX];
+  if (!CFURLGetFileSystemRepresentation(url.get(), true,
+                                        reinterpret_cast<UInt8*>(path_buf),
+                                        sizeof(path_buf))) {
+    return nullptr;
+  }
+
+  auto mapped = Data::MakeFromFileMapping(path_buf);
+  if (!mapped || mapped->IsEmpty() || !IsSfntOrCollectionData(mapped)) {
+    return nullptr;
+  }
+  return mapped;
+}
+
 }  // namespace
 
 class TypefaceCache {
@@ -104,9 +145,9 @@ class TypefaceCache {
   std::vector<std::shared_ptr<TypefaceDarwin>> typeface_set_;
 };
 
-std::shared_ptr<TypefaceDarwin> TypefaceDarwin::Make(const FontStyle& style,
-                                                     UniqueCTFontRef ct_font,
-                                                     int collection_index) {
+std::shared_ptr<TypefaceDarwin> TypefaceDarwin::Make(
+    const FontStyle& style, UniqueCTFontRef ct_font, int collection_index,
+    std::shared_ptr<Data> source_data) {
   if (!ct_font) {
     return nullptr;
   }
@@ -117,8 +158,8 @@ std::shared_ptr<TypefaceDarwin> TypefaceDarwin::Make(const FontStyle& style,
   std::lock_guard<std::mutex> lock(*cache_mutex);
   auto typeface = cache->Find(ct_font.get());
   if (!typeface) {
-    auto typeface_darwin = std::shared_ptr<TypefaceDarwin>(
-        new TypefaceDarwin(style, std::move(ct_font), collection_index));
+    auto typeface_darwin = std::shared_ptr<TypefaceDarwin>(new TypefaceDarwin(
+        style, std::move(ct_font), collection_index, std::move(source_data)));
     if (typeface_darwin) {
       typeface = typeface_darwin;
       cache->Add(std::move(typeface_darwin));
@@ -128,21 +169,24 @@ std::shared_ptr<TypefaceDarwin> TypefaceDarwin::Make(const FontStyle& style,
 }
 
 std::shared_ptr<TypefaceDarwin> TypefaceDarwin::MakeWithoutCache(
-    const FontStyle& style, UniqueCTFontRef ct_font, int collection_index) {
+    const FontStyle& style, UniqueCTFontRef ct_font, int collection_index,
+    std::shared_ptr<Data> source_data) {
   if (!ct_font) {
     return nullptr;
   }
-  return std::shared_ptr<TypefaceDarwin>(
-      new TypefaceDarwin(style, std::move(ct_font), collection_index));
+  return std::shared_ptr<TypefaceDarwin>(new TypefaceDarwin(
+      style, std::move(ct_font), collection_index, std::move(source_data)));
 }
 
 TypefaceDarwin::TypefaceDarwin(const FontStyle& style, UniqueCTFontRef ct_font,
-                               int collection_index)
+                               int collection_index,
+                               std::shared_ptr<Data> source_data)
     : Typeface(style),
       ct_font_(std::move(ct_font)),
       collection_index_(collection_index),
       has_color_glyphs_(CTFontGetSymbolicTraits(ct_font_.get()) &
-                        kCTFontColorGlyphsTrait) {
+                        kCTFontColorGlyphsTrait),
+      source_data_(std::move(source_data)) {
   variation_axes_.reset(CTFontCopyVariationAxes(ct_font_.get()));
 }
 
@@ -247,9 +291,16 @@ void TypefaceDarwin::OnCharsToGlyphs(const uint32_t* chars, int count,
 }
 
 std::shared_ptr<Data> TypefaceDarwin::OnGetData() {
-  if (!serialized_data_) {
-    SerializeData();
+  if (source_data_) {
+    return source_data_;
   }
+
+  std::call_once(serialized_data_once_, [this]() {
+    serialized_data_ = MapCTFontFile(ct_font_.get());
+    if (!serialized_data_) {
+      SerializeData();
+    }
+  });
 
   return serialized_data_;
 }
@@ -463,7 +514,7 @@ std::shared_ptr<Typeface> TypefaceDarwin::OnMakeVariation(
     return nullptr;
   }
   return TypefaceDarwin::Make(font_style, std::move(variant_font),
-                              collection_index_);
+                              collection_index_, source_data_);
 }
 
 void TypefaceDarwin::OnGetFontDescriptor(FontDescriptor& desc) const {
@@ -514,6 +565,9 @@ void TypefaceDarwin::SerializeData() {
   auto font_type = get_font_type_tag(ct_font_.get());
 
   auto num_tables = CountTables();
+  if (num_tables <= 0) {
+    return;
+  }
 
   std::vector<FontTableTag> table_tags(num_tables);
   GetTableTags(table_tags.data());
@@ -574,7 +628,11 @@ void TypefaceDarwin::SerializeData() {
     table_sizes.push_back(table_size);
   }
 
-  serialized_data_ = Data::MakeFromMalloc(std::malloc(total_size), total_size);
+  void* buffer = std::malloc(total_size);
+  if (!buffer) {
+    return;
+  }
+  serialized_data_ = Data::MakeFromMalloc(buffer, total_size);
 
   const char* data_start =
       reinterpret_cast<const char*>(serialized_data_->RawData());

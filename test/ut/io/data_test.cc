@@ -239,3 +239,13 @@ TEST(DataTest, MakeFromFileMappingNotFound) {
   EXPECT_EQ(data->RawData(), nullptr);
   EXPECT_EQ(data.get(), Data::MakeEmpty().get());
 }
+
+TEST(DataTest, MakeFromFileMappingNullPath) {
+  auto data = Data::MakeFromFileMapping(nullptr);
+
+  ASSERT_NE(data, nullptr);
+  EXPECT_TRUE(data->IsEmpty());
+  EXPECT_EQ(data->Size(), 0u);
+  EXPECT_EQ(data->RawData(), nullptr);
+  EXPECT_EQ(data.get(), Data::MakeEmpty().get());
+}

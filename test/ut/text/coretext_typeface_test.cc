@@ -3,8 +3,11 @@
 // LICENSE file in the root directory of this source tree.
 
 #include <gtest/gtest.h>
+#include <malloc/malloc.h>
+#include <sys/stat.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <iterator>
 #include <skity/geometry/matrix.hpp>
@@ -15,6 +18,7 @@
 #include <skity/text/ports/typeface_ct.hpp>
 #include <skity/text/typeface.hpp>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "src/text/ports/darwin/scaler_context_darwin.hpp"
@@ -26,6 +30,8 @@ namespace {
 
 constexpr const char* kNotoSansCjkTtc =
     SKITY_FONT_DIR "fonts/resources/NotoSansCJK-Regular.ttc";
+constexpr const char* kRobotoFlexTtf =
+    SKITY_FONT_DIR "fonts/resources/RobotoFlex-Regular.ttf";
 
 void ExpectNotoSansCjkIndex1(std::shared_ptr<Typeface> const& typeface) {
   ASSERT_NE(typeface, nullptr);
@@ -169,6 +175,181 @@ TEST(CoreTextTypefaceTest, FromCTFontWithoutCacheCreatesIndependentTypefaces) {
   ASSERT_NE(first, nullptr);
   ASSERT_NE(second, nullptr);
   EXPECT_NE(first->TypefaceId(), second->TypefaceId());
+}
+
+TEST(CoreTextTypefaceTest, MakeFromDataSharesDataZeroCopy) {
+  auto mapped = Data::MakeFromFileMapping(kNotoSansCjkTtc);
+  ASSERT_NE(mapped, nullptr);
+  ASSERT_FALSE(mapped->IsEmpty());
+
+  std::atomic<bool> released{false};
+  auto* kept = new std::shared_ptr<Data>(mapped);
+  struct ReleaseCtx {
+    std::shared_ptr<Data>* owner;
+    std::atomic<bool>* released;
+  };
+  auto* ctx = new ReleaseCtx{kept, &released};
+  auto wrapped = Data::MakeWithProc(
+      mapped->RawData(), mapped->Size(),
+      [](const void*, void* raw_ctx) {
+        auto* release_ctx = static_cast<ReleaseCtx*>(raw_ctx);
+        delete release_ctx->owner;
+        release_ctx->released->store(true);
+        delete release_ctx;
+      },
+      ctx);
+  const void* expected_ptr = wrapped->RawData();
+  const size_t expected_size = wrapped->Size();
+
+  auto font_manager = FontManager::RefDefault();
+  auto typeface = font_manager->MakeFromData(wrapped, 1);
+  ASSERT_NE(typeface, nullptr);
+
+  auto returned = typeface->GetData();
+  ASSERT_NE(returned, nullptr);
+  EXPECT_EQ(returned.get(), wrapped.get());
+  EXPECT_EQ(returned->RawData(), expected_ptr);
+  EXPECT_EQ(returned->Size(), expected_size);
+
+  // Release caller references; typeface and CoreText must keep data alive.
+  wrapped.reset();
+  returned.reset();
+  mapped.reset();
+  EXPECT_FALSE(released.load());
+  ExpectNotoSansCjkIndex1(typeface);
+  EXPECT_EQ(typeface->GetData()->RawData(), expected_ptr);
+
+  typeface.reset();
+}
+
+TEST(CoreTextTypefaceTest, MakeFromFileUsesZeroCopyFileMapping) {
+  struct stat st = {};
+  ASSERT_EQ(::stat(kNotoSansCjkTtc, &st), 0);
+  ASSERT_GT(st.st_size, 0);
+
+  auto font_manager = FontManager::RefDefault();
+  EXPECT_EQ(font_manager->MakeFromFile(nullptr, 0), nullptr);
+
+  auto typeface = font_manager->MakeFromFile(kNotoSansCjkTtc, 1);
+  ExpectNotoSansCjkIndex1(typeface);
+
+  auto data = typeface->GetData();
+  ASSERT_NE(data, nullptr);
+  EXPECT_EQ(data->Size(), static_cast<size_t>(st.st_size));
+  EXPECT_EQ(malloc_size(data->RawData()), 0u);
+  EXPECT_EQ(std::memcmp(data->RawData(), "ttcf", 4), 0);
+}
+
+TEST(CoreTextTypefaceTest, MakeVariationPreservesSourceDataZeroCopy) {
+  auto data = Data::MakeFromFileMapping(kRobotoFlexTtf);
+  ASSERT_NE(data, nullptr);
+  ASSERT_FALSE(data->IsEmpty());
+
+  auto font_manager = FontManager::RefDefault();
+  auto base = font_manager->MakeFromData(data, 0);
+  ASSERT_NE(base, nullptr);
+
+  FontArguments args;
+  VariationPosition pos;
+  pos.AddCoordinate(SetFourByteTag('w', 'g', 'h', 't'), 700.f);
+  args.SetVariationDesignPosition(pos);
+  auto variant = base->MakeVariation(args);
+  ASSERT_NE(variant, nullptr);
+
+  auto variant_data = variant->GetData();
+  ASSERT_NE(variant_data, nullptr);
+  EXPECT_EQ(variant_data.get(), data.get());
+  EXPECT_EQ(variant_data->RawData(), data->RawData());
+}
+
+TEST(CoreTextTypefaceTest, SystemTypefaceGetDataUsesZeroCopyFileMapping) {
+  auto font_manager = FontManager::RefDefault();
+  auto regular =
+      font_manager->MatchFamilyStyle("Helvetica", FontStyle::Normal());
+  auto bold = font_manager->MatchFamilyStyle("Helvetica", FontStyle::Bold());
+  if (!regular || !bold) {
+    GTEST_SKIP() << "Helvetica system font is unavailable";
+  }
+
+  auto regular_data = regular->GetData();
+  auto bold_data = bold->GetData();
+  ASSERT_NE(regular_data, nullptr);
+  ASSERT_NE(bold_data, nullptr);
+  ASSERT_GT(regular_data->Size(), 4u);
+  ASSERT_GT(bold_data->Size(), 4u);
+
+  // Mapped backing file must not live in a malloc heap allocation.
+  EXPECT_EQ(malloc_size(regular_data->RawData()), 0u);
+  EXPECT_EQ(malloc_size(bold_data->RawData()), 0u);
+
+  // Repeated GetData() calls on the same typeface reuse the cached Data.
+  EXPECT_EQ(regular->GetData().get(), regular_data.get());
+
+  // Two faces backed by the same system font file map the same file bytes.
+  UniqueCFRef<CFURLRef> regular_url(static_cast<CFURLRef>(CTFontCopyAttribute(
+      TypefaceCT::CTFontFromTypeface(regular), kCTFontURLAttribute)));
+  UniqueCFRef<CFURLRef> bold_url(static_cast<CFURLRef>(CTFontCopyAttribute(
+      TypefaceCT::CTFontFromTypeface(bold), kCTFontURLAttribute)));
+  if (regular_url && bold_url && CFEqual(regular_url.get(), bold_url.get())) {
+    EXPECT_EQ(regular_data->Size(), bold_data->Size());
+    EXPECT_EQ(std::memcmp(regular_data->RawData(), bold_data->RawData(), 4), 0);
+  }
+}
+
+TEST(CoreTextTypefaceTest, SystemTypefaceGetDataIsThreadSafe) {
+  CTFontRef ct_font =
+      CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, 16.0, nullptr);
+  ASSERT_NE(ct_font, nullptr);
+  auto typeface = TypefaceCT::TypefaceFromCTFontWithoutCache(ct_font);
+  CFRelease(ct_font);
+  ASSERT_NE(typeface, nullptr);
+
+  constexpr int kThreadCount = 8;
+  std::vector<std::shared_ptr<Data>> results(kThreadCount);
+  std::vector<std::thread> threads;
+  threads.reserve(kThreadCount);
+  for (int i = 0; i < kThreadCount; ++i) {
+    threads.emplace_back([&, i]() { results[i] = typeface->GetData(); });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+
+  ASSERT_NE(results[0], nullptr);
+  EXPECT_GT(results[0]->Size(), 0u);
+  for (int i = 1; i < kThreadCount; ++i) {
+    EXPECT_EQ(results[i].get(), results[0].get());
+  }
+}
+
+TEST(CoreTextTypefaceTest, MemoryOnlyCTFontFallsBackToSerializeData) {
+  auto file_data = Data::MakeFromFileMapping(kRobotoFlexTtf);
+  ASSERT_NE(file_data, nullptr);
+  ASSERT_FALSE(file_data->IsEmpty());
+
+  UniqueCFRef<CFDataRef> cf_data(CFDataCreate(
+      kCFAllocatorDefault, static_cast<const UInt8*>(file_data->RawData()),
+      static_cast<CFIndex>(file_data->Size())));
+  ASSERT_NE(cf_data, nullptr);
+
+  UniqueCFRef<CTFontDescriptorRef> desc(
+      CTFontManagerCreateFontDescriptorFromData(cf_data.get()));
+  ASSERT_NE(desc, nullptr);
+
+  UniqueCTFontRef ct_font(
+      CTFontCreateWithFontDescriptor(desc.get(), 0, nullptr));
+  ASSERT_NE(ct_font, nullptr);
+
+  // External memory-only CTFont has no URL attribute and no source_data_.
+  auto typeface = TypefaceCT::TypefaceFromCTFontWithoutCache(ct_font.get());
+  ASSERT_NE(typeface, nullptr);
+
+  auto data = typeface->GetData();
+  ASSERT_NE(data, nullptr);
+  EXPECT_GT(data->Size(), 12u);
+  auto roundtrip = FontManager::RefDefault()->MakeFromData(data, 0);
+  ASSERT_NE(roundtrip, nullptr);
+  EXPECT_NE(roundtrip->UnicharToGlyph('A'), 0);
 }
 
 TEST(CoreTextScalerContextTest, ReusesOffscreenResources) {
