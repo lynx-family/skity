@@ -102,6 +102,27 @@ TEST(GLDriverInfoTest, RejectsMissingAndInvalidModels) {
   }
 }
 
+TEST(GLDriverInfoTest, LimitsFramebufferFetchBatchesOnAdreno7xx) {
+  const struct {
+    const char* renderer;
+    uint32_t limit;
+  } cases[] = {{"Adreno (TM) 699", 0},
+               {"Adreno (TM) 700", 128},
+               {"Adreno (TM) 710", 128},
+               {"Adreno (TM) 799", 128},
+               {"Adreno (TM) 800", 0},
+               {"FD730", 128},
+               {"FD630", 0},
+               {"Mali-G710", 0},
+               {"Unknown", 0}};
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.renderer);
+    auto info = GLDriverInfo::FromStrings("", test.renderer, "");
+    EXPECT_EQ(ResolveGLDriverWorkarounds(info).max_fetch_draws_per_flush,
+              test.limit);
+  }
+}
+
 TEST(GLDriverInfoTest, LimitsIndexRetentionToReproducedVirGLVersions) {
   const struct {
     const char* vendor;

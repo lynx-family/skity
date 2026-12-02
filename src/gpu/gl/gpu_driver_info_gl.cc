@@ -88,6 +88,10 @@ GLDriverWorkarounds ResolveGLDriverWorkarounds(
       driver_info.vendor == GLVendor::kARM;
   workarounds.retain_last_index_buffer =
       NeedsIndexResourceRetention(driver_info);
+  if (is_adreno && model >= 700 && model < 800) {
+    // Long batches of framebuffer-fetch draws can crash the Adreno 7xx driver.
+    workarounds.max_fetch_draws_per_flush = 128;
+  }
   return workarounds;
 }
 

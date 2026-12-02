@@ -33,6 +33,8 @@ struct GLDriverWorkarounds {
   bool disable_framebuffer_fetch = false;
   bool disable_native_advanced_blend = false;
   bool retain_last_index_buffer = false;
+  // Maximum framebuffer-fetch draws per batch within a pass. Zero disables it.
+  uint32_t max_fetch_draws_per_flush = 0;
 };
 
 GLDriverWorkarounds ResolveGLDriverWorkarounds(const GLDriverInfo& driver_info);

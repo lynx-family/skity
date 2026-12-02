@@ -13,7 +13,8 @@ namespace skity {
 class GPUShaderFunctionGL : public GPUShaderFunction {
  public:
   GPUShaderFunctionGL(GPULabel label, GPUShaderStage stage, const char* source,
-                      GPUShaderFunctionErrorCallback error_callback);
+                      GPUShaderFunctionErrorCallback error_callback,
+                      bool uses_framebuffer_fetch = false);
 
   ~GPUShaderFunctionGL() override;
 
@@ -29,11 +30,14 @@ class GPUShaderFunctionGL : public GPUShaderFunction {
 
   bool IsGLES() const { return is_gles_; }
 
+  bool UsesFramebufferFetch() const { return uses_framebuffer_fetch_; }
+
  private:
   GLuint shader_;
   uint32_t gl_version_major_ = 3;
   uint32_t gl_version_minor_ = 3;
   bool is_gles_ = false;
+  bool uses_framebuffer_fetch_;
 };
 
 }  // namespace skity
