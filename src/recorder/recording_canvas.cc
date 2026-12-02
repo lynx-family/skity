@@ -29,10 +29,7 @@ void RecordingCanvas::Push(Args&&... args) {
   constexpr size_t size = AlignPtr(sizeof(T));
   const size_t required = dp_builder_->used_ + size;
   if (required > dp_builder_->allocated_) {
-    const size_t capacity =
-        DisplayListBuilder::GrowCapacity(dp_builder_->allocated_, required);
-    dp_builder_->storage_.realloc(capacity);
-    dp_builder_->allocated_ = capacity;
+    dp_builder_->GrowStorage(required);
   }
 
   auto op =

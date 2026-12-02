@@ -43,6 +43,7 @@
 #include <skity/render/canvas.hpp>
 // recorder
 #include <skity/recorder/display_list.hpp>
+#include <skity/recorder/display_list_storage_pool.hpp>
 #include <skity/recorder/picture_recorder.hpp>
 #include <skity/recorder/recording_canvas.hpp>
 // text

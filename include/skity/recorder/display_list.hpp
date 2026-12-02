@@ -32,6 +32,7 @@ class RecordedOpOffset {
 struct RecordedOp;
 struct DisplayListBuilder;
 class DisplayListRTree;
+class DisplayListStoragePool;
 
 // Manages a buffer allocated with malloc.
 class DisplayListStorage {
@@ -47,6 +48,7 @@ class DisplayListStorage {
   }
 
  private:
+  friend class DisplayListStoragePool;
   struct FreeDeleter {
     void operator()(uint8_t* p) { std::free(p); }
   };
@@ -106,15 +108,19 @@ class SKITY_API DisplayList {
   std::vector<Rect> SearchNonOverlappingDrawnRects(const Rect& rect) const;
 
  private:
+  struct RecordingData;
+  static void DisposeStorage(DisplayListStorage& storage, size_t used,
+                             size_t capacity, DisplayListStoragePool* pool);
   void PreparePathCaches();
-  void SetRTree(std::unique_ptr<DisplayListRTree> rtree);
+  const DisplayListRTree* GetRTree() const;
+  void SetRecordingData(DisplayListBuilder& builder);
 
-  const DisplayListStorage storage_;
+  DisplayListStorage storage_;
   size_t byte_count_ = 0;
   uint32_t op_count_ = 0u;
   Rect bounds_;
   uint32_t properties_ = 0;
-  std::unique_ptr<DisplayListRTree> rtree_;
+  std::unique_ptr<RecordingData> recording_data_;
 };
 
 }  // namespace skity

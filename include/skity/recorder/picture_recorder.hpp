@@ -5,8 +5,10 @@
 #ifndef INCLUDE_SKITY_RECORDER_PICTURE_RECORDER_HPP
 #define INCLUDE_SKITY_RECORDER_PICTURE_RECORDER_HPP
 
+#include <memory>
 #include <skity/macros.hpp>
 #include <skity/recorder/display_list.hpp>
+#include <skity/recorder/display_list_storage_pool.hpp>
 #include <skity/recorder/recording_canvas.hpp>
 
 namespace skity {
@@ -21,6 +23,9 @@ struct SKITY_API DisplayListBuildOptions {
 class SKITY_API PictureRecorder {
  public:
   PictureRecorder();
+  // The recorder shares ownership of the pool. Finished lists can outlive it.
+  // A null pool uses the default allocation strategy.
+  explicit PictureRecorder(std::shared_ptr<DisplayListStoragePool> pool);
   ~PictureRecorder();
 
   RecordingCanvas* GetRecordingCanvas();
@@ -32,8 +37,9 @@ class SKITY_API PictureRecorder {
   std::unique_ptr<DisplayList> FinishRecording();
 
  private:
+  struct RecordingState;
   std::unique_ptr<DisplayListBuilder> dp_builder_;
-  std::unique_ptr<RecordingCanvas> canvas_;
+  std::unique_ptr<RecordingState> state_;
 };
 
 }  // namespace skity

@@ -6,12 +6,14 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <future>
 #include <skity/effect/color_filter.hpp>
 #include <skity/effect/image_filter.hpp>
 #include <skity/effect/mask_filter.hpp>
 #include <skity/effect/shader.hpp>
 #include <skity/recorder/picture_recorder.hpp>
 #include <skity/skity.hpp>
+#include <thread>
 
 #include "src/recorder/display_list_builder.hpp"
 
@@ -93,6 +95,215 @@ class MockCanvas : public skity::Canvas {
 
   MOCK_METHOD(uint32_t, OnGetHeight, (), (const, override));
 };
+
+namespace {
+
+// The builder exposes the logical capacity, so these checks distinguish a pool
+// hit from malloc returning a previously freed address.
+struct PoolRecording {
+  explicit PoolRecording(
+      const std::shared_ptr<skity::DisplayListStoragePool>& pool)
+      : builder(skity::DisplayListBuilder::kMaxCullRect, {}, pool) {
+    canvas.BindDisplayListBuilder(&builder);
+  }
+
+  void DrawUntilCapacity(size_t minimum) {
+    const skity::Paint paint;
+    do {
+      canvas.DrawRect(skity::Rect::MakeWH(8, 8), paint);
+    } while (builder.allocated_ < minimum);
+  }
+
+  skity::DisplayListBuilder builder;
+  skity::RecordingCanvas canvas;
+};
+
+}  // namespace
+
+TEST(DisplayListStoragePool, BorrowsOnFirstWriteAndKeepsGrownCapacity) {
+  constexpr size_t kWarm = 16384;
+  constexpr size_t kLarge = 2 * 1024 * 1024;
+  auto pool = std::make_shared<skity::DisplayListStoragePool>(1, kLarge);
+  PoolRecording warm(pool);
+  warm.DrawUntilCapacity(kWarm);
+  warm.builder.GetDisplayList().reset();
+
+  skity::PictureRecorder empty(pool);
+  empty.BeginRecording();
+  auto empty_list = empty.FinishRecording();
+  empty.BeginRecording();
+  EXPECT_TRUE(empty_list->Empty());
+  EXPECT_TRUE(empty.Empty());
+
+  PoolRecording independent(
+      std::make_shared<skity::DisplayListStoragePool>(1, kLarge));
+  independent.DrawUntilCapacity(1);
+  EXPECT_EQ(independent.builder.allocated_, 4096u);
+  PoolRecording unpooled(nullptr);
+  unpooled.DrawUntilCapacity(1);
+  EXPECT_EQ(unpooled.builder.allocated_, 4096u);
+
+  PoolRecording growing(pool);
+  EXPECT_EQ(growing.builder.storage_.get(), nullptr);
+  growing.DrawUntilCapacity(1);
+  ASSERT_EQ(growing.builder.allocated_, kWarm);
+  growing.DrawUntilCapacity(kLarge);
+  ASSERT_EQ(growing.builder.allocated_, kLarge);
+  auto* allocation = growing.builder.storage_.get();
+  growing.builder.GetDisplayList().reset();
+
+  PoolRecording next(pool);
+  next.DrawUntilCapacity(1);
+  EXPECT_EQ(next.builder.allocated_, kLarge);
+  EXPECT_EQ(next.builder.storage_.get(), allocation);
+}
+
+TEST(DisplayListStoragePool, LimitsIdleCountAndTotalCapacityIndependently) {
+  constexpr size_t kBlock = 16384;
+  struct Limits {
+    size_t count, bytes, expected_blocks;
+  };
+  for (const Limits limits :
+       {Limits{3, 3 * kBlock, 3}, Limits{2, 3 * kBlock, 2},
+        Limits{3, 2 * kBlock, 2}, Limits{3, kBlock - 1, 0},
+        Limits{0, 3 * kBlock, 0}, Limits{3, 0, 0}}) {
+    SCOPED_TRACE(testing::Message() << limits.count << ", " << limits.bytes);
+    auto pool = std::make_shared<skity::DisplayListStoragePool>(limits.count,
+                                                                limits.bytes);
+    std::vector<std::unique_ptr<skity::DisplayList>> pending;
+    for (int i = 0; i < 3; ++i) {
+      PoolRecording recording(pool);
+      recording.DrawUntilCapacity(kBlock);
+      pending.push_back(recording.builder.GetDisplayList());
+    }
+    std::promise<void> release;
+    auto ready = release.get_future().share();
+    std::vector<std::thread> consumers;
+    for (auto& list : pending) {
+      consumers.emplace_back([ready, list = std::move(list)]() mutable {
+        ready.wait();
+        list.reset();
+      });
+    }
+    release.set_value();
+    for (auto& consumer : consumers) {
+      consumer.join();
+    }
+    pending.clear();
+    for (size_t i = 0; i < 3; ++i) {
+      PoolRecording recording(pool);
+      recording.DrawUntilCapacity(1);
+      EXPECT_EQ(recording.builder.allocated_,
+                i < limits.expected_blocks ? kBlock : 4096u);
+      pending.push_back(recording.builder.GetDisplayList());
+    }
+  }
+}
+
+TEST(DisplayListStoragePool, ReusesAfterReplayOnConsumerThread) {
+  auto pool = std::make_shared<skity::DisplayListStoragePool>(2, 8192);
+  const auto rect = skity::Rect::MakeWH(8, 8);
+  skity::PictureRecorder producer(pool);
+  producer.BeginRecording(rect, {true});
+  skity::Paint paint;
+  auto filter =
+      skity::ColorFilters::Blend(skity::Color_RED, skity::BlendMode::kSrc);
+  std::weak_ptr<skity::ColorFilter> lifetime = filter;
+  paint.SetColorFilter(filter);
+  producer.GetRecordingCanvas()->DrawRect(rect, paint);
+  const auto offset = producer.GetRecordingCanvas()->GetLastOpOffset();
+  auto first = producer.FinishRecording();
+  auto* first_paint = first->GetOpPaintByOffset(offset);
+  ASSERT_NE(first_paint, nullptr);
+  ASSERT_EQ(first->Search(rect).size(), 1u);
+  paint.SetColorFilter(nullptr);
+  filter.reset();
+
+  std::promise<void> allow_replay;
+  std::thread consumer([list = std::move(first),
+                        ready = allow_replay.get_future(), &rect,
+                        &lifetime]() mutable {
+    ready.wait();
+    testing::StrictMock<MockCanvas> target;
+    EXPECT_CALL(target, OnDrawRect(rect, _))
+        .WillOnce([&](const auto&, const skity::Paint& recorded) {
+          EXPECT_EQ(recorded.GetColorFilter(), lifetime.lock());
+        });
+    list->Draw(&target);
+    list.reset();
+  });
+
+  skity::PictureRecorder other(pool);
+  other.BeginRecording();
+  other.GetRecordingCanvas()->DrawRect(rect, paint);
+  auto second = other.FinishRecording();
+  EXPECT_NE(second->GetOpPaintByOffset(offset), first_paint);
+  EXPECT_FALSE(lifetime.expired());
+  allow_replay.set_value();
+  consumer.join();
+  EXPECT_TRUE(lifetime.expired());
+
+  other.BeginRecording();
+  other.GetRecordingCanvas()->DrawRect(rect, paint);
+  auto third = other.FinishRecording();
+  EXPECT_EQ(third->GetOpPaintByOffset(offset), first_paint);
+  EXPECT_FALSE(third->HasColorFilter());
+}
+
+TEST(DisplayListStoragePool, ListCanOutlivePool) {
+  std::unique_ptr<skity::DisplayList> list;
+  std::weak_ptr<skity::DisplayListStoragePool> lifetime;
+  const auto rect = skity::Rect::MakeWH(3, 4);
+  const skity::Paint paint;
+  {
+    auto pool = std::make_shared<skity::DisplayListStoragePool>(1, 4096);
+    lifetime = pool;
+    skity::PictureRecorder recorder(pool);
+    recorder.BeginRecording();
+    recorder.GetRecordingCanvas()->DrawRect(rect, paint);
+    list = recorder.FinishRecording();
+  }
+  EXPECT_TRUE(lifetime.expired());
+  testing::StrictMock<MockCanvas> target;
+  EXPECT_CALL(target, OnDrawRect(rect, paint));
+  list->Draw(&target);
+  list.reset();
+}
+
+TEST(DisplayListStoragePool, RestartAndAbandonReleaseRecordedResources) {
+  const auto record_blobs = [](skity::PictureRecorder& recorder) {
+    auto blob =
+        std::make_shared<skity::TextBlob>(std::vector<skity::TextRun>{});
+    for (int i = 0; i < 100; ++i) {
+      recorder.GetRecordingCanvas()->DrawTextBlob(blob, 0, 0, skity::Paint{});
+    }
+    return std::weak_ptr<skity::TextBlob>(blob);
+  };
+  for (bool pooled : {false, true}) {
+    auto pool = pooled
+                    ? std::make_shared<skity::DisplayListStoragePool>(1, 65536)
+                    : nullptr;
+    std::weak_ptr<skity::TextBlob> lifetime;
+    {
+      skity::PictureRecorder recorder(pool);
+      recorder.BeginRecording();
+      lifetime = record_blobs(recorder);
+      EXPECT_FALSE(lifetime.expired());
+      recorder.BeginRecording();
+      EXPECT_TRUE(lifetime.expired());
+      lifetime = record_blobs(recorder);
+      EXPECT_FALSE(lifetime.expired());
+    }
+    EXPECT_TRUE(lifetime.expired());
+    PoolRecording next(pool);
+    next.DrawUntilCapacity(1);
+    if (pooled) {
+      EXPECT_GT(next.builder.allocated_, 4096u);
+    } else {
+      EXPECT_EQ(next.builder.allocated_, 4096u);
+    }
+  }
+}
 
 TEST(DisplayList, SharesTextBlob) {
   auto blob = std::make_shared<skity::TextBlob>(std::vector<skity::TextRun>{});

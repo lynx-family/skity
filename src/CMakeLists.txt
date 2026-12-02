@@ -86,6 +86,7 @@ target_sources(
   ${CMAKE_CURRENT_LIST_DIR}/recorder/display_list_region.hpp
   ${CMAKE_CURRENT_LIST_DIR}/recorder/display_list_rtree.cc
   ${CMAKE_CURRENT_LIST_DIR}/recorder/display_list_rtree.hpp
+  ${CMAKE_CURRENT_LIST_DIR}/recorder/display_list_storage_pool.cc
   ${CMAKE_CURRENT_LIST_DIR}/recorder/picture_recorder.cc
   ${CMAKE_CURRENT_LIST_DIR}/recorder/recorded_op.hpp
   ${CMAKE_CURRENT_LIST_DIR}/recorder/recording_canvas.cc

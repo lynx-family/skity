@@ -48,6 +48,7 @@ set(SKITY_PUBLIC_HEADERS
   ${CMAKE_CURRENT_LIST_DIR}/skity/text/typeface.hpp
   ${CMAKE_CURRENT_LIST_DIR}/skity/text/utf.hpp
   ${CMAKE_CURRENT_LIST_DIR}/skity/recorder/display_list.hpp
+  ${CMAKE_CURRENT_LIST_DIR}/skity/recorder/display_list_storage_pool.hpp
   ${CMAKE_CURRENT_LIST_DIR}/skity/recorder/picture_recorder.hpp
   ${CMAKE_CURRENT_LIST_DIR}/skity/recorder/recording_canvas.hpp
 )

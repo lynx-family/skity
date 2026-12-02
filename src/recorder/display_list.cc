@@ -3,11 +3,13 @@
 // LICENSE file in the root directory of this source tree.
 
 #include <limits>
+#include <optional>
 #include <skity/recorder/display_list.hpp>
 #include <type_traits>
 #include <vector>
 
 #include "src/logging.hpp"
+#include "src/recorder/display_list_builder.hpp"
 #include "src/recorder/display_list_rtree.hpp"
 #include "src/recorder/recorded_op.hpp"
 
@@ -195,6 +197,13 @@ void ReplayRecordedOp(Canvas *canvas, const RecordedOp *op,
 
 }  // namespace
 
+// Optional recording features share one allocation and one slot in DisplayList.
+struct DisplayList::RecordingData {
+  std::weak_ptr<DisplayListStoragePool> pool;
+  size_t capacity = 0;
+  std::optional<DisplayListRTree> rtree;
+};
+
 DisplayList::DisplayList() {}
 
 DisplayList::DisplayList(DisplayListStorage &&storage, size_t byte_count,
@@ -207,22 +216,22 @@ DisplayList::DisplayList(DisplayListStorage &&storage, size_t byte_count,
       properties_(properties) {}
 
 DisplayList::~DisplayList() {
-  uint8_t *ptr = const_cast<DisplayListStorage &>(storage_).get();
-  DisposeOps(ptr, ptr + byte_count_);
+  if (recording_data_) {
+    auto pool = recording_data_->pool.lock();
+    DisposeStorage(storage_, byte_count_, recording_data_->capacity,
+                   pool.get());
+  } else if (auto* ptr = storage_.get()) {
+    DisposeOps(ptr, ptr + byte_count_);
+  }
 }
 
 Paint *DisplayList::GetOpPaintByOffset(RecordedOpOffset offset) {
-  if (!offset.IsValid()) {
+  if (!offset.IsValid() ||
+      static_cast<size_t>(offset.GetValue()) >= byte_count_) {
     return nullptr;
   }
 
-  uint8_t *start = const_cast<DisplayListStorage &>(storage_).get();
-  uint8_t *end = start + byte_count_;
-  uint8_t *ptr = start + offset.GetValue();
-  if (ptr < start || ptr >= end) {
-    return nullptr;
-  }
-
+  uint8_t* ptr = storage_.get() + offset.GetValue();
   auto op = reinterpret_cast<RecordedOp *>(ptr);
   switch (op->type) {
     case RecordedOpType::kDrawLine: {
@@ -304,26 +313,37 @@ void DisplayList::PreparePathCaches() {
   }
 }
 
-void DisplayList::SetRTree(std::unique_ptr<DisplayListRTree> rtree) {
-  rtree_ = std::move(rtree);
+void DisplayList::SetRecordingData(DisplayListBuilder& builder) {
+  recording_data_ = std::make_unique<RecordingData>();
+  recording_data_->pool = builder.pool_;
+  recording_data_->capacity = builder.allocated_;
+  if (builder.build_rtree_) {
+    recording_data_->rtree.emplace(std::move(builder.spatial_ops_));
+  }
+}
+
+const DisplayListRTree* DisplayList::GetRTree() const {
+  return recording_data_ && recording_data_->rtree ? &*recording_data_->rtree
+                                                   : nullptr;
 }
 
 std::vector<RecordedOpOffset> DisplayList::Search(const Rect &rect) const {
-  if (!rtree_) {
-    return {};
+  if (auto* rtree = GetRTree()) {
+    return rtree->Search(rect);
   }
-  return rtree_->Search(rect);
+  return {};
 }
 
 std::vector<Rect> DisplayList::SearchNonOverlappingDrawnRects(
     const Rect &rect) const {
-  if (!rtree_) {
-    return {};
+  if (auto* rtree = GetRTree()) {
+    return rtree->SearchNonOverlappingDrawnRects(rect);
   }
-  return rtree_->SearchNonOverlappingDrawnRects(rect);
+  return {};
 }
 
-void DisplayList::DisposeOps(uint8_t *ptr, uint8_t *end) {
+namespace {
+void DisposeRecordedOps(uint8_t* ptr, uint8_t* end) {
   while (ptr < end) {
     auto op = reinterpret_cast<const RecordedOp *>(ptr);
     ptr += op->size;
@@ -344,9 +364,25 @@ void DisplayList::DisposeOps(uint8_t *ptr, uint8_t *end) {
     }
   }
 }
+}  // namespace
+
+void DisplayList::DisposeOps(uint8_t* ptr, uint8_t* end) {
+  DisposeRecordedOps(ptr, end);
+}
+
+void DisplayList::DisposeStorage(DisplayListStorage& storage, size_t used,
+                                 size_t capacity,
+                                 DisplayListStoragePool* pool) {
+  if (auto* ptr = storage.get()) {
+    DisposeRecordedOps(ptr, ptr + used);
+    if (pool) {
+      pool->Recycle(storage, capacity);
+    }
+  }
+}
 
 void DisplayList::Draw(Canvas *canvas) const {
-  if (canvas == nullptr) {
+  if (canvas == nullptr || Empty()) {
     return;
   }
 
@@ -370,12 +406,13 @@ void DisplayList::Draw(Canvas *canvas, const Rect &cull_rect) const {
     return;
   }
 
-  if (!rtree_) {
+  const auto* rtree = GetRTree();
+  if (!rtree) {
     Draw(canvas);
     return;
   }
 
-  auto target_offsets = Search(cull_rect);
+  auto target_offsets = rtree->Search(cull_rect);
   if (target_offsets.empty()) {
     return;
   }

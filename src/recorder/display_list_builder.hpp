@@ -13,7 +13,6 @@
 #include <vector>
 
 #include "src/logging.hpp"
-#include "src/recorder/display_list_rtree.hpp"
 #include "src/recorder/recorded_op.hpp"
 
 namespace skity {
@@ -32,10 +31,33 @@ struct DisplayListBuilder {
 
   explicit DisplayListBuilder(
       const Rect& cull_rect = kMaxCullRect,
-      const DisplayListBuildOptions& options = DisplayListBuildOptions{})
+      const DisplayListBuildOptions& options = DisplayListBuildOptions{},
+      std::shared_ptr<DisplayListStoragePool> pool = nullptr)
       : bounds_(Rect::MakeEmpty()),
         cull_rect_(cull_rect),
-        build_rtree_(options.build_rtree) {}
+        build_rtree_(options.build_rtree),
+        pool_(std::move(pool)) {}
+
+  ~DisplayListBuilder() {
+    // A recorder may be destroyed or restarted before FinishRecording().
+    if (storage_.get()) {
+      DisplayList::DisposeStorage(storage_, used_, allocated_, pool_.get());
+    }
+  }
+
+  void GrowStorage(size_t required) {
+    if (!allocated_ && pool_) {
+      allocated_ = pool_->Acquire(storage_);
+      if (required <= allocated_) {
+        return;
+      }
+    }
+    const size_t capacity = GrowCapacity(allocated_, required);
+    CHECK(capacity >= required);
+    storage_.realloc(capacity);
+    CHECK(storage_.get() != nullptr);
+    allocated_ = capacity;
+  }
 
   DisplayListStorage storage_;
   size_t used_ = 0;
@@ -47,9 +69,8 @@ struct DisplayListBuilder {
   std::unique_ptr<DisplayList> GetDisplayList() {
     auto display_list = std::make_unique<DisplayList>(
         std::move(storage_), used_, render_op_count_, bounds_, properties_);
-    if (build_rtree_) {
-      display_list->SetRTree(
-          std::make_unique<DisplayListRTree>(std::move(spatial_ops_)));
+    if (build_rtree_ || (pool_ && allocated_)) {
+      display_list->SetRecordingData(*this);
     }
     return display_list;
   }
@@ -74,6 +95,7 @@ struct DisplayListBuilder {
   bool build_rtree_ = false;
   std::vector<std::pair<Rect, int32_t>> spatial_ops_;
   std::vector<int32_t> save_op_stack_;
+  std::shared_ptr<DisplayListStoragePool> pool_;
 };
 
 }  // namespace skity
