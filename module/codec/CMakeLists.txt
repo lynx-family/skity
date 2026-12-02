@@ -120,10 +120,19 @@ if (SKITY_ENABLE_CODEC_GIF)
 
 endif()
 
+# libturbojpeg keeps its error string in thread-local storage. Compiled without
+# -fPIC, both Clang and GCC emit local-exec TLS relocations
+# (R_X86_64_TPOFF32) for it, and those cannot be linked into the shared
+# skity-codec library. zlib and libpng already build with -fPIC on Linux.
+set(SKITY_LIBJPEG_C_FLAGS "${CMAKE_C_FLAGS}")
+if (LINUX OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  string(APPEND SKITY_LIBJPEG_C_FLAGS " -fPIC")
+endif()
+
 set(SKITY_LIBJPEG_ARGS
   -DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}/third_party/libjpeg-turbo
   -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
-  -DCMAKE_C_FLAGS=${CMAKE_C_FLAGS}
+  -DCMAKE_C_FLAGS=${SKITY_LIBJPEG_C_FLAGS}
   -DENABLE_SHARED=OFF
   -DCMAKE_INSTALL_MESSAGE=NEVER
   -DCMAKE_MESSAGE_LOG_LEVEL=ERROR
