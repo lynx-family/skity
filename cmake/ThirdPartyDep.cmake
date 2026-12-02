@@ -91,6 +91,22 @@ endif()
 if (NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND NOT ANDROID AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT CMAKE_SYSTEM_NAME STREQUAL "OHOS" AND NOT SKITY_USE_SELF_LIBCXX AND NOT EMSCRIPTEN)
   include(ExternalProject)
 
+  # zlib and libpng are plain C libraries consumed as static archives. Under
+  # the ClangCL toolset their nested builds use the generator's default
+  # (MSVC) toolset instead: ClangCL prepends clang's resource headers to
+  # IncludePath, MSBuild exports that as INCLUDE, and rc.exe cannot parse
+  # them - zlib1.rc dies with RC1012 in __stddef_ptrdiff_t.h. The archives
+  # are ABI-compatible with the clang-cl built skity (same CRT, /MD).
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_GENERATOR MATCHES "^Visual Studio")
+    set(SKITY_TP_GENERATOR
+        CMAKE_GENERATOR "${CMAKE_GENERATOR}"
+        CMAKE_GENERATOR_PLATFORM "${CMAKE_GENERATOR_PLATFORM}"
+        CMAKE_GENERATOR_TOOLSET ""
+        CMAKE_GENERATOR_INSTANCE "${CMAKE_GENERATOR_INSTANCE}")
+  else()
+    set(SKITY_TP_GENERATOR)
+  endif()
+
   set(SKITY_ZLIB_C_FLAGS "")
 
   # check if build on linux
@@ -101,6 +117,7 @@ if (NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND NOT ANDROID AND NOT CMAKE_SYSTEM
   ExternalProject_Add(zlib
     SOURCE_DIR ${CMAKE_SOURCE_DIR}/third_party/zlib
     PREFIX ${CMAKE_BINARY_DIR}/third_party/zlib_build
+    ${SKITY_TP_GENERATOR}
     CMAKE_ARGS
     -DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}/third_party/zlib
     -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
@@ -168,6 +185,7 @@ if (NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "OHOS" AND NOT ${SKITY_CT_
   ExternalProject_Add(libpng
     SOURCE_DIR ${SKITY_ROOT}/third_party/libpng
     PREFIX ${CMAKE_CURRENT_BINARY_DIR}/third_party/libpng_build
+    ${SKITY_TP_GENERATOR}
     CMAKE_ARGS
     ${PNG_CONFIG_ARGS}
   )
