@@ -33,7 +33,33 @@ struct RecordedOp;
 struct DisplayListBuilder;
 class DisplayListRTree;
 
-// Manages a buffer allocated with malloc.
+// Allocates the contiguous operation buffer of each recorded DisplayList.
+struct DLAllocator {
+  // A nonempty block has malloc-aligned data and a capacity in writable bytes.
+  struct Block {
+    void* data = nullptr;
+    size_t capacity = 0;
+  };
+
+  // Borrowed until the recorder and all its lists have finished using it.
+  // Callbacks for separate recordings may run concurrently.
+  void* context = nullptr;
+
+  // Optional. On the first write, transfer an exclusive block or return {}.
+  Block (*acquire_initial)(void* context) = nullptr;
+
+  // Required. Allocate when old_block is {}, otherwise grow it, preserving
+  // its contents. Return malloc-aligned storage with at least new_capacity
+  // bytes. On success the callback takes care of the old allocation.
+  // Returning null leaves it intact and Skity terminates on allocation failure.
+  void* (*realloc)(Block old_block, size_t new_capacity,
+                   void* context) = nullptr;
+
+  // Required. Called once for the final block after its ops are destroyed,
+  // on the thread that discards the recording or destroys the finished list.
+  void (*free)(Block block, void* context) = nullptr;
+};
+
 class DisplayListStorage {
  public:
   DisplayListStorage() = default;
@@ -41,16 +67,44 @@ class DisplayListStorage {
 
   uint8_t* get() { return ptr_.get(); }
   const uint8_t* get() const { return ptr_.get(); }
+  size_t capacity() const { return ptr_.get_deleter().capacity; }
 
-  void realloc(size_t count) {
-    ptr_.reset(static_cast<uint8_t*>(std::realloc(ptr_.release(), count)));
-  }
+  void realloc(size_t count) { Reallocate(count, {}); }
 
  private:
+  friend struct DisplayListBuilder;
+
+  void Reallocate(size_t count, const DLAllocator& allocator) {
+    void* data = allocator.realloc
+                     ? allocator.realloc({get(), capacity()}, count,
+                                         allocator.context)
+                     : std::realloc(get(), count);
+    if (!data && count) {
+      std::abort();
+    }
+    Adopt({data, count}, allocator);
+  }
+
+  void Adopt(DLAllocator::Block block, const DLAllocator& allocator) {
+    ptr_.release();  // A successful realloc has already consumed the old block.
+    ptr_.get_deleter() = {allocator.free, allocator.context, block.capacity};
+    ptr_.reset(static_cast<uint8_t*>(block.data));
+  }
+
   struct FreeDeleter {
-    void operator()(uint8_t* p) { std::free(p); }
+    decltype(DLAllocator::free) free = nullptr;
+    void* context = nullptr;
+    size_t capacity = 0;
+
+    void operator()(uint8_t* data) const {
+      if (free) {
+        free({data, capacity}, context);
+      } else {
+        std::free(data);
+      }
+    }
   };
-  std::unique_ptr<uint8_t, FreeDeleter> ptr_;
+  std::unique_ptr<uint8_t, FreeDeleter> ptr_{nullptr, FreeDeleter{}};
 };
 
 class SKITY_API DisplayList {
@@ -106,6 +160,7 @@ class SKITY_API DisplayList {
   std::vector<Rect> SearchNonOverlappingDrawnRects(const Rect& rect) const;
 
  private:
+  static void DisposeRecordedOps(uint8_t* ptr, uint8_t* end);
   void PreparePathCaches();
   void SetRTree(std::unique_ptr<DisplayListRTree> rtree);
 

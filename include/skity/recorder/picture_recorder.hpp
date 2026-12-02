@@ -21,6 +21,7 @@ struct SKITY_API DisplayListBuildOptions {
 class SKITY_API PictureRecorder {
  public:
   PictureRecorder();
+  explicit PictureRecorder(DLAllocator allocator);
   ~PictureRecorder();
 
   RecordingCanvas* GetRecordingCanvas();
@@ -32,6 +33,7 @@ class SKITY_API PictureRecorder {
   std::unique_ptr<DisplayList> FinishRecording();
 
  private:
+  DLAllocator allocator_;
   std::unique_ptr<DisplayListBuilder> dp_builder_;
   std::unique_ptr<RecordingCanvas> canvas_;
 };

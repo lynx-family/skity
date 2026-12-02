@@ -3,6 +3,7 @@
 // LICENSE file in the root directory of this source tree.
 
 #include <cstddef>
+#include <limits>
 #include <skity/recorder/recording_canvas.hpp>
 
 #include "src/recorder/display_list_builder.hpp"
@@ -27,12 +28,11 @@ static constexpr T AlignPtr(T x) {
 template <typename T, typename... Args>
 void RecordingCanvas::Push(Args&&... args) {
   constexpr size_t size = AlignPtr(sizeof(T));
+  // Save/restore and spatial-index offsets are signed 32-bit byte offsets.
+  CHECK(dp_builder_->used_ <= std::numeric_limits<int32_t>::max() - size);
   const size_t required = dp_builder_->used_ + size;
-  if (required > dp_builder_->allocated_) {
-    const size_t capacity =
-        DisplayListBuilder::GrowCapacity(dp_builder_->allocated_, required);
-    dp_builder_->storage_.realloc(capacity);
-    dp_builder_->allocated_ = capacity;
+  if (required > dp_builder_->storage_.capacity()) {
+    dp_builder_->GrowStorage(required);
   }
 
   auto op =
