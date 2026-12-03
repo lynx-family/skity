@@ -505,6 +505,28 @@ TEST(DWriteFontStabilityTest,
       typeface, 'g', MakePaint(ColorSetRGB(246, 246, 246)), 14.f, false));
 }
 
+TEST(DWriteTypefaceTest, ReturnsNominalGlyphsForEmojiFamily) {
+  auto manager = InitFontManagerDWrite();
+  ASSERT_NE(manager, nullptr);
+  auto face = MakeDataTypeface(manager, "NotoColorEmoji.ttf");
+  ASSERT_NE(face, nullptr);
+
+  // In this font's cmap the family's U+200D joiners map to 12 and space to 1.
+  // The surrogate, out-of-range value, and missing 'A' all map to .notdef.
+  constexpr std::array<uint32_t, 11> kCodepoints = {
+      0x1F468, 0x200D, 0x1F469,  0x200D, 0x1F467, 0x200D,
+      0x1F466, 0xD800, 0x110000, 'A',    ' '};
+  constexpr std::array<GlyphID, kCodepoints.size()> kExpected = {
+      625, 12, 880, 12, 619, 12, 613, 0, 0, 0, 1};
+  std::array<GlyphID, kCodepoints.size()> glyphs{};
+  face->UnicharsToGlyphs(kCodepoints.data(), static_cast<int>(glyphs.size()),
+                         glyphs.data());
+  EXPECT_EQ(kExpected, glyphs);
+  for (size_t i = 0; i < kCodepoints.size(); ++i) {
+    EXPECT_EQ(kExpected[i], face->UnicharToGlyph(kCodepoints[i])) << i;
+  }
+}
+
 TEST(DWriteFontStabilityTest, ColorEmojiFakeBoldKeepsColorBitmapFormat) {
   auto manager = InitFontManagerDWrite();
   ASSERT_NE(manager, nullptr) << "InitFontManagerDWrite returned null.";

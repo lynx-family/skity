@@ -1270,14 +1270,11 @@ class TypefaceDWrite : public Typeface {
       return;
     }
 
-    ScopedComPtr<IDWriteTextAnalyzer> analyzer;
-    if (FAILED(factory_->CreateTextAnalyzer(&analyzer))) {
-      std::memset(glyphs, 0, static_cast<size_t>(count) * sizeof(GlyphID));
-      return;
-    }
-
-    for (int i = 0; i < count; i++) {
-      glyphs[i] = MapUnicharToGlyph(analyzer.get(), chars[i]);
+    // Shapers consume nominal cmap glyphs, including default ignorables such
+    // as the zero-width joiner used by emoji ligatures.
+    if (FAILED(font_face_->GetGlyphIndices(chars, static_cast<UINT32>(count),
+                                           glyphs))) {
+      std::fill_n(glyphs, count, GlyphID{0});
     }
   }
 
@@ -1410,45 +1407,6 @@ class TypefaceDWrite : public Typeface {
   }
 
  private:
-  GlyphID MapUnicharToGlyph(IDWriteTextAnalyzer* analyzer,
-                            uint32_t codepoint) const {
-    if (!analyzer || codepoint > 0x10FFFF ||
-        (codepoint >= 0xD800 && codepoint <= 0xDFFF)) {
-      return 0;
-    }
-
-    WCHAR text[2] = {};
-    UINT32 text_length = 0;
-    if (codepoint <= 0xFFFF) {
-      text[0] = static_cast<WCHAR>(codepoint);
-      text_length = 1;
-    } else {
-      codepoint -= 0x10000;
-      text[0] = static_cast<WCHAR>(0xD800 + (codepoint >> 10));
-      text[1] = static_cast<WCHAR>(0xDC00 + (codepoint & 0x3FF));
-      text_length = 2;
-    }
-
-    DWRITE_SCRIPT_ANALYSIS script_analysis = {};
-    UINT16 cluster_map[2] = {};
-    DWRITE_SHAPING_TEXT_PROPERTIES text_props[2] = {};
-    UINT16 glyph_indices[8] = {};
-    DWRITE_SHAPING_GLYPH_PROPERTIES glyph_props[8] = {};
-    UINT32 actual_glyph_count = 0;
-    HRESULT hr = analyzer->GetGlyphs(
-        text, text_length, font_face_.get(), FALSE, FALSE, &script_analysis,
-        locale_name_.empty() ? nullptr : locale_name_.c_str(), nullptr, nullptr,
-        nullptr, 0,
-        static_cast<UINT32>(sizeof(glyph_indices) / sizeof(glyph_indices[0])),
-        cluster_map, text_props, glyph_indices, glyph_props,
-        &actual_glyph_count);
-    if (FAILED(hr) || actual_glyph_count == 0) {
-      return 0;
-    }
-
-    return glyph_indices[0];
-  }
-
   ScopedComPtr<IDWriteFactory> factory_;
   std::shared_ptr<RegisteredFontFileLoader> registered_loader_;
   std::shared_ptr<RegisteredFontCollectionLoader> registered_collection_loader_;
