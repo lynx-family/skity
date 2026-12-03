@@ -7,7 +7,7 @@
 
 // clang-format off
 #include "src/text/ports/win/dwrite_version.hpp"
-#include <dwrite.h>
+#include "src/text/ports/win/dwrite_utils.hpp"
 // clang-format on
 
 #include <memory>
@@ -18,7 +18,6 @@
 #include <string>
 #include <vector>
 
-#include "src/text/ports/win/dwrite_utils.hpp"
 #include "src/text/ports/win/scoped_com_ptr.hpp"
 
 namespace skity {
