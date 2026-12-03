@@ -256,6 +256,41 @@ TEST(Matrix, Invert) {
   }
 }
 
+TEST(Matrix, InvertSmallRotatedAffine) {
+  // Map a 2048-unit em to 28 px in either Y direction. At the smallest
+  // scale the determinant underflows in float, but the inverse still fits.
+  const float glyph_scale = 28.f / 2048.f;
+  for (float scale_y : {glyph_scale, -glyph_scale, 1e-24f}) {
+    SCOPED_TRACE(scale_y);
+    auto matrix = skity::Matrix::Scale(std::abs(scale_y), scale_y) *
+                  skity::Matrix::Translate(512.f, -800.f) *
+                  skity::Matrix::RotateDeg(35.f);
+    const skity::Vec2 original(1800.f, -540.f);
+    skity::Vec2 device, restored;
+    matrix.MapPoints(&device, &original, 1);
+
+    EXPECT_TRUE(matrix.Invert(nullptr));
+    ASSERT_TRUE(matrix.Invert(&matrix));
+    matrix.MapPoints(&restored, &device, 1);
+    EXPECT_NEAR(original.x, restored.x, .001f);
+    EXPECT_NEAR(original.y, restored.y, .001f);
+  }
+}
+
+TEST(Matrix, RejectUnstableSmallAffineInverse) {
+  const float scale = 28.f / 2048.f;
+  for (float ratio : {1.f, 1.00001f}) {
+    skity::Matrix matrix(scale, scale, 0.f, scale, ratio * scale, 0.f, 0.f, 0.f,
+                         1.f);
+    EXPECT_FALSE(matrix.Invert(nullptr));
+  }
+
+  auto matrix =
+      skity::Matrix::Scale(1e-24f, 1e-24f) * skity::Matrix::RotateDeg(35.f);
+  matrix.SetTranslateX(std::numeric_limits<float>::max());
+  EXPECT_FALSE(matrix.Invert(nullptr));
+}
+
 TEST(Matrix, Set9) {
   auto m = skity::Matrix();
   float data[9] = {
@@ -841,8 +876,7 @@ TEST(Matrix, MapRectScaleTranslateAndFallback) {
   const Rect rects[] = {
       Rect::MakeLTRB(-2, 3, 5, 7),          Rect::MakeLTRB(5, 7, -2, 3),
       Rect::MakeLTRB(0, 0, 0, 0),           Rect::MakeLTRB(0, 0, 0, 7),
-      Rect::MakeLTRB(-max, -max, max, max),
-      Rect::MakeLTRB(1.5f, 0, 2, 1)};
+      Rect::MakeLTRB(-max, -max, max, max), Rect::MakeLTRB(1.5f, 0, 2, 1)};
 
   auto check = [&](const Matrix& matrix) {
     for (const auto& src : rects) {
