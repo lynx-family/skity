@@ -670,30 +670,22 @@ bool configure_paint(ColorContext context, const FT_COLR_Paint& colr_paint,
         return true;
       }
 
-      float pos_range = positions.back() - positions.front();
-      if (pos_range != 1.f || positions.front() != 0.f) {
-        Vec2 start_to_end = Vec2{end - start};
-        float scale_factor = 1 / pos_range;
-        float pos_start_offset = positions.front();
+      const float first_stop = positions.front();
+      const float last_stop = positions.back();
+      if (first_stop != 0.f || last_stop != 1.f) {
+        // Both stop circles are interpolated from the original start circle.
+        const Point original_center = start;
+        const float original_radius = start_radius;
+        const Vec4 center_delta = end - original_center;
+        const float radius_delta = end_radius - original_radius;
+        start = original_center + center_delta * first_stop;
+        end = original_center + center_delta * last_stop;
+        start_radius = original_radius + radius_delta * first_stop;
+        end_radius = original_radius + radius_delta * last_stop;
 
-        Vec2 start_offset = start_to_end;
-        start_offset.x *= positions.front();
-        start_offset.y *= positions.front();
-        Vec2 end_offset = start_to_end;
-        end_offset.x *= positions.back();
-        end_offset.y *= positions.back();
-
-        start.x += start_offset.x;
-        start.y += start_offset.y;
-        end.x = start.x + end_offset.x;
-        end.y = start.y + end_offset.y;
-
-        float radius_diff = end_radius - start_radius;
-        start_radius = start_radius + positions.front() * radius_diff;
-        end_radius = start_radius + positions.back() * radius_diff;
-
+        const float scale = 1.f / (last_stop - first_stop);
         for (auto& pos : positions) {
-          pos = (pos - pos_start_offset) * scale_factor;
+          pos = (pos - first_stop) * scale;
         }
       }
 
