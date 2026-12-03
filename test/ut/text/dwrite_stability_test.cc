@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -28,12 +29,15 @@
 #include <string>
 #include <vector>
 
-#include "concurrent_runner.h"
+#include "src/base/fixed_types.hpp"
 #include "src/base/platform/win/str_conversion.hpp"
 #include "src/render/text/text_transform.hpp"
 #include "src/text/ports/win/dwrite_utils.hpp"
 #include "src/text/ports/win/scoped_com_ptr.hpp"
+#include "src/text/ports/win/typeface_win.hpp"
+#include "src/text/scaler_context.hpp"
 #include "src/text/scaler_context_desc.hpp"
+#include "test/ut/text/concurrent_runner.h"
 
 namespace skity {
 
@@ -111,6 +115,27 @@ ScopedComPtr<IDWriteFactory> MakeTestDWriteFactory() {
     return ScopedComPtr<IDWriteFactory>(nullptr);
   }
   return ScopedComPtr<IDWriteFactory>(factory);
+}
+
+void OpenTestDWriteFontFace(IDWriteFactory* factory, const char* name,
+                            IDWriteFontFace** face) {
+  std::wstring path;
+  ASSERT_TRUE(
+      SUCCEEDED(StrConversion::StringToWideString(FontPath(name), &path)));
+  ScopedComPtr<IDWriteFontFile> file;
+  ASSERT_TRUE(SUCCEEDED(
+      factory->CreateFontFileReference(path.c_str(), nullptr, &file)));
+  BOOL supported = FALSE;
+  DWRITE_FONT_FILE_TYPE file_type = DWRITE_FONT_FILE_TYPE_UNKNOWN;
+  DWRITE_FONT_FACE_TYPE face_type = DWRITE_FONT_FACE_TYPE_UNKNOWN;
+  UINT32 face_count = 0;
+  ASSERT_TRUE(SUCCEEDED(
+      file->Analyze(&supported, &file_type, &face_type, &face_count)));
+  ASSERT_TRUE(supported);
+  ASSERT_GT(face_count, 0u);
+  IDWriteFontFile* files[] = {file.get()};
+  ASSERT_TRUE(SUCCEEDED(factory->CreateFontFace(
+      face_type, 1, files, 0, DWRITE_FONT_SIMULATIONS_NONE, face)));
 }
 
 const char* GlyphFormatName(GlyphFormat format) {
@@ -236,6 +261,118 @@ bool ExerciseGlyphPipeline(const std::shared_ptr<Typeface>& typeface,
   return true;
 }
 
+void MeasureGlyphCoverageCenter(ScalerContext& context, PackedGlyphID id,
+                                const StrokeDesc& stroke, float scale,
+                                Vec2* center) {
+  GlyphData glyph(id.GetGlyphID());
+  SK_AT_SCOPE_EXIT(ReleaseOwnedImage(&glyph));
+  context.MakeGlyph(&glyph);
+  context.GetImageInfo(id, &glyph, stroke);
+  const auto info = glyph.Image();
+  context.GetImage(id, &glyph, stroke);
+  const auto& image = glyph.Image();
+  ASSERT_NE(image.buffer, nullptr);
+  ASSERT_EQ(image.format, BitmapFormat::kGray8);
+  EXPECT_EQ(info.origin_x, image.origin_x);
+  EXPECT_EQ(info.origin_y, image.origin_y);
+  EXPECT_EQ(info.width, image.width);
+  EXPECT_EQ(info.height, image.height);
+
+  const float left = image.origin_x * scale + id.GetSubpixelXPhase() * 0.25f;
+  const float top = -image.origin_y * scale + id.GetSubpixelYPhase() * 0.25f;
+  EXPECT_NEAR(left, std::round(left), 1e-5f);
+  EXPECT_NEAR(top, std::round(top), 1e-5f);
+
+  double coverage = 0;
+  double weighted_x = 0;
+  double weighted_y = 0;
+  for (int y = 0; y < image.height; ++y) {
+    const uint8_t* row = image.buffer + y * image.RowBytes();
+    for (int x = 0; x < image.width; ++x) {
+      const double alpha = row[x];
+      coverage += alpha;
+      weighted_x += alpha * (x + 0.5);
+      weighted_y += alpha * (y + 0.5);
+    }
+  }
+  ASSERT_GT(coverage, 0);
+  *center = {left + weighted_x / coverage, top + weighted_y / coverage};
+}
+
+class DWriteScalerContextTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    factory_ = MakeTestDWriteFactory();
+    ASSERT_TRUE(factory_);
+    ASSERT_NO_FATAL_FAILURE(OpenTestDWriteFontFace(
+        factory_.get(), "Roboto-Regular.ttf", &font_face_));
+  }
+
+  void ExpectPackedPhaseOffsets(Paint::Style style, bool embolden) {
+    auto face = MakeDWriteTypeface(factory_.get(), font_face_.get(), nullptr,
+                                   nullptr, L"");
+    ASSERT_NE(face, nullptr);
+    const GlyphID id = face->UnicharToGlyph('S');
+    ASSERT_NE(id, 0);
+    Font font(face, 36.f);
+    font.SetSubpixel(true);
+    font.SetEmbolden(embolden);
+    const Paint paint = MakePaint(Color_BLACK, style);
+    const StrokeDesc stroke{style == Paint::kStroke_Style,
+                            paint.GetStrokeWidth(), paint.GetStrokeCap(),
+                            paint.GetStrokeJoin(), paint.GetStrokeMiter()};
+    for (float scale : {1.f, 2.f}) {
+      SCOPED_TRACE(::testing::Message() << "scale=" << scale);
+      auto desc =
+          ScalerContextDesc::MakeTransformed(font, paint, scale, Matrix22{});
+      // Measure coverage before foreground gamma changes the pixel weights.
+      desc.scaler_flags |= ScalerContextDesc::kGenerateRawA8MaskFlag;
+      auto context = face->CreateScalerContext(&desc);
+      ASSERT_NE(context, nullptr);
+      auto measure = [&](uint8_t x_phase, uint8_t y_phase, Vec2* center) {
+        MeasureGlyphCoverageCenter(*context,
+                                   PackedGlyphID(id, x_phase, y_phase), stroke,
+                                   scale, center);
+      };
+      Vec2 baseline, right, down;
+      ASSERT_NO_FATAL_FAILURE(measure(0, 0, &baseline));
+      ASSERT_NO_FATAL_FAILURE(measure(1, 0, &right));
+      ASSERT_NO_FATAL_FAILURE(measure(0, 3, &down));
+
+      // Allow half a phase for quantization of the A8 coverage.
+      constexpr float kTolerance = 0.125f;
+      EXPECT_NEAR(right.x - baseline.x, 0.25f, kTolerance);
+      EXPECT_NEAR(right.y - baseline.y, 0.f, kTolerance);
+      EXPECT_NEAR(down.x - baseline.x, 0.f, kTolerance);
+      EXPECT_NEAR(down.y - baseline.y, 0.75f, kTolerance);
+    }
+  }
+
+  ScopedComPtr<IDWriteFactory> factory_;
+  ScopedComPtr<IDWriteFontFace> font_face_;
+};
+
+TEST_F(DWriteScalerContextTest, RasterizesPackedPhasesInDevicePixels) {
+  ScopedComPtr<IDWriteFactory2> factory2;
+  ScopedComPtr<IDWriteFontFace2> face2;
+  const HRESULT factory_result = factory_->QueryInterface(&factory2);
+  const HRESULT face_result = font_face_->QueryInterface(&face2);
+  if (factory_result == E_NOINTERFACE || face_result == E_NOINTERFACE) {
+    GTEST_SKIP() << "Native grayscale glyph analysis requires DirectWrite 2.";
+  }
+  ASSERT_TRUE(SUCCEEDED(factory_result));
+  ASSERT_TRUE(SUCCEEDED(face_result));
+  ExpectPackedPhaseOffsets(Paint::kFill_Style, false);
+}
+
+TEST_F(DWriteScalerContextTest, RasterizesFakeBoldPackedPhasesInDevicePixels) {
+  ExpectPackedPhaseOffsets(Paint::kFill_Style, true);
+}
+
+TEST_F(DWriteScalerContextTest, RasterizesStrokePackedPhasesInDevicePixels) {
+  ExpectPackedPhaseOffsets(Paint::kStroke_Style, false);
+}
+
 TEST(DWriteFontStabilityTest, DataBackedAndTtcFacesSurviveRepeatedUse) {
   auto manager = InitFontManagerDWrite();
   ASSERT_NE(manager, nullptr);
@@ -313,28 +450,9 @@ TEST(DWriteFontStabilityTest,
   auto factory = MakeTestDWriteFactory();
   ASSERT_TRUE(factory);
 
-  std::wstring font_path;
-  ASSERT_TRUE(SUCCEEDED(StrConversion::StringToWideString(
-      FontPath("RobotoFlex-Regular.ttf"), &font_path)));
-
-  ScopedComPtr<IDWriteFontFile> font_file;
-  ASSERT_TRUE(SUCCEEDED(factory->CreateFontFileReference(font_path.c_str(),
-                                                         nullptr, &font_file)));
-
-  BOOL is_supported = FALSE;
-  DWRITE_FONT_FILE_TYPE file_type = DWRITE_FONT_FILE_TYPE_UNKNOWN;
-  DWRITE_FONT_FACE_TYPE face_type = DWRITE_FONT_FACE_TYPE_UNKNOWN;
-  UINT32 face_count = 0;
-  ASSERT_TRUE(SUCCEEDED(
-      font_file->Analyze(&is_supported, &file_type, &face_type, &face_count)));
-  ASSERT_TRUE(is_supported);
-  ASSERT_GT(face_count, 0u);
-
-  IDWriteFontFile* font_files[] = {font_file.get()};
   ScopedComPtr<IDWriteFontFace> default_face;
-  ASSERT_TRUE(SUCCEEDED(factory->CreateFontFace(face_type, 1, font_files, 0,
-                                                DWRITE_FONT_SIMULATIONS_NONE,
-                                                &default_face)));
+  ASSERT_NO_FATAL_FAILURE(OpenTestDWriteFontFace(
+      factory.get(), "RobotoFlex-Regular.ttf", &default_face));
 
   ScopedComPtr<IDWriteFontFace5> default_face5;
   if (FAILED(default_face->QueryInterface(&default_face5)) ||
