@@ -6,6 +6,8 @@
 #define GLM_ENABLE_EXPERIMENTAL
 #endif
 
+#include <algorithm>
+#include <cmath>
 #include <glm/ext/matrix_float4x4.hpp>
 #include <glm/ext/matrix_transform.hpp>
 #include <glm/ext/scalar_constants.hpp>
@@ -18,6 +20,15 @@
 #include "src/geometry/math.hpp"
 
 namespace skity {
+
+namespace {
+
+bool Is2DAffine(const Matrix& m) {
+  return !m.HasPersp() && m[0][2] == 0 && m[1][2] == 0 && m[2][2] == 1 &&
+         m[3][2] == 0 && m[2][0] == 0 && m[2][1] == 0;
+}
+
+}  // namespace
 
 // static
 Matrix Matrix::RotateDeg(float deg) {
@@ -170,21 +181,7 @@ void Matrix::Transpose() {
 }
 
 bool Matrix::OnlyScaleAndTranslate() const {
-  auto& m = *this;
-  // No z
-  if (m[0][2] != 0 || m[1][2] != 0 || m[2][2] != 1 || m[3][2] != 0 ||
-      m[2][0] != 0 || m[2][1] != 0) {
-    return false;
-  }
-  // no persp
-  if (m[0][3] != 0 || m[1][3] != 0 || m[2][3] != 0 || m[3][3] != 1) {
-    return false;
-  }
-  // no skew
-  if (m[0][1] != 0 || m[1][0] != 0) {
-    return false;
-  }
-  return true;
+  return Is2DAffine(*this) && GetSkewX() == 0 && GetSkewY() == 0;
 }
 
 bool Matrix::OnlyTranslate() const {
@@ -267,11 +264,29 @@ bool Matrix::InvertNonIdentity(Matrix* inverse) const {
     return true;
   }
 
-  if (FloatNearlyZero(glm::determinant(ToGLM(*this)))) {
-    return false;
+  const glm::mat4& matrix = ToGLM(*this);
+  if (FloatNearlyZero(glm::determinant(matrix))) {
+    if (!Is2DAffine(*this)) {
+      return false;
+    }
+    // A 2D determinant scales with the square of the linear coefficients.
+    // Use double so a small, well-conditioned basis can still be inverted.
+    const glm::dmat4 affine(matrix);
+    const double scale =
+        std::max({std::abs(GetScaleX()), std::abs(GetSkewX()),
+                  std::abs(GetSkewY()), std::abs(GetScaleY())});
+    if (std::abs(glm::determinant(glm::dmat2(affine))) <=
+        kNearlyZero * scale * scale) {
+      return false;
+    }
+    const Matrix result = FromGLM(glm::mat4(glm::inverse(affine)));
+    if (!result.IsFinite()) {
+      return false;
+    }
+    *p_inverse = result;
+  } else {
+    *p_inverse = FromGLM(glm::inverse(matrix));
   }
-
-  *p_inverse = FromGLM(glm::inverse(ToGLM(*this)));
   if (inverse == this) {
     *inverse = *p_inverse;
   }
