@@ -42,6 +42,7 @@
 
 #include "src/logging.hpp"
 #include "src/render/auto_canvas.hpp"
+#include "src/render/text/glyph_position.hpp"
 #include "src/text/glyph_drawable.hpp"
 
 #if (defined(DWRITE_CORE) && DWRITE_CORE) || \
@@ -665,34 +666,36 @@ class ScalerContextDWrite : public ScalerContext {
     return nullptr;
   }
 
-  void GenerateImage(PackedGlyphID, GlyphData* glyph,
+  void GenerateImage(PackedGlyphID id, GlyphData* glyph,
                      const StrokeDesc& stroke_desc) override {
     if (CanGenerateDWriteColorImage(glyph, stroke_desc) &&
         GenerateDWriteColorImage(glyph)) {
       return;
     }
 
+    const Vec2 phase = GetDevicePhase(id);
     if (CanGenerateDWriteGrayImage(glyph, stroke_desc) &&
-        GenerateDWriteImage(glyph)) {
+        GenerateDWriteImage(glyph, phase)) {
       return;
     }
 
-    (void)GenerateDWritePathImageInfo(glyph, stroke_desc, true);
+    (void)GenerateDWritePathImageInfo(glyph, stroke_desc, phase, true);
   }
 
-  void GenerateImageInfo(PackedGlyphID, GlyphData* glyph,
+  void GenerateImageInfo(PackedGlyphID id, GlyphData* glyph,
                          const StrokeDesc& stroke_desc) override {
     if (CanGenerateDWriteColorImage(glyph, stroke_desc) &&
         GenerateDWriteColorImageInfo(glyph)) {
       return;
     }
 
+    const Vec2 phase = GetDevicePhase(id);
     if (CanGenerateDWriteGrayImage(glyph, stroke_desc) &&
-        GenerateDWriteImageInfo(glyph)) {
+        GenerateDWriteImageInfo(glyph, phase)) {
       return;
     }
 
-    (void)GenerateDWritePathImageInfo(glyph, stroke_desc, false);
+    (void)GenerateDWritePathImageInfo(glyph, stroke_desc, phase, false);
   }
 
   bool GeneratePath(GlyphData* glyph) override {
@@ -790,6 +793,14 @@ class ScalerContextDWrite : public ScalerContext {
   uint16_t OnGetFixedSize() override { return 0; }
 
  private:
+  Vec2 GetDevicePhase(PackedGlyphID id) const {
+    if (!desc_.subpixel_positioning) {
+      return {};
+    }
+    return {GlyphSubpixelPhase(id.GetSubpixelXPhase()),
+            GlyphSubpixelPhase(id.GetSubpixelYPhase())};
+  }
+
   bool CanGenerateDWriteColorImage(const GlyphData* glyph,
                                    const StrokeDesc& stroke_desc) {
     if (!glyph || stroke_desc.is_stroke) {
@@ -826,15 +837,17 @@ class ScalerContextDWrite : public ScalerContext {
     image->height = bounds.Height();
   }
 
-  void ApplyDWritePathImageBoundsMetadata(GlyphBitmapData* image,
-                                          const Rect& bounds) {
+  void SetGrayImageBounds(GlyphBitmapData* image, const Rect& bounds,
+                          const Vec2& phase) {
     if (!image || bounds.IsEmpty()) {
       return;
     }
 
-    image->origin_x = bounds.Left() / desc_.context_scale;
-    image->origin_y = -bounds.Top() / desc_.context_scale;
-    image->origin_x_for_raster = image->origin_x;
+    // The run position already includes the phase. Keep the texture rectangle
+    // on the device grid and compensate only the origin used for drawing.
+    image->origin_x = (bounds.Left() - phase.x) / desc_.context_scale;
+    image->origin_y = (phase.y - bounds.Top()) / desc_.context_scale;
+    image->origin_x_for_raster = bounds.Left() / desc_.context_scale;
     image->origin_y_for_raster = bounds.Top() / desc_.context_scale;
     image->width = bounds.Width();
     image->height = bounds.Height();
@@ -954,7 +967,8 @@ class ScalerContextDWrite : public ScalerContext {
   }
 
   bool RasterDWritePathImage(GlyphBitmapData* image, const Rect& bounds,
-                             const Path* fill_path, const Path* stroke_path) {
+                             const Vec2& phase, const Path* fill_path,
+                             const Path* stroke_path) {
     if (!image || bounds.IsEmpty()) {
       return false;
     }
@@ -977,7 +991,7 @@ class ScalerContextDWrite : public ScalerContext {
     paint.SetStyle(Paint::kFill_Style);
     paint.SetFillColor(Color_WHITE);
 
-    canvas->Translate(-bounds.Left(), -bounds.Top());
+    canvas->Translate(phase.x - bounds.Left(), phase.y - bounds.Top());
     if (fill_path && !fill_path->IsEmpty()) {
       canvas->DrawPath(*fill_path, paint);
     }
@@ -1008,7 +1022,7 @@ class ScalerContextDWrite : public ScalerContext {
 
   bool GenerateDWritePathImageInfo(GlyphData* glyph,
                                    const StrokeDesc& stroke_desc,
-                                   bool allocate_buffer) {
+                                   const Vec2& phase, bool allocate_buffer) {
     if (!glyph || (!stroke_desc.is_stroke && !desc_.fake_bold)) {
       return false;
     }
@@ -1049,8 +1063,6 @@ class ScalerContextDWrite : public ScalerContext {
       if (!stroke_desc.is_stroke) {
         bounds.Join(fill_path.GetBounds());
       }
-      bounds.SetLTRB(std::floor(bounds.Left()), std::floor(bounds.Top()),
-                     std::ceil(bounds.Right()), std::ceil(bounds.Bottom()));
       bounds.SetBottom(bounds.Bottom() + 1.0f);
     } else {
       if (!GenerateDWriteOutlinePath(glyph->Id(), text_size, transform,
@@ -1068,17 +1080,19 @@ class ScalerContextDWrite : public ScalerContext {
       }
 
       bounds = stroke_path.GetBounds();
-      bounds.SetLTRB(std::floor(bounds.Left()), std::floor(bounds.Top()),
-                     std::ceil(bounds.Right()), std::ceil(bounds.Bottom()));
     }
 
+    bounds.SetLTRB(std::floor(bounds.Left() + phase.x),
+                   std::floor(bounds.Top() + phase.y),
+                   std::ceil(bounds.Right() + phase.x),
+                   std::ceil(bounds.Bottom() + phase.y));
     GlyphBitmapData image;
     image.format = BitmapFormat::kGray8;
-    ApplyDWritePathImageBoundsMetadata(&image, bounds);
+    SetGrayImageBounds(&image, bounds, phase);
     const Path* raster_fill_path =
         desc_.fake_bold && !stroke_desc.is_stroke ? &fill_path : nullptr;
     if (allocate_buffer &&
-        !RasterDWritePathImage(&image, bounds, raster_fill_path,
+        !RasterDWritePathImage(&image, bounds, phase, raster_fill_path,
                                &stroke_path)) {
       return false;
     }
@@ -1148,8 +1162,10 @@ class ScalerContextDWrite : public ScalerContext {
 
   bool CreateDWriteGrayGlyphRunAnalysis(
       UINT16 glyph_id, float text_size, const Matrix22& transform,
-      IDWriteGlyphRunAnalysis** glyph_run_analysis) {
+      const Vec2& phase, IDWriteGlyphRunAnalysis** glyph_run_analysis) {
     DWRITE_MATRIX matrix = ToDWriteMatrix(transform);
+    matrix.dx = phase.x;
+    matrix.dy = phase.y;
 
     FLOAT advance = 0.0f;
     DWRITE_GLYPH_OFFSET offset;
@@ -2241,7 +2257,7 @@ class ScalerContextDWrite : public ScalerContext {
     return true;
   }
 
-  bool GenerateDWriteImageInfo(GlyphData* glyph) {
+  bool GenerateDWriteImageInfo(GlyphData* glyph, const Vec2& phase) {
     UINT16 glyph_id = glyph->Id();
     if (font_face_->GetGlyphCount() <= glyph_id) {
       return false;
@@ -2254,7 +2270,7 @@ class ScalerContextDWrite : public ScalerContext {
     }
 
     ScopedComPtr<IDWriteGlyphRunAnalysis> glyph_run_analysis;
-    if (!CreateDWriteGrayGlyphRunAnalysis(glyph_id, text_size, transform,
+    if (!CreateDWriteGrayGlyphRunAnalysis(glyph_id, text_size, transform, phase,
                                           &glyph_run_analysis)) {
       return false;
     }
@@ -2268,26 +2284,20 @@ class ScalerContextDWrite : public ScalerContext {
     }
 
     GlyphBitmapData image;
-    image.origin_x =
-        static_cast<float>(texture_bounds.left) / desc_.context_scale;
-    image.origin_y =
-        -static_cast<float>(texture_bounds.top) / desc_.context_scale;
-    image.origin_x_for_raster = image.origin_x;
-    image.origin_y_for_raster =
-        static_cast<float>(texture_bounds.top) / desc_.context_scale;
-    image.width =
-        static_cast<float>(texture_bounds.right - texture_bounds.left);
-    image.height =
-        static_cast<float>(texture_bounds.bottom - texture_bounds.top);
+    SetGrayImageBounds(
+        &image,
+        Rect::MakeLTRB(texture_bounds.left, texture_bounds.top,
+                       texture_bounds.right, texture_bounds.bottom),
+        phase);
     image.format = BitmapFormat::kGray8;
     GlyphDataWinAccess::SetImage(glyph, image);
     return true;
   }
 
-  bool GenerateDWriteImage(GlyphData* glyph) {
+  bool GenerateDWriteImage(GlyphData* glyph, const Vec2& phase) {
     if (glyph->Image().width <= 0.0f || glyph->Image().height <= 0.0f ||
         glyph->Image().format != BitmapFormat::kGray8) {
-      if (!GenerateDWriteImageInfo(glyph)) {
+      if (!GenerateDWriteImageInfo(glyph, phase)) {
         return false;
       }
     }
@@ -2308,7 +2318,7 @@ class ScalerContextDWrite : public ScalerContext {
 
     ScopedComPtr<IDWriteGlyphRunAnalysis> glyph_run_analysis;
     if (!CreateDWriteGrayGlyphRunAnalysis(glyph->Id(), text_size, transform,
-                                          &glyph_run_analysis)) {
+                                          phase, &glyph_run_analysis)) {
       return false;
     }
 
