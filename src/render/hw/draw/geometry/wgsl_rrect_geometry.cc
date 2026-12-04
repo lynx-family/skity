@@ -4,6 +4,9 @@
 
 #include "src/render/hw/draw/geometry/wgsl_rrect_geometry.hpp"
 
+#include <array>
+#include <cstddef>
+
 #include "src/render/hw/draw/hw_wgsl_geometry.hpp"
 #include "src/render/hw/draw/wgx_utils.hpp"
 #include "src/render/hw/hw_draw.hpp"
@@ -12,6 +15,9 @@
 #include "src/tracing.hpp"
 
 namespace skity {
+
+static_assert(sizeof(Rect) == 4 * sizeof(float));
+static_assert(sizeof(WGSLRRectGeometry::Instance) == 88);
 
 namespace {
 
@@ -27,88 +33,71 @@ constexpr static float kRegionCenter = 1.f;
 constexpr static float kOutside = 1.f;
 constexpr static float kInside = 0.f;
 
-std::vector<GPUVertexBufferLayout> InitVertexBufferLayout() {
-  std::vector<GPUVertexBufferLayout> layout = {
-      // vertex buffer
-      GPUVertexBufferLayout{
-          4 * sizeof(float),
-          GPUVertexStepMode::kVertex,
-          {
-              GPUVertexAttribute{
-                  GPUVertexFormat::kFloat32x4,
-                  0,
-                  0,
-              },
-          },
-      },
-      // instance buffer
-      GPUVertexBufferLayout{
-          22 * sizeof(float),
-          GPUVertexStepMode::kInstance,
-          {
-              GPUVertexAttribute{
-                  GPUVertexFormat::kFloat32x4,
-                  0,
-                  1,
-              },
-              GPUVertexAttribute{
-                  GPUVertexFormat::kFloat32x2,
-                  4 * sizeof(float),
-                  2,
-              },
-              GPUVertexAttribute{
-                  GPUVertexFormat::kFloat32x2,
-                  6 * sizeof(float),
-                  3,
-              },
-              GPUVertexAttribute{
-                  GPUVertexFormat::kFloat32x4,
-                  8 * sizeof(float),
-                  4,
-              },
-              GPUVertexAttribute{
-                  GPUVertexFormat::kFloat32x4,
-                  12 * sizeof(float),
-                  5,
-              },
-              GPUVertexAttribute{
-                  GPUVertexFormat::kFloat32x2,
-                  16 * sizeof(float),
-                  6,
-              },
-              GPUVertexAttribute{
-                  GPUVertexFormat::kFloat32x4,
-                  18 * sizeof(float),
-                  7,
-              },
-          },
-      },
-  };
-
-  return layout;
-}
-
-struct Instance {
-  Vec4 rect;
-  Vec2 radii;
-  Vec2 stroke;
-  Vec4 m;
-  Vec4 transform0;
-  Vec2 transform1;
-  Vec4 color;
-};
-
-static_assert(sizeof(Instance) == 88);
-
 }  // namespace
 
+WGSLRRectGeometry::Instance WGSLRRectGeometry::MakeInstance(
+    const Matrix& transform, const RRect& rrect, const Paint& paint, Vec2 scale,
+    const std::shared_ptr<const ColorSpace>& target_space) {
+  Matrix scaled_m = Matrix::Scale(scale.x, scale.y) * transform;
+  Matrix inv_m;
+  scaled_m.Invert(&inv_m);
+
+  Vec4 j(inv_m.GetScaleX(), inv_m.GetSkewY(), inv_m.GetSkewX(),
+         inv_m.GetScaleY());
+
+  const float stroke_radius =
+      paint.GetStyle() == Paint::kStroke_Style
+          ? ComputeDeviceMinStrokeRadius(scaled_m, paint.GetStrokeWidth())
+          : 0.0f;
+
+  static_assert(static_cast<float>(Paint::kMiter_Join) == 0.0f);
+  static_assert(static_cast<float>(Paint::kRound_Join) == 1.0f);
+  static_assert(static_cast<float>(Paint::kBevel_Join) == 2.0f);
+
+  float join = 0.0f;
+  if (paint.GetStyle() == Paint::kStroke_Style && rrect.IsRect()) {
+    if (paint.GetStrokeJoin() == Paint::kMiter_Join &&
+        paint.GetStrokeMiter() < FloatSqrt2) {
+      join = static_cast<float>(Paint::kBevel_Join);
+    } else {
+      join = static_cast<float>(paint.GetStrokeJoin());
+    }
+  }
+
+  return Instance{
+      rrect.GetRect(),
+      rrect.GetSimpleRadii(),
+      Vec2{stroke_radius, join},
+      j,
+      Vec4{transform.GetScaleX(), transform.GetSkewY(), transform.GetSkewX(),
+           transform.GetScaleY()},
+      Vec2{transform.GetTranslateX(), transform.GetTranslateY()},
+      Vec4{paint.GetColor4f(target_space)},
+  };
+}
+
 WGSLRRectGeometry::WGSLRRectGeometry(
-    const std::vector<BatchGroup<RRect>>& batch_group)
+    const Instance& first_instance,
+    const std::vector<Instance>& additional_instances)
     : HWWGSLGeometry(Flags::kSnippet | Flags::kAffectsFragment),
-      batch_group_(batch_group) {}
+      first_instance_(first_instance),
+      additional_instances_(additional_instances) {}
 
 std::vector<GPUVertexBufferLayout> WGSLRRectGeometry::GetBufferLayout() {
-  return InitVertexBufferLayout();
+  return {
+      {sizeof(Vec4),
+       GPUVertexStepMode::kVertex,
+       {{GPUVertexFormat::kFloat32x4, 0, 0}}},
+      {sizeof(Instance),
+       GPUVertexStepMode::kInstance,
+       {{GPUVertexFormat::kFloat32x4, offsetof(Instance, rect), 1},
+        {GPUVertexFormat::kFloat32x2, offsetof(Instance, radii), 2},
+        {GPUVertexFormat::kFloat32x2, offsetof(Instance, stroke), 3},
+        {GPUVertexFormat::kFloat32x4, offsetof(Instance, j), 4},
+        {GPUVertexFormat::kFloat32x4, offsetof(Instance, transform0), 5},
+        {GPUVertexFormat::kFloat32x2, offsetof(Instance, transform1), 6},
+        {GPUVertexFormat::kFloat32x4, offsetof(Instance, color), 7}}},
+  };
 }
 
 void WGSLRRectGeometry::WriteVSFunctionsAndStructs(
@@ -358,50 +347,10 @@ void WGSLRRectGeometry::PrepareCMD(Command* cmd, HWDrawContext* context,
   cmd->index_count = cmd->index_buffer.range / sizeof(uint32_t);
 
   auto* stage_buffer = context->stageBuffer;
-  stage_buffer->BeginWritingInstance(batch_group_.size() * sizeof(Instance),
-                                     alignof(Instance));
-  for (const auto& element : batch_group_) {
-    const RRect& rrect = element.item;
-    const Paint& paint = element.paint;
-    const Matrix& transform = element.transform;
-
-    const Vec2& scale = context->scale;
-    Matrix scaled_m = Matrix::Scale(scale.x, scale.y) * transform;
-    Matrix inv_m;
-    scaled_m.Invert(&inv_m);
-
-    auto m = Vec4(inv_m.GetScaleX(), inv_m.GetSkewY(), inv_m.GetSkewX(),
-                  inv_m.GetScaleY());
-
-    const Rect& rect = rrect.GetRect();
-    const float stroke_radius =
-        paint.GetStyle() == Paint::kStroke_Style
-            ? ComputeDeviceMinStrokeRadius(scaled_m, paint.GetStrokeWidth())
-            : 0.0f;
-
-    static_assert(static_cast<float>(Paint::kMiter_Join) == 0.0f);
-    static_assert(static_cast<float>(Paint::kRound_Join) == 1.0f);
-    static_assert(static_cast<float>(Paint::kBevel_Join) == 2.0f);
-
-    float join = 0.0f;
-    if (paint.GetStyle() == Paint::kStroke_Style && rrect.IsRect()) {
-      if (paint.GetStrokeJoin() == Paint::kMiter_Join &&
-          paint.GetStrokeMiter() < FloatSqrt2) {
-        join = static_cast<float>(Paint::kBevel_Join);
-      } else {
-        join = static_cast<float>(paint.GetStrokeJoin());
-      }
-    }
-
-    Instance instance = {
-        Vec4{rect.Left(), rect.Top(), rect.Right(), rect.Bottom()},
-        rrect.GetSimpleRadii(),
-        Vec2{stroke_radius, join},
-        m,
-        Vec4{transform.GetScaleX(), transform.GetSkewY(), transform.GetSkewX(),
-             transform.GetScaleY()},
-        Vec2{transform.GetTranslateX(), transform.GetTranslateY()},
-        Vec4{paint.GetColor4f(context->target_space)}};
+  stage_buffer->BeginWritingInstance(
+      (1 + additional_instances_.size()) * sizeof(Instance), alignof(Instance));
+  stage_buffer->AppendInstance<Instance>(first_instance_);
+  for (const auto& instance : additional_instances_) {
     stage_buffer->AppendInstance<Instance>(instance);
   }
   cmd->instance_buffer = stage_buffer->EndWritingInstance();

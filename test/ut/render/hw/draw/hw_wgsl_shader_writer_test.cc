@@ -2735,9 +2735,9 @@ TEST(ShaderWriter, RRectWithSolidColor) {
       skity::RRect::MakeRectXY(skity::Rect::MakeLTRB(0, 0, 100, 100), 10, 10);
   skity::Paint paint;
   paint.SetColor(0xff00ff00);
-  std::vector<skity::BatchGroup<skity::RRect>> rrect_batch_group;
-  rrect_batch_group.push_back({rrect, paint});
-  skity::WGSLRRectGeometry geometry{rrect_batch_group};
+  const skity::WGSLRRectGeometry::Instance first_instance{};
+  const std::vector<skity::WGSLRRectGeometry::Instance> additional_instances;
+  skity::WGSLRRectGeometry geometry{first_instance, additional_instances};
   skity::WGSLSolidVertexColor fragment{};
   skity::HWWGSLShaderWriter shader_writer{&geometry, &fragment};
   std::string vs = shader_writer.GenVSSourceWGSL();
@@ -2773,9 +2773,9 @@ TEST(ShaderWriter, RRectWithLinearGradient) {
   };
   paint.SetShader(skity::Shader::MakeLinear(pts.data(), colors, nullptr, 2));
 
-  std::vector<skity::BatchGroup<skity::RRect>> rrect_batch_group;
-  rrect_batch_group.push_back({rrect, paint});
-  skity::WGSLRRectGeometry geometry{rrect_batch_group};
+  const skity::WGSLRRectGeometry::Instance first_instance{};
+  const std::vector<skity::WGSLRRectGeometry::Instance> additional_instances;
+  skity::WGSLRRectGeometry geometry{first_instance, additional_instances};
   skity::Shader::GradientInfo gradient_info;
   auto gradient_type = paint.GetShader()->AsGradient(&gradient_info);
   skity::WGSLGradientFragment fragment{gradient_info, gradient_type,
@@ -2807,9 +2807,9 @@ TEST(ShaderWriter, RRectWithTexture) {
   auto rrect =
       skity::RRect::MakeRectXY(skity::Rect::MakeLTRB(0, 0, 100, 100), 10, 10);
   skity::Paint paint;
-  std::vector<skity::BatchGroup<skity::RRect>> rrect_batch_group;
-  rrect_batch_group.push_back({rrect, paint});
-  skity::WGSLRRectGeometry geometry{rrect_batch_group};
+  const skity::WGSLRRectGeometry::Instance first_instance{};
+  const std::vector<skity::WGSLRRectGeometry::Instance> additional_instances;
+  skity::WGSLRRectGeometry geometry{first_instance, additional_instances};
   std::shared_ptr<skity::Pixmap> pixmap = std::make_shared<skity::Pixmap>(
       500, 500, skity::AlphaType::kUnpremul_AlphaType, skity::ColorType::kRGBA);
   auto image = skity::Image::MakeImage(pixmap);

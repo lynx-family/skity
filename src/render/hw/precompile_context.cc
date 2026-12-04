@@ -41,7 +41,6 @@
 #include "src/render/hw/hw_draw.hpp"
 #include "src/tracing.hpp"
 #include "src/utils/arena_allocator.hpp"
-#include "src/utils/batch_group.hpp"
 #include "src/utils/vector_cache.hpp"
 
 namespace skity {
@@ -242,8 +241,9 @@ void PrecompileTessPathStep(HWDrawStepContext* ctx, const Paint& paint,
 void PrecompileRRectStep(HWDrawStepContext* ctx, const Paint& paint,
                          HWWGSLFragment* fragment) {
   // Precompilation only reads the geometry's shader and layout.
-  const std::vector<BatchGroup<RRect>> batch_group;
-  WGSLRRectGeometry geometry(batch_group);
+  const WGSLRRectGeometry::Instance first_instance{};
+  const std::vector<WGSLRRectGeometry::Instance> additional_instances;
+  WGSLRRectGeometry geometry(first_instance, additional_instances);
   ColorStep step(&geometry, fragment, CoverageType::kNone);
   PrecompileStep(&step, ctx, paint.GetBlendMode(),
                  /*has_fragment_mask=*/true, IsPaintSourceOpaque(paint));

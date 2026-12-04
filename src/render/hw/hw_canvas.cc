@@ -134,6 +134,7 @@ void HWCanvas::BeginNewFrame(HWRootLayer* root_layer) {
 
   root_layer_ = root_layer;
   root_layer_->SetColorSpace(surface_->GetColorSpace());
+  root_layer_->SetScale(Vec2{ctx_scale_, ctx_scale_});
   check_initial_clear_ = root_layer_->CanPromoteInitialClear();
 
   layer_stack_.clear();
@@ -879,10 +880,11 @@ void HWCanvas::DrawRRectInternal(const RRect& rrect, const Paint& paint,
   bool need_fill = paint.GetStyle() != Paint::kStroke_Style;
   bool need_stroke = paint.GetStyle() != Paint::kFill_Style;
 
+  auto* layer = CurrentLayer();
   auto draw_op_handler = [&](const RRect& rrect, const Paint& paint,
                              bool use_stroke) {
-    HWDraw* draw =
-        arena_allocator_->Make<HWDynamicRRectDraw>(transform, rrect, paint);
+    HWDraw* draw = arena_allocator_->Make<HWDynamicRRectDraw>(
+        transform, rrect, paint, layer->GetScale(), layer->GetColorSpace());
     if (draw == nullptr) {
       return;
     }
@@ -893,7 +895,7 @@ void HWCanvas::DrawRRectInternal(const RRect& rrect, const Paint& paint,
     SetupLayerSpaceBoundsForDraw(draw, bounds, transform);
     SetupBlendPlanForDraw(draw, paint,
                           /*has_fragment_mask=*/true);
-    CurrentLayer()->AddDraw(draw);
+    layer->AddDraw(draw);
   };
 
   auto draw_fill = [&]() {

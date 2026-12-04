@@ -9,6 +9,7 @@
 #include <skity/effect/path_effect.hpp>
 #include <skity/effect/shader.hpp>
 #include <skity/geometry/rrect.hpp>
+#include <skity/graphic/color_space.hpp>
 #include <skity/graphic/image.hpp>
 #include <skity/graphic/paint.hpp>
 #include <skity/graphic/path.hpp>
@@ -23,6 +24,7 @@
 
 #include "src/render/hw/draw/fragment/wgsl_solid_color.hpp"
 #include "src/render/hw/draw/geometry/wgsl_path_geometry.hpp"
+#include "src/render/hw/draw/geometry/wgsl_rrect_geometry.hpp"
 #include "src/render/hw/draw/hw_dynamic_coverage_path_draw.hpp"
 #include "src/render/hw/draw/hw_dynamic_path_draw.hpp"
 #include "src/render/hw/draw/step/color_step.hpp"
@@ -1971,6 +1973,96 @@ TEST(PrecompileDrawTest, SupportsGradientEmojiTextDraw) {
 
   EXPECT_EQ(device->shader_function_count(), shader_function_count);
   EXPECT_EQ(device->render_pipeline_count(), render_pipeline_count);
+}
+
+TEST(RRectGeometry, MakeInstanceCapturesTransformStrokeJoinAndColorSpace) {
+  const auto rrect = RRect::MakeRectXY(Rect::MakeLTRB(2, 4, 22, 24), 4, 6);
+  const Matrix transform =
+      Matrix::Translate(10.f, 20.f) * Matrix::Scale(2.f, 1.f);
+  const Vec2 scale{2.f, 3.f};
+
+  Paint fill_paint;
+  fill_paint.SetColor(Color_RED);
+  fill_paint.SetColor4f(Color4f{1.f, 0.f, 0.f, 0.5f}, ColorSpace::DisplayP3());
+  const auto fill_instance = WGSLRRectGeometry::MakeInstance(
+      transform, rrect, fill_paint, scale, ColorSpace::SRGB());
+  EXPECT_EQ(fill_instance.rect, rrect.GetRect());
+  EXPECT_EQ(fill_instance.radii, rrect.GetSimpleRadii());
+  EXPECT_FLOAT_EQ(fill_instance.stroke.x, 0.f);
+  EXPECT_FLOAT_EQ(fill_instance.stroke.y, 0.f);
+  // scaled_m = Scale(4, 3) * Translate(10, 20) -> inv scale = (0.25, 1/3)
+  EXPECT_FLOAT_EQ(fill_instance.j.x, 0.25f);
+  EXPECT_FLOAT_EQ(fill_instance.j.y, 0.f);
+  EXPECT_FLOAT_EQ(fill_instance.j.z, 0.f);
+  EXPECT_NEAR(fill_instance.j.w, 1.f / 3.f, 1e-6f);
+  EXPECT_EQ(fill_instance.transform0, (Vec4{2.f, 0.f, 0.f, 1.f}));
+  EXPECT_EQ(fill_instance.transform1, (Vec2{10.f, 20.f}));
+  const Color4f expected_color = fill_paint.GetColor4f(ColorSpace::SRGB());
+  EXPECT_EQ(fill_instance.color, (Vec4{expected_color.r, expected_color.g,
+                                       expected_color.b, expected_color.a}));
+
+  // Rect stroke with miter limit < sqrt(2) collapses to bevel join (2.0f).
+  const auto rect_rrect = RRect::MakeRect(Rect::MakeLTRB(0, 0, 20, 20));
+  Paint bevel_miter_paint;
+  bevel_miter_paint.SetStyle(Paint::kStroke_Style);
+  bevel_miter_paint.SetStrokeWidth(4.f);
+  bevel_miter_paint.SetStrokeJoin(Paint::kMiter_Join);
+  bevel_miter_paint.SetStrokeMiter(1.f);
+  const auto bevel_instance = WGSLRRectGeometry::MakeInstance(
+      Matrix{}, rect_rrect, bevel_miter_paint, {1.f, 1.f}, nullptr);
+  EXPECT_FLOAT_EQ(bevel_instance.stroke.x, 2.f);
+  EXPECT_FLOAT_EQ(bevel_instance.stroke.y, 2.f);
+
+  Paint round_paint;
+  round_paint.SetStyle(Paint::kStroke_Style);
+  round_paint.SetStrokeWidth(4.f);
+  round_paint.SetStrokeJoin(Paint::kRound_Join);
+  const auto round_instance = WGSLRRectGeometry::MakeInstance(
+      Matrix{}, rect_rrect, round_paint, {1.f, 1.f}, nullptr);
+  EXPECT_FLOAT_EQ(round_instance.stroke.x, 2.f);
+  EXPECT_FLOAT_EQ(round_instance.stroke.y, 1.f);
+}
+
+TEST(RRectGeometry, BatchesSolidFillAndStrokeInSingleDrawAtHiDPI) {
+  for (bool merge : {false, true}) {
+    SCOPED_TRACE(merge);
+    FakeGPUContext context;
+    ASSERT_TRUE(context.Init());
+    context.SetEnableMergingDrawCall(merge);
+    context.SetEnableSimpleShapePipeline(true);
+    context.SetEnableContourAA(true);
+
+    GPUSurfaceDescriptor desc{};
+    desc.width = desc.height = 64;
+    desc.content_scale = 2.f;
+    auto surface = context.CreateSurface(&desc);
+    auto* canvas = surface->LockCanvas();
+
+    Paint fill_paint;
+    fill_paint.SetAntiAlias(true);
+    fill_paint.SetColor(ColorSetARGB(200, 255, 0, 0));
+    canvas->DrawRRect(RRect::MakeRectXY({4, 4, 24, 24}, 4, 4), fill_paint);
+
+    Paint stroke_and_fill;
+    stroke_and_fill.SetAntiAlias(true);
+    stroke_and_fill.SetStyle(Paint::kStrokeAndFill_Style);
+    stroke_and_fill.SetStrokeWidth(2.f);
+    stroke_and_fill.SetFillColor(ColorSetARGB(200, 0, 255, 0));
+    stroke_and_fill.SetStrokeColor(ColorSetARGB(200, 0, 0, 255));
+    canvas->DrawRRect(RRect::MakeRectXY({28, 4, 52, 24}, 4, 4),
+                      stroke_and_fill);
+
+    canvas->Flush();
+
+    const auto* device = context.device();
+    EXPECT_TRUE(device->HasVertexFunctionLabelContaining("VS_RRect"));
+    if (merge) {
+      EXPECT_EQ(device->last_instance_counts(), std::vector<uint32_t>{3u});
+    } else {
+      EXPECT_EQ(device->last_instance_counts(),
+                (std::vector<uint32_t>{1u, 1u, 1u}));
+    }
+  }
 }
 
 }  // namespace skity
