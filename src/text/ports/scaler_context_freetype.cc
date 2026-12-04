@@ -912,7 +912,7 @@ void ScalerContextFreetype::GenerateImage(PackedGlyphID id, GlyphData* glyph,
       FT_Stroker_New(ft_face_->library(), &stroker);
       FT_Stroker_Set(stroker, radius, ToFreetypeCap(stroke_desc.cap),
                      ToFreetypeJoin(stroke_desc.join),
-                     static_cast<FT_Fixed>(stroke_desc.miter_limit * 64));
+                     FloatToFixedDot16(stroke_desc.miter_limit));
       FT_Glyph ft_glyph;
       FT_Get_Glyph(face_->glyph, &ft_glyph);
       FT_Glyph_Stroke(&ft_glyph, stroker, true);
