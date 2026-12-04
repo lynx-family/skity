@@ -4411,9 +4411,9 @@ TEST(WgxSpirvSmokeTest, EmitsGradientLinear4WGSL) {
 
   skity::Paint paint;
   auto rrect = skity::RRect::MakeOval(skity::Rect::MakeWH(100.0f, 100.0f));
-  std::vector<skity::BatchGroup<skity::RRect>> rrect_batch_group;
-  rrect_batch_group.push_back({rrect, paint});
-  skity::WGSLRRectGeometry geometry{rrect_batch_group};
+  const skity::WGSLRRectGeometry::Instance first_instance{};
+  const std::vector<skity::WGSLRRectGeometry::Instance> additional_instances;
+  skity::WGSLRRectGeometry geometry{first_instance, additional_instances};
 
   skity::HWWGSLShaderWriter shader_writer{&geometry, &gradient_fragment};
 
@@ -4450,9 +4450,9 @@ TEST(WgxSpirvSmokeTest, EmitsGradientConic4WGSL) {
 
   skity::Paint paint;
   auto rrect = skity::RRect::MakeOval(skity::Rect::MakeWH(100.0f, 100.0f));
-  std::vector<skity::BatchGroup<skity::RRect>> rrect_batch_group;
-  rrect_batch_group.push_back({rrect, paint});
-  skity::WGSLRRectGeometry geometry{rrect_batch_group};
+  const skity::WGSLRRectGeometry::Instance first_instance{};
+  const std::vector<skity::WGSLRRectGeometry::Instance> additional_instances;
+  skity::WGSLRRectGeometry geometry{first_instance, additional_instances};
 
   skity::HWWGSLShaderWriter shader_writer{&geometry, &gradient_fragment};
 
@@ -4546,9 +4546,9 @@ TEST(WgxSpirvSmokeTest, EmitRRectGeometryWGSL) {
       skity::RRect::MakeRectXY(skity::Rect::MakeLTRB(0, 0, 100, 100), 10, 10);
   skity::Paint paint;
   paint.SetColor(0xff00ff00);
-  std::vector<skity::BatchGroup<skity::RRect>> rrect_batch_group;
-  rrect_batch_group.push_back({rrect, paint});
-  skity::WGSLRRectGeometry geometry{rrect_batch_group};
+  const skity::WGSLRRectGeometry::Instance first_instance{};
+  const std::vector<skity::WGSLRRectGeometry::Instance> additional_instances;
+  skity::WGSLRRectGeometry geometry{first_instance, additional_instances};
   skity::WGSLSolidVertexColor fragment{};
   skity::HWWGSLShaderWriter shader_writer{&geometry, &fragment};
   std::string vs = shader_writer.GenVSSourceWGSL();
@@ -4588,9 +4588,9 @@ TEST(WgxSpirvSmokeTest, EmitRRectGeometryStrokeWGSL) {
   paint.SetStyle(skity::Paint::Style::kStroke_Style);
   paint.SetStrokeWidth(3.0f);
   paint.SetColor(0xff00ff00);
-  std::vector<skity::BatchGroup<skity::RRect>> rrect_batch_group;
-  rrect_batch_group.push_back({rrect, paint});
-  skity::WGSLRRectGeometry geometry{rrect_batch_group};
+  const skity::WGSLRRectGeometry::Instance first_instance{};
+  const std::vector<skity::WGSLRRectGeometry::Instance> additional_instances;
+  skity::WGSLRRectGeometry geometry{first_instance, additional_instances};
   skity::WGSLSolidVertexColor fragment{};
   skity::HWWGSLShaderWriter shader_writer{&geometry, &fragment};
   std::string vs = shader_writer.GenVSSourceWGSL();

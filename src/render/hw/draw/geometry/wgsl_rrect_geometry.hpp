@@ -5,18 +5,38 @@
 #ifndef SRC_RENDER_HW_DRAW_GEOMETRY_WGSL_RRECT_GEOMETRY_HPP
 #define SRC_RENDER_HW_DRAW_GEOMETRY_WGSL_RRECT_GEOMETRY_HPP
 
+#include <memory>
+#include <skity/geometry/matrix.hpp>
+#include <skity/geometry/rect.hpp>
+#include <skity/geometry/rrect.hpp>
+#include <skity/geometry/vector.hpp>
+#include <skity/graphic/color_space.hpp>
 #include <skity/graphic/paint.hpp>
-#include <skity/graphic/path.hpp>
+#include <vector>
 
 #include "src/render/hw/draw/hw_wgsl_geometry.hpp"
 #include "src/render/hw/hw_stage_buffer.hpp"
-#include "src/utils/batch_group.hpp"
 
 namespace skity {
 
 class WGSLRRectGeometry : public HWWGSLGeometry {
  public:
-  explicit WGSLRRectGeometry(const std::vector<BatchGroup<RRect>>& batch_group);
+  struct Instance {
+    Rect rect;  // Read by the vertex shader as four floats in LTRB order.
+    Vec2 radii;
+    Vec2 stroke;
+    Vec4 j;
+    Vec4 transform0;
+    Vec2 transform1;
+    Vec4 color;
+  };
+
+  static Instance MakeInstance(
+      const Matrix& transform, const RRect& rrect, const Paint& paint,
+      Vec2 scale, const std::shared_ptr<const ColorSpace>& target_space);
+
+  WGSLRRectGeometry(const Instance& first_instance,
+                    const std::vector<Instance>& additional_instances);
 
   ~WGSLRRectGeometry() override = default;
 
@@ -52,7 +72,8 @@ class WGSLRRectGeometry : public HWWGSLGeometry {
   static GPUBufferView CreateIndexBufferView(HWStageBuffer* stage_bufer);
 
  private:
-  const std::vector<BatchGroup<RRect>>& batch_group_;
+  const Instance& first_instance_;
+  const std::vector<Instance>& additional_instances_;
 };
 
 }  // namespace skity
