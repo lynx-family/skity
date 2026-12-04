@@ -12,6 +12,8 @@
 #include <skity/effect/shader.hpp>
 #include <skity/recorder/picture_recorder.hpp>
 #include <skity/skity.hpp>
+#include <thread>
+#include <utility>
 
 #include "src/recorder/display_list_builder.hpp"
 
@@ -93,6 +95,201 @@ class MockCanvas : public skity::Canvas {
 
   MOCK_METHOD(uint32_t, OnGetHeight, (), (const, override));
 };
+
+namespace {
+
+using Block = skity::DLAllocator::Block;
+
+class MockDLAllocator {
+ public:
+  MOCK_METHOD(Block, Acquire, ());
+  MOCK_METHOD(void*, Realloc, (Block, size_t));
+  MOCK_METHOD(void, Free, (Block));
+
+  skity::DLAllocator Callbacks() {
+    return {
+        this,
+        [](void* ctx) { return static_cast<MockDLAllocator*>(ctx)->Acquire(); },
+        [](Block old, size_t capacity, void* ctx) {
+          return static_cast<MockDLAllocator*>(ctx)->Realloc(old, capacity);
+        },
+        [](Block block, void* ctx) {
+          static_cast<MockDLAllocator*>(ctx)->Free(block);
+        }};
+  }
+};
+
+auto BlockIs(void* data, size_t capacity) {
+  return testing::AllOf(testing::Field(&Block::data, data),
+                        testing::Field(&Block::capacity, capacity));
+}
+
+class DLAllocator : public testing::Test {
+ protected:
+  std::unique_ptr<skity::DisplayList> RecordPaint() {
+    skity::PictureRecorder recorder(allocator);
+    recorder.BeginRecording();
+    recorder.GetRecordingCanvas()->DrawPaint(skity::Paint{});
+    return recorder.FinishRecording();
+  }
+
+  testing::StrictMock<MockDLAllocator> memory;
+  skity::DLAllocator allocator = memory.Callbacks();
+  alignas(std::max_align_t) uint8_t data[4096];
+};
+using DLAllocatorDeathTest = DLAllocator;
+
+}  // namespace
+
+TEST_F(DLAllocator, EmptyRecordingNeverAcquiresStorage) {
+  skity::PictureRecorder recorder(allocator);
+  recorder.BeginRecording();
+  recorder.BeginRecording();
+  EXPECT_TRUE(recorder.FinishRecording()->Empty());
+  recorder.BeginRecording();
+}
+
+TEST_F(DLAllocator, StartsWithReallocWhenNoInitialBlockIsAvailable) {
+  for (bool with_acquire : {false, true}) {
+    SCOPED_TRACE(with_acquire);
+    allocator = memory.Callbacks();
+    if (with_acquire) {
+      EXPECT_CALL(memory, Acquire()).WillOnce(testing::Return(Block{}));
+    } else {
+      allocator.acquire_initial = nullptr;
+    }
+    EXPECT_CALL(memory, Realloc(BlockIs(nullptr, 0), sizeof(data)))
+        .WillOnce(testing::Return(data));
+    EXPECT_CALL(memory, Free(BlockIs(data, sizeof(data))));
+    EXPECT_EQ(RecordPaint()->OpCount(), 1u);
+  }
+}
+
+TEST_F(DLAllocator, GrowsFromInitialCapacityAndReplaysAfterRelocation) {
+  alignas(std::max_align_t) uint8_t initial[5000];
+  alignas(std::max_align_t) uint8_t grown[12288];
+  testing::InSequence sequence;
+  EXPECT_CALL(memory, Acquire())
+      .WillOnce(testing::Return(Block{initial, sizeof(initial)}));
+  EXPECT_CALL(memory, Realloc(BlockIs(initial, sizeof(initial)), sizeof(grown)))
+      .WillOnce([&](Block old, size_t) -> void* {
+        std::memcpy(grown, old.data, old.capacity);
+        return grown;
+      });
+
+  skity::PictureRecorder recorder(allocator);
+  recorder.BeginRecording();
+  const skity::Paint paint;
+  const auto rect = skity::Rect::MakeWH(2, 3);
+  constexpr int count = sizeof(initial) / sizeof(skity::DrawRectOp) + 1;
+  for (int i = 0; i < count; ++i) {
+    recorder.GetRecordingCanvas()->DrawRect(rect, paint);
+  }
+  auto list = recorder.FinishRecording();
+  testing::StrictMock<MockCanvas> target;
+  EXPECT_CALL(target, OnDrawRect(rect, paint)).Times(count);
+  list->Draw(&target);
+  EXPECT_CALL(memory, Free(BlockIs(grown, sizeof(grown))));
+  list.reset();
+}
+
+TEST_F(DLAllocator, FirstOpCanGrowSmallInitialBlockInPlace) {
+  testing::InSequence sequence;
+  EXPECT_CALL(memory, Acquire()).WillOnce(testing::Return(Block{data, 1}));
+  EXPECT_CALL(memory, Realloc(BlockIs(data, 1), sizeof(data)))
+      .WillOnce(testing::Return(data));
+  EXPECT_CALL(memory, Free(BlockIs(data, sizeof(data))));
+  EXPECT_EQ(RecordPaint()->OpCount(), 1u);
+}
+
+TEST_F(DLAllocator, ReturnsStorageAfterDestroyingOps) {
+  std::weak_ptr<skity::TextBlob> recorded;
+  EXPECT_CALL(memory, Acquire())
+      .Times(3)
+      .WillRepeatedly(testing::Return(Block{data, sizeof(data)}));
+  EXPECT_CALL(memory, Free(BlockIs(data, sizeof(data))))
+      .Times(3)
+      .WillRepeatedly([&](Block) { EXPECT_TRUE(recorded.expired()); });
+  {
+    skity::PictureRecorder recorder(allocator);
+    for (int i = 0; i < 3; ++i) {
+      recorder.BeginRecording();
+      auto blob =
+          std::make_shared<skity::TextBlob>(std::vector<skity::TextRun>{});
+      recorded = blob;
+      recorder.GetRecordingCanvas()->DrawTextBlob(blob, 0, 0, skity::Paint{});
+      blob.reset();
+      EXPECT_FALSE(recorded.expired());
+      if (i == 0) {
+        recorder.FinishRecording().reset();
+      }
+    }
+  }
+  EXPECT_TRUE(recorded.expired());
+}
+
+TEST_F(DLAllocator, ReusesBlockAfterConsumerDestroysList) {
+  alignas(std::max_align_t) uint8_t first[4096], second[4096];
+  Block available{first, sizeof(first)};
+  const auto producer = std::this_thread::get_id();
+  EXPECT_CALL(memory, Acquire()).Times(3).WillRepeatedly([&] {
+    EXPECT_EQ(std::this_thread::get_id(), producer);
+    return std::exchange(available, {});
+  });
+  EXPECT_CALL(memory, Free(BlockIs(first, sizeof(first))))
+      .WillOnce([&](Block block) {
+        EXPECT_NE(std::this_thread::get_id(), producer);
+        available = block;
+      })
+      .WillOnce([](Block) {});
+  EXPECT_CALL(memory, Free(BlockIs(second, sizeof(second))));
+
+  const auto rect = skity::Rect::MakeWH(8, 8);
+  const skity::Paint paint;
+  std::unique_ptr<skity::DisplayList> indexed, pending;
+  {
+    skity::PictureRecorder recorder(allocator);
+    recorder.BeginRecording(rect, {true});
+    recorder.GetRecordingCanvas()->DrawRect(rect, paint);
+    indexed = recorder.FinishRecording();
+    available = {second, sizeof(second)};
+    recorder.BeginRecording();
+    recorder.GetRecordingCanvas()->DrawRect(rect, paint);
+    pending = recorder.FinishRecording();
+  }
+  std::thread consumer([&] {
+    EXPECT_EQ(indexed->Search(rect).size(), 1u);
+    testing::StrictMock<MockCanvas> target;
+    EXPECT_CALL(target, OnDrawRect(rect, paint));
+    indexed->Draw(&target, rect);
+    indexed.reset();
+  });
+  consumer.join();
+  ASSERT_EQ(available.data, first);
+  EXPECT_EQ(RecordPaint()->OpCount(), 1u);
+  testing::StrictMock<MockCanvas> target;
+  EXPECT_CALL(target, OnDrawRect(rect, paint));
+  pending->Draw(&target);
+}
+
+TEST_F(DLAllocatorDeathTest, RequiresReallocAndFreeAndStopsOnAllocationFailure) {
+  allocator.realloc = nullptr;
+  EXPECT_DEATH_IF_SUPPORTED(
+      { skity::PictureRecorder recorder(allocator); }, "");
+  allocator = memory.Callbacks();
+  allocator.free = nullptr;
+  EXPECT_DEATH_IF_SUPPORTED(
+      { skity::PictureRecorder recorder(allocator); }, "");
+  allocator = memory.Callbacks();
+  allocator.acquire_initial = nullptr;
+  allocator.realloc = [](Block, size_t, void*) -> void* { return nullptr; };
+  EXPECT_DEATH_IF_SUPPORTED(RecordPaint(), "");
+}
+
+TEST_F(DLAllocatorDeathTest, RejectsInconsistentInitialBlock) {
+  allocator.acquire_initial = [](void*) { return Block{nullptr, 4096}; };
+  EXPECT_DEATH_IF_SUPPORTED(RecordPaint(), "");
+}
 
 TEST(DisplayList, SharesTextBlob) {
   auto blob = std::make_shared<skity::TextBlob>(std::vector<skity::TextRun>{});
@@ -244,9 +441,8 @@ TEST(DisplayList, IgnoresNullTextBlob) {
 TEST(DisplayList, NonzeroBufferAndResourceLifetimeAcrossGrowth) {
   constexpr int kDrawCount = 10000;
   skity::DisplayListBuilder builder;
-  builder.allocated_ = 4096;
-  builder.storage_.realloc(builder.allocated_);
-  std::memset(builder.storage_.get(), 0xa5, builder.allocated_);
+  builder.storage_.realloc(4096);
+  std::memset(builder.storage_.get(), 0xa5, builder.storage_.capacity());
   skity::RecordingCanvas canvas;
   canvas.BindDisplayListBuilder(&builder);
   const auto rect = skity::Rect::MakeWH(20, 20);
@@ -276,14 +472,14 @@ TEST(DisplayList, NonzeroBufferAndResourceLifetimeAcrossGrowth) {
 
   size_t growths = 0;
   for (int i = 0; i < kDrawCount; ++i) {
-    const size_t old_capacity = builder.allocated_;
+    const size_t old_capacity = builder.storage_.capacity();
     canvas.DrawPath(path, paint);
-    if (builder.allocated_ != old_capacity) {
-      EXPECT_EQ(builder.allocated_, old_capacity * 2);
+    if (builder.storage_.capacity() != old_capacity) {
+      EXPECT_EQ(builder.storage_.capacity(), old_capacity * 2);
       ++growths;
       // Subsequent ops must work even when spare capacity is not zeroed.
       std::memset(builder.storage_.get() + builder.used_, 0xa5,
-                  builder.allocated_ - builder.used_);
+                  builder.storage_.capacity() - builder.used_);
     }
   }
   EXPECT_GT(growths, 1u);
