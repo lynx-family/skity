@@ -5,6 +5,7 @@
 #ifndef SRC_RENDER_HW_DRAW_FRAGMENT_WGSL_BLUR_FILTER_HPP
 #define SRC_RENDER_HW_DRAW_FRAGMENT_WGSL_BLUR_FILTER_HPP
 
+#include <array>
 #include <memory>
 
 #include "src/gpu/gpu_texture.hpp"
@@ -14,7 +15,33 @@ namespace skity {
 
 class WGSLBlurFilter : public HWWGSLFragment {
  public:
-  WGSLBlurFilter(std::shared_ptr<GPUTexture> texture, Vec2 dir, float radius,
+  // 6 vec4s hold up to 12 symmetric bilinear pairs -> support radius <= 24
+  // (sigma_tex <= 8.0), covering downsampled blurs up to sigma = 128.0 at the
+  // 1/16th scale floor.
+  static constexpr int kMaxLinearPairVec4s = 6;
+  static constexpr int kMaxLinearTaps = kMaxLinearPairVec4s * 2;
+  static constexpr float kMaxShaderSigma = 8.0f;
+
+  static_assert(kMaxLinearTaps % 2 == 0);
+  static_assert(kMaxShaderSigma * 3.0f <=
+                static_cast<float>(kMaxLinearTaps * 2));
+
+  struct LinearTap {
+    float offset = 0.0f;
+    float weight = 0.0f;
+  };
+  static_assert(sizeof(LinearTap) == 2 * sizeof(float),
+                "LinearTap must pack tightly into vec4 pairs");
+
+  struct LinearBlurKernel {
+    float center_weight = 0.0f;
+    int pair_count = 0;
+    std::array<LinearTap, kMaxLinearTaps> pairs{};
+  };
+
+  static LinearBlurKernel ComputeLinearBlurKernel(float sigma);
+
+  WGSLBlurFilter(std::shared_ptr<GPUTexture> texture, Vec2 dir, float sigma,
                  Vec2 uv_scale, Vec2 uv_offset);
 
   ~WGSLBlurFilter() override = default;
@@ -25,12 +52,12 @@ class WGSLBlurFilter : public HWWGSLFragment {
 
   uint32_t NextBindingIndex() const override;
 
-  void PrepareCMD(Command *cmd, HWDrawContext *context) override;
+  void PrepareCMD(Command* cmd, HWDrawContext* context) override;
 
  private:
   std::shared_ptr<GPUTexture> texture_;
   Vec2 dir_;
-  float radius_;
+  float sigma_;
   Vec2 uv_scale_;
   Vec2 uv_offset_;
 };

@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <skity/effect/color_filter.hpp>
 #include <skity/effect/image_filter.hpp>
+#include <skity/graphic/bitmap.hpp>
 #include <skity/recorder/picture_recorder.hpp>
 
 #include "common/golden_test_check.hpp"
@@ -378,4 +379,70 @@ TEST(ImageFilterGolden, LocalMatrixColorFilter) {
   auto dl = recorder.FinishRecording();
   EXPECT_TRUE(skity::testing::CompareGoldenTexture(dl.get(), 64, 32,
                                                    context.ToPathList()));
+}
+
+TEST(ImageFilterGolden, SingleAxisBlurPreservesOrthogonalDetail) {
+  auto* env = skity::testing::GoldenTestEnv::GetInstance();
+  ASSERT_NE(env, nullptr);
+  if (env->GetBackend() == skity::testing::Backend::kSoftware) {
+    GTEST_SKIP() << "Verifies GPU hardware downsampling path";
+  }
+
+  auto texture = env->RenderToTexture(128, 32, [](skity::Canvas* canvas) {
+    canvas->Clear(skity::Color_TRANSPARENT);
+    skity::Paint paint;
+    paint.SetColor(skity::Color_WHITE);
+    paint.SetImageFilter(skity::ImageFilters::Blur(20.f, 0.f));
+
+    // Alternating 1px horizontal stripes across [8, 24).
+    canvas->SaveLayer(skity::Rect::MakeXYWH(0.f, 0.f, 128.f, 32.f), paint);
+    skity::Paint stripe_paint;
+    stripe_paint.SetColor(skity::Color_WHITE);
+    for (int y = 8; y < 24; y += 2) {
+      canvas->DrawRect(
+          skity::Rect::MakeXYWH(20.f, static_cast<float>(y), 80.f, 1.f),
+          stripe_paint);
+    }
+    canvas->Restore();
+  });
+  ASSERT_NE(texture, nullptr);
+  auto pixmap = texture->ReadPixels();
+  ASSERT_NE(pixmap, nullptr);
+
+  skity::Bitmap bitmap(pixmap);
+  // Sample the center of the stripe interior (far from X boundaries) on an
+  // opaque row vs its adjacent empty row: vertical contrast must stay intact.
+  const uint8_t even_a = ColorGetA(bitmap.GetPixel(60, 16));
+  const uint8_t odd_a = ColorGetA(bitmap.GetPixel(60, 17));
+  EXPECT_GT(even_a, 200u);
+  EXPECT_LT(odd_a, 20u);
+}
+
+TEST(ImageFilterGolden, ScaledSmallLocalSigmaNotCulled) {
+  auto* env = skity::testing::GoldenTestEnv::GetInstance();
+  ASSERT_NE(env, nullptr);
+  if (env->GetBackend() == skity::testing::Backend::kSoftware) {
+    GTEST_SKIP() << "Verifies GPU scaled fast bounds and QuickReject";
+  }
+
+  auto texture = env->RenderToTexture(64, 64, [](skity::Canvas* canvas) {
+    canvas->Clear(skity::Color_TRANSPARENT);
+    canvas->ClipRect(skity::Rect::MakeXYWH(0.f, 0.f, 32.f, 64.f));
+    canvas->Scale(100.f, 100.f);
+
+    skity::Paint paint;
+    paint.SetColor(skity::Color_RED);
+    // Local sigma=0.02 becomes device sigma=2.0 under 100x scale.
+    paint.SetImageFilter(skity::ImageFilters::Blur(0.02f, 0.02f));
+    // Place the rect 1 device pixel right of the clip boundary (x = 33).
+    canvas->DrawRect(skity::Rect::MakeXYWH(0.33f, 0.f, 0.20f, 0.64f), paint);
+  });
+  ASSERT_NE(texture, nullptr);
+  auto pixmap = texture->ReadPixels();
+  ASSERT_NE(pixmap, nullptr);
+
+  skity::Bitmap bitmap(pixmap);
+  // Clip boundary edge pixel at x = 31 (distance ~2.5px from rect left edge at
+  // x=33 -> blurred alpha ~57) must not be quick-rejected away.
+  EXPECT_GT(ColorGetA(bitmap.GetPixel(31, 32)), 20u);
 }

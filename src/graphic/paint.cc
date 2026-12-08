@@ -7,6 +7,7 @@
 #include <skity/graphic/paint.hpp>
 #include <skity/text/typeface.hpp>
 
+#include "src/effect/image_filter_base.hpp"
 #include "src/geometry/math.hpp"
 #include "src/graphic/color_transform.hpp"
 
@@ -165,7 +166,8 @@ Rect Paint::ComputeFastBounds(const Rect& origin) const {
   }
 
   if (GetMaskFilter() != nullptr) {
-    radius += GetMaskFilter()->GetBlurRadius();
+    const float sigma = ConvertRadiusToSigma(GetMaskFilter()->GetBlurRadius());
+    radius += BlurSigmaToFastBoundsPad(sigma);
   }
 
   Rect rect = Rect::MakeLTRB(origin.Left() - radius,   //
