@@ -37,17 +37,17 @@ TEST(GlyphRunTest, BlurredAtlasKeyIncludesKernelAndSubpixelPhase) {
   Font font(face, 20);
   Paint paint;
   paint.SetColor(Color_RED);
-  const auto lookup = [&](Vec2 radius, unsigned phase) {
+  const auto lookup = [&](Vec2 sigma, unsigned phase) {
     return atlas.GetGlyphRegion(font, PackedGlyphID(0, phase, 0), paint, false,
-                                2.f, Matrix{}, radius);
+                                2.f, Matrix{}, sigma);
   };
   auto a = lookup({2, 3}, 0);
   ASSERT_TRUE(a.IsReady());
   EXPECT_EQ(a.region.format, GlyphFormat::A8);
-  EXPECT_EQ(a.width, 44u);
-  EXPECT_EQ(a.height, 26u);
-  EXPECT_FLOAT_EQ(a.region.origin_x, -4.f);
-  EXPECT_FLOAT_EQ(a.region.origin_y, 18.5f);
+  EXPECT_EQ(a.width, 52u);
+  EXPECT_EQ(a.height, 38u);
+  EXPECT_FLOAT_EQ(a.region.origin_x, -6.f);
+  EXPECT_FLOAT_EQ(a.region.origin_y, 21.5f);
   paint.SetColor(ColorSetA(Color_BLUE, 64));
   EXPECT_EQ(lookup({2, 3}, 0).region.loc, a.region.loc);
   EXPECT_EQ(face->state->image_requests[0], 1u);

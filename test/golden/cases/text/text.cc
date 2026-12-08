@@ -4,9 +4,12 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <memory>
 #include <skity/effect/color_filter.hpp>
+#include <skity/effect/mask_filter.hpp>
 #include <skity/effect/shader.hpp>
 #include <skity/graphic/bitmap.hpp>
 #include <skity/graphic/color.hpp>
@@ -84,6 +87,52 @@ TEST(SoftwareTextGolden, PositionedGlyphs) {
         paint.SetAntiAlias(true);
         canvas->DrawGlyphs(5, glyphs, x, y, font, paint);
       }));
+}
+
+TEST(TextGolden, ScaledOverlappingGlyphShadowsCompositeIndividually) {
+  using namespace skity;
+  auto* env = skity::testing::GoldenTestEnv::GetInstance();
+  if (env->GetBackend() == skity::testing::Backend::kSoftware) {
+    GTEST_SKIP() << "Exercises the GPU blurred-glyph atlas";
+  }
+  auto face = Typeface::MakeFromFile(kRobotoRegular);
+  ASSERT_TRUE(face);
+  const auto glyph = face->UnicharToGlyph('O');
+  ASSERT_NE(glyph, 0);
+  Font font(face, 18.f);
+  TextBlob pair({TextRun(font, {glyph, glyph}, {0, 0}, {0, 0})});
+  TextBlob single({TextRun(font, {glyph}, {0}, {0})});
+  auto render = [&](bool together) {
+    return env->RenderToTexture(256, 256, [&](Canvas* canvas) {
+      canvas->Clear(Color_TRANSPARENT);
+      canvas->Scale(2.f, 2.f);
+      Paint paint;
+      paint.SetColor(Color_BLACK);
+      paint.SetMaskFilter(MaskFilter::MakeBlur(BlurStyle::kNormal, 7.f));
+      if (together) {
+        canvas->DrawTextBlob(&pair, 50, 60, paint);
+      } else {
+        canvas->DrawTextBlob(&single, 50, 60, paint);
+        canvas->DrawTextBlob(&single, 50, 60, paint);
+      }
+    });
+  };
+  auto paired = render(true), separate = render(false);
+  ASSERT_TRUE(paired && separate);
+  auto a = paired->ReadPixels(), b = separate->ReadPixels();
+  ASSERT_TRUE(a && b);
+  int max_alpha = 0, max_difference = 0;
+  for (uint32_t y = 0; y < a->Height(); ++y) {
+    for (uint32_t x = 0; x < a->Width(); ++x) {
+      const int alpha = a->Addr8(x, y)[3];
+      max_alpha = std::max(max_alpha, alpha);
+      max_difference =
+          std::max(max_difference, std::abs(alpha - b->Addr8(x, y)[3]));
+    }
+  }
+  EXPECT_GT(max_alpha, 0);
+  RecordProperty("max_alpha_difference", max_difference);
+  EXPECT_LE(max_difference, 1);
 }
 
 TEST(TextGolden, BlobRunPositions) {

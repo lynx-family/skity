@@ -9,19 +9,20 @@
 #include <limits>
 #include <vector>
 
+#include "src/effect/image_filter_base.hpp"
 #include "src/render/text/atlas/atlas_manager.hpp"
 
 namespace skity {
 namespace {
 
-// Match the finite, normalized kernel used by the hardware mask filter. The
+// Match the 3-sigma normalized kernel used by the hardware blur filter. The
 // glyph has transparent coverage outside its source rectangle.
-std::vector<float> MakeBlurWeights(float radius, int support) {
-  const float sigma = radius * 0.57735f + 0.5f;
+std::vector<float> MakeBlurWeights(float sigma, int support) {
   std::vector<float> weights(2 * support + 1);
   float sum = 0.f;
+  const float inv_two_sigma_sq = 1.f / (2.f * sigma * sigma);
   for (int k = -support; k <= support; ++k) {
-    const float w = std::exp(-0.5f * k * k / (sigma * sigma));
+    const float w = std::exp(-static_cast<float>(k * k) * inv_two_sigma_sq);
     weights[k + support] = w;
     sum += w;
   }
@@ -83,13 +84,12 @@ AtlasGlyphResult Atlas::GenerateBlurredGlyphRegion(
     const GlyphKey& key, const GlyphBitmapData& source) {
   // PrepareOwnedImage validated the source dimensions, buffer and stride.
   const int max_side = atlas_config_.max_bitmap_size - Atlas_Padding - 2;
-  if (!std::isfinite(key.blur_radius.x) || !std::isfinite(key.blur_radius.y) ||
-      key.blur_radius.x <= 0 || key.blur_radius.y <= 0 ||
-      key.blur_radius.x >= max_side || key.blur_radius.y >= max_side) {
+  const int rx = BlurSigmaToSupportRadius(key.blur_sigma.x);
+  const int ry = BlurSigmaToSupportRadius(key.blur_sigma.y);
+  if (rx <= 0 || ry <= 0 || rx > (max_side - 1) / 2 ||
+      ry > (max_side - 1) / 2) {
     return {AtlasGlyphStatus::kInvalidImage};
   }
-  const int rx = std::max(1, static_cast<int>(key.blur_radius.x));
-  const int ry = std::max(1, static_cast<int>(key.blur_radius.y));
   if (source.width > max_side - 2 * rx || source.height > max_side - 2 * ry) {
     const auto saturated_extent = [](float extent, int padding) {
       return static_cast<uint32_t>(
@@ -101,8 +101,8 @@ AtlasGlyphResult Atlas::GenerateBlurredGlyphRegion(
             saturated_extent(source.width, rx),
             saturated_extent(source.height, ry)};
   }
-  auto pixels = BlurGlyphMask(source, MakeBlurWeights(key.blur_radius.x, rx),
-                              MakeBlurWeights(key.blur_radius.y, ry));
+  auto pixels = BlurGlyphMask(source, MakeBlurWeights(key.blur_sigma.x, rx),
+                              MakeBlurWeights(key.blur_sigma.y, ry));
 
   GlyphBitmapData mask{};
   mask.buffer = pixels.data();

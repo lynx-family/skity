@@ -6,20 +6,82 @@
 
 #include <wgsl_cross.h>
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+
+#include "src/effect/image_filter_base.hpp"
 #include "src/gpu/gpu_context_impl.hpp"
 #include "src/gpu/gpu_render_pass.hpp"
 #include "src/gpu/gpu_sampler.hpp"
+#include "src/logging.hpp"
 #include "src/render/hw/draw/wgx_utils.hpp"
 #include "src/render/hw/hw_draw.hpp"
 #include "src/tracing.hpp"
 
 namespace skity {
 
+namespace {
+
+WGSLBlurFilter::LinearTap MakeLinearTap(float wa, float wb, int base_idx) {
+  const float total = wa + wb;
+  DEBUG_CHECK(total > 0.0f);
+  return {
+      static_cast<float>(base_idx) + wb / total,
+      total,
+  };
+}
+
+}  // namespace
+
+WGSLBlurFilter::LinearBlurKernel WGSLBlurFilter::ComputeLinearBlurKernel(
+    float sigma) {
+  LinearBlurKernel result;
+  DEBUG_CHECK(sigma > kMinBlurSigma);
+  const float clamped_sigma = std::min(sigma, kMaxShaderSigma);
+  const int support = BlurSigmaToSupportRadius(clamped_sigma);
+  DEBUG_CHECK(support > 0);
+  DEBUG_CHECK(support <= kMaxLinearTaps * 2);
+
+  std::array<float, kMaxLinearTaps * 2 + 1> weights;
+  const float inv_two_sigma_sq = 1.0f / (2.0f * clamped_sigma * clamped_sigma);
+  weights[0] = 1.0f;
+  float sum = 1.0f;
+  for (int k = 1; k <= support; ++k) {
+    const float w = std::exp(-static_cast<float>(k * k) * inv_two_sigma_sq);
+    weights[k] = w;
+    sum += 2.0f * w;
+  }
+  const float inv_sum = 1.0f / sum;
+  for (int k = 0; k <= support; ++k) {
+    weights[k] *= inv_sum;
+  }
+
+  int pair_idx = 0;
+  int start = 1;
+  if (support & 1) {
+    // Odd support radius: split center texel across the innermost +/- pairs.
+    result.center_weight = 0.0f;
+    result.pairs[pair_idx++] = MakeLinearTap(0.5f * weights[0], weights[1], 0);
+    start = 2;
+  } else {
+    // Even support radius: sample center texel directly, pair remaining taps.
+    result.center_weight = weights[0];
+    start = 1;
+  }
+
+  for (int k = start; k < support; k += 2) {
+    result.pairs[pair_idx++] = MakeLinearTap(weights[k], weights[k + 1], k);
+  }
+  result.pair_count = pair_idx;
+  return result;
+}
+
 WGSLBlurFilter::WGSLBlurFilter(std::shared_ptr<GPUTexture> texture, Vec2 dir,
-                               float radius, Vec2 uv_scale, Vec2 uv_offset)
+                               float sigma, Vec2 uv_scale, Vec2 uv_offset)
     : texture_(std::move(texture)),
       dir_(dir),
-      radius_(radius),
+      sigma_(sigma),
       uv_scale_(uv_scale),
       uv_offset_(uv_offset) {}
 
@@ -32,36 +94,17 @@ HWFunctionBaseKey WGSLBlurFilter::GetMainKey() const {
 std::string WGSLBlurFilter::GenSourceWGSL() const {
   return R"(
     struct BlurFragSlot {
-      dir        : vec2<f32>,
-      uv_scale   : vec2<f32>,
-      uv_offset  : vec2<f32>,
-      radius     : f32,
+      pairs          : array<vec4<f32>, 12>,
+      dir            : vec2<f32>,
+      uv_scale       : vec2<f32>,
+      uv_offset      : vec2<f32>,
+      center_weight  : f32,
+      pair_count     : i32,
     };
-
 
     @group(1) @binding(0) var<uniform> blur_slot        : BlurFragSlot;
     @group(1) @binding(1) var          uSampler         : sampler;
     @group(1) @binding(2) var          uTexture         : texture_2d<f32>;
-
-    fn convert_radius_to_sigma(radius: f32) -> f32 {
-      if radius > 0.0 {
-        return radius * 0.57735 + 0.5;
-      } else {
-        return 0.0;
-      }
-    }
-
-    fn calculate_blur_norm(radius: f32) -> f32 {
-      var sigma : f32 = convert_radius_to_sigma(radius);
-
-      return 1.0 / (sqrt(2.0 * 3.1415926) * sigma);
-    }
-
-    fn calculate_blur_coffe(radius: f32, norm: f32, step: f32) -> f32 {
-      var sigma: f32 = convert_radius_to_sigma(radius);
-
-      return norm * exp(-0.5 * step * step / (sigma * sigma));
-    }
 
     // Emulate CLAMP_TO_BORDER(0) with hardware ClampToEdge linear sampling by
     // ramping bilinear edge weights cleanly to zero across [-0.5, 0.5] outside
@@ -74,47 +117,36 @@ std::string WGSLBlurFilter::GenSourceWGSL() const {
       return sampled * (fx * fy);
     }
 
-    fn calculate_blur(uv: vec2<f32>, dir: vec2<f32>, radius: f32, tex_size: vec2<f32>) -> vec4<f32> {
-      var norm     : f32       = calculate_blur_norm(radius);
-      var total    : f32       = norm;
-      var acc      : vec4<f32> = sample_decal(uv, tex_size) * norm;
+    fn get_tap(index: i32) -> vec2<f32> {
+      var pair_data : vec4<f32> = blur_slot.pairs[index / 2];
+      if index % 2 == 0 {
+        return pair_data.xy;
+      }
+      return pair_data.zw;
+    }
 
-      var kernel_size : i32 = i32(radius);
-      // A fractional radius (0 < radius < 1) must still sample its immediate
-      // neighborhood, otherwise small sigma collapses to identity.
-      if (kernel_size < 1) {
-        kernel_size = 1;
+    fn calculate_blur(uv: vec2<f32>, dir: vec2<f32>, tex_size: vec2<f32>) -> vec4<f32> {
+      var acc : vec4<f32> = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+
+      if blur_slot.center_weight > 0.0 {
+        acc = sample_decal(uv, tex_size) * blur_slot.center_weight;
       }
 
-      for (var i: i32 = 1; i <= kernel_size; i = i + 1) {
-        var coffe  : f32       = calculate_blur_coffe(radius, norm, f32(i));
-        var offset : vec2<f32> = dir * f32(i);
-
-        acc += sample_decal(uv - offset, tex_size) * coffe;
-        acc += sample_decal(uv + offset, tex_size) * coffe;
-
-        total += 2.0 * coffe;
+      for (var i: i32 = 0; i < blur_slot.pair_count; i = i + 1) {
+        var tap    : vec2<f32> = get_tap(i);
+        var offset : vec2<f32> = dir * tap.x;
+        acc += (sample_decal(uv - offset, tex_size) + sample_decal(uv + offset, tex_size)) * tap.y;
       }
-
-      acc = acc / total;
 
       return acc;
     }
 
     @fragment
     fn fs_main(@location(0) v_uv: vec2<f32>) -> @location(0) vec4<f32> {
-      var blur_radius : f32       = blur_slot.radius;
-      var dir         : vec2<f32> = blur_slot.dir;
-      var uv          : vec2<f32> = v_uv * blur_slot.uv_scale + blur_slot.uv_offset;
-
-      var result : vec4<f32> = textureSample(uTexture, uSampler, uv);
-      if blur_radius > 0.0 {
-        var dim      : vec2<u32> = textureDimensions(uTexture);
-        var tex_size : vec2<f32> = vec2<f32>(f32(dim.x), f32(dim.y));
-        return calculate_blur(uv, dir, blur_radius, tex_size);
-      } else {
-        return result;
-      }
+      var uv       : vec2<f32> = v_uv * blur_slot.uv_scale + blur_slot.uv_offset;
+      var dim      : vec2<u32> = textureDimensions(uTexture);
+      var tex_size : vec2<f32> = vec2<f32>(f32(dim.x), f32(dim.y));
+      return calculate_blur(uv, blur_slot.dir, tex_size);
     }
   )";
 }
@@ -122,7 +154,7 @@ std::string WGSLBlurFilter::GenSourceWGSL() const {
 void WGSLBlurFilter::PrepareCMD(Command* cmd, HWDrawContext* context) {
   SKITY_TRACE_EVENT(WGSLBlurFilter_PrepareCMD);
 
-  if (cmd->pipeline == nullptr) {
+  if (cmd->pipeline == nullptr || !texture_) {
     return;
   }
 
@@ -142,19 +174,25 @@ void WGSLBlurFilter::PrepareCMD(Command* cmd, HWDrawContext* context) {
   {
     auto slot_struct =
         static_cast<wgx::StructDefinition*>(slot_entry->type_definition.get());
-    slot_struct->GetMember("radius")->type->SetData(radius_);
-    slot_struct->GetMember("uv_scale")->type->SetData(uv_scale_);
-    slot_struct->GetMember("uv_offset")->type->SetData(uv_offset_);
+    const auto width = texture_->GetDescriptor().width;
+    const auto height = texture_->GetDescriptor().height;
+    const LinearBlurKernel kernel = ComputeLinearBlurKernel(sigma_);
+    const float center_weight = kernel.center_weight;
+    const int32_t pair_count = kernel.pair_count;
 
-    auto width = texture_->GetDescriptor().width;
-    auto height = texture_->GetDescriptor().height;
+    slot_struct->GetMember("pairs")->type->SetData(kernel.pairs.data(),
+                                                   sizeof(kernel.pairs));
 
     Vec2 dir{
-        dir_.x / static_cast<float>(width),
-        dir_.y / static_cast<float>(height),
+        width > 0 ? dir_.x / static_cast<float>(width) : 0.0f,
+        height > 0 ? dir_.y / static_cast<float>(height) : 0.0f,
     };
 
     slot_struct->GetMember("dir")->type->SetData(dir);
+    slot_struct->GetMember("uv_scale")->type->SetData(uv_scale_);
+    slot_struct->GetMember("uv_offset")->type->SetData(uv_offset_);
+    slot_struct->GetMember("center_weight")->type->SetData(center_weight);
+    slot_struct->GetMember("pair_count")->type->SetData(pair_count);
 
     UploadBindGroup(group->group, slot_entry, cmd, context);
   }
