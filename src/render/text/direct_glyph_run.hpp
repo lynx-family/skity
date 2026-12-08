@@ -18,7 +18,7 @@ struct PreparedDirectGlyph {
 };
 
 bool TryAppendBlurredGlyphRun(const GlyphRunInput& input, const Paint& paint,
-                              const GlyphRunBuildContext& context, Vec2 radius,
+                              const GlyphRunBuildContext& context, Vec2 sigma,
                               GlyphSubRunList& runs);
 
 // Rejected spans retain their order within each paint pass. Direct owns pass
@@ -36,7 +36,7 @@ void AppendDirectGlyphRuns(const GlyphRunInput& input, const Paint& paint,
 
 std::vector<PreparedDirectGlyph> PrepareDirectGlyphs(
     const GlyphRunInput& input, const Paint& paint, AtlasFormat format,
-    const GlyphRunBuildContext& context, Vec2 blur_radius = {});
+    const GlyphRunBuildContext& context, Vec2 blur_sigma = {});
 
 void AppendPreparedDirectGlyphRuns(const GlyphRunInput& input,
                                    const PreparedDirectGlyph* glyphs,

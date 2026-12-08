@@ -559,12 +559,13 @@ bool HWCanvas::TryDrawBlurredText(const Paint& paint, VisitRuns visit_runs) {
   }
   const float sx = std::abs(glyph_transform.GetScaleX()) * ctx_scale_;
   const float sy = std::abs(glyph_transform.GetScaleY()) * ctx_scale_;
-  const Vec2 radius{filter->GetBlurRadius() * sx, filter->GetBlurRadius() * sy};
-  // Bound miss-time convolution and atlas pressure. Wider kernels can use
-  // the existing downsampled layer blur.
-  constexpr float kMaxGlyphBlurRadius = 32.f;
-  if (!(radius.x > 0.f && radius.x <= kMaxGlyphBlurRadius && radius.y > 0.f &&
-        radius.y <= kMaxGlyphBlurRadius)) {
+  const float blur_sigma = ConvertRadiusToSigma(filter->GetBlurRadius());
+  const Vec2 sigma{blur_sigma * sx, blur_sigma * sy};
+  // Bound miss-time convolution and atlas pressure (3 * sigma <= 30 px).
+  // Wider kernels fall back to the downsampled layer blur.
+  constexpr float kMaxGlyphBlurSigma = 10.f;
+  if (!(sigma.x > kMinBlurSigma && sigma.x <= kMaxGlyphBlurSigma &&
+        sigma.y > kMinBlurSigma && sigma.y <= kMaxGlyphBlurSigma)) {
     return false;
   }
 
@@ -583,7 +584,7 @@ bool HWCanvas::TryDrawBlurredText(const Paint& paint, VisitRuns visit_runs) {
           return false;
         }
         return TryAppendBlurredGlyphRun(input, glyph_paint, build_context,
-                                        radius, pending);
+                                        sigma, pending);
       })) {
     return false;
   }

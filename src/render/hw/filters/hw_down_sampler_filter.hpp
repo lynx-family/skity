@@ -10,21 +10,25 @@
 
 namespace skity {
 
+float CalculateBlurDownsampleScale(double sigma);
+
 class HWDownSamplerFilter : public HWFilter {
  public:
-  HWDownSamplerFilter(std::shared_ptr<HWFilter> input, float scale);
+  HWDownSamplerFilter(std::shared_ptr<HWFilter> input, Vec2 sigma,
+                      float min_scale = 0.0625f);
 
   ~HWDownSamplerFilter() override = default;
 
-  HWFilterOutput Prepare(const HWFilterContext &context) override;
+  HWFilterOutput Prepare(const HWFilterContext& context) override;
 
  private:
-  void PrepareCMDWGX(HWDrawContext *context, Command *cmd,
-                     const std::shared_ptr<GPUTexture> &input_texture,
-                     const Vec2 &output_size);
+  void PrepareCMDWGX(HWDrawContext* context, Command* cmd,
+                     const std::shared_ptr<GPUTexture>& input_texture,
+                     const Vec2& output_size);
 
  private:
-  float scale_;
+  Vec2 sigma_;
+  float min_scale_;
 };
 
 }  // namespace skity

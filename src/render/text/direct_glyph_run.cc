@@ -50,7 +50,7 @@ class DirectGlyphRun final : public AtlasGlyphRun {
 
 std::vector<PreparedDirectGlyph> PrepareDirectGlyphs(
     const GlyphRunInput& input, const Paint& paint, AtlasFormat format,
-    const GlyphRunBuildContext& context, Vec2 blur_radius) {
+    const GlyphRunBuildContext& context, Vec2 blur_sigma) {
   std::vector<PreparedDirectGlyph> glyphs(input.count);
   const Vec2 local_origin{input.origin.x, input.origin.y};
   const Vec2 zero{0.f, 0.f};
@@ -81,7 +81,7 @@ std::vector<PreparedDirectGlyph> PrepareDirectGlyphs(
         input.font,
         PackedGlyphID(input.glyphs[index], position.x_phase, position.y_phase),
         paint, false, context.device_scale, context.local_to_raster,
-        blur_radius);
+        blur_sigma);
     if (!glyph.atlas.IsReady()) {
       continue;
     }
@@ -120,10 +120,10 @@ void AppendPreparedDirectGlyphRuns(const GlyphRunInput& input,
 }
 
 bool TryAppendBlurredGlyphRun(const GlyphRunInput& input, const Paint& paint,
-                              const GlyphRunBuildContext& context, Vec2 radius,
+                              const GlyphRunBuildContext& context, Vec2 sigma,
                               GlyphSubRunList& runs) {
   auto glyphs =
-      PrepareDirectGlyphs(input, paint, AtlasFormat::A8, context, radius);
+      PrepareDirectGlyphs(input, paint, AtlasFormat::A8, context, sigma);
   for (uint32_t i = 0; i < input.count; ++i) {
     if (glyphs[i].atlas.IsReady()) {
       continue;

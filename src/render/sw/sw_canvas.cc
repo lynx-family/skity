@@ -845,10 +845,20 @@ void SWCanvas::DrawFiltered(const Rect& bounds, const Paint& paint, Draw draw) {
   auto mask_filter = paint.GetMaskFilter();
   auto image_filter = As_IFB(paint.GetImageFilter().get());
 
-  const float radius_x =
-      mask_filter ? mask_filter->GetBlurRadius() : image_filter->GetRadiusX();
-  const float radius_y =
-      mask_filter ? mask_filter->GetBlurRadius() : image_filter->GetRadiusY();
+  float radius_x = 0.f;
+  float radius_y = 0.f;
+  if (mask_filter) {
+    radius_x = mask_filter->GetBlurRadius();
+    radius_y = radius_x;
+  } else if (image_filter->GetType() == ImageFilterType::kDilate ||
+             image_filter->GetType() == ImageFilterType::kErode) {
+    auto* morph = static_cast<MorphologyImageFilter*>(image_filter);
+    radius_x = morph->GetRadiusX();
+    radius_y = morph->GetRadiusY();
+  } else {
+    radius_x = ConvertSigmaToStackBlurRadius(image_filter->GetSigmaX());
+    radius_y = ConvertSigmaToStackBlurRadius(image_filter->GetSigmaY());
+  }
   auto filter_bounds =
       ImageFilterBase::ApproximateFilteredBounds(bounds, radius_x, radius_y);
   Bitmap bitmap(float_saturate2int(filter_bounds.Width()),

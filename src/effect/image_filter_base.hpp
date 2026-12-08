@@ -5,7 +5,7 @@
 #ifndef SRC_EFFECT_IMAGE_FILTER_BASE_HPP
 #define SRC_EFFECT_IMAGE_FILTER_BASE_HPP
 
-#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <skity/effect/image_filter.hpp>
 #include <skity/graphic/color_space.hpp>
@@ -31,21 +31,39 @@ enum class ImageFilterType {
   kCompose = 7,
 };
 
-constexpr static float kBlueSigmaScale = 0.57735f;
+inline constexpr float kBlurSigmaScale = 0.57735f;
 
-// Minimal fractional radius kept for 0 < sigma <= 0.5 so the GPU blur kernel
-// still runs a minimal neighborhood sample instead of collapsing to identity.
-constexpr static float kMinBlurRadius = 0.05f;
-
-// Alternative -- skia SigmaRadius, but donot use with ConvertRadiusToSigma
-inline float ConvertSigmaToRadius(float sigma) {
-  return sigma > 0.f
-             ? std::max((sigma - 0.5f) / kBlueSigmaScale, kMinBlurRadius)
-             : 0.0f;
-}
+// Sigmas at or below this threshold produce negligible Gaussian weights in
+// float32 and risk underflow in 2*sigma^2, matching Skia's identity threshold.
+inline constexpr float kMinBlurSigma = 0.03f;
 
 inline float ConvertRadiusToSigma(float radius) {
-  return radius > 0 ? kBlueSigmaScale * radius + 0.5f : 0.0f;
+  return radius > 0.f ? kBlurSigmaScale * radius + 0.5f : 0.0f;
+}
+
+// Convert Gaussian sigma back to the equivalent SWStackBlur window radius.
+inline float ConvertSigmaToStackBlurRadius(float sigma) {
+  return sigma > 0.5f ? static_cast<float>((static_cast<double>(sigma) - 0.5) /
+                                           static_cast<double>(kBlurSigmaScale))
+                      : 0.0f;
+}
+
+inline bool IsBlurEffectivelyIdentity(float sigma) {
+  return sigma <= kMinBlurSigma;
+}
+
+// Conservative local-space fast bounds padding (3*sigma without identity cutoff
+// or ceil rounding, matching Skia so small local sigmas remain conservative
+// under subsequent CTM scale-ups).
+inline float BlurSigmaToFastBoundsPad(float sigma) {
+  return sigma > 0.f ? 3.0f * sigma : 0.0f;
+}
+
+// Discrete 3-sigma convolution support radius and padding size.
+inline int BlurSigmaToSupportRadius(float sigma) {
+  return IsBlurEffectivelyIdentity(sigma)
+             ? 0
+             : static_cast<int>(std::ceil(3.0f * sigma));
 }
 
 class ImageFilterBase : public ImageFilter {
@@ -61,8 +79,8 @@ class ImageFilterBase : public ImageFilter {
 #endif
   ~ImageFilterBase() override = default;
 
-  virtual float GetRadiusX() const { return 0.f; }
-  virtual float GetRadiusY() const { return 0.f; }
+  virtual float GetSigmaX() const { return 0.f; }
+  virtual float GetSigmaY() const { return 0.f; }
 
   virtual float GetOffsetX() const { return 0.f; }
   virtual float GetOffsetY() const { return 0.f; }
@@ -93,11 +111,9 @@ bool operator==(const ImageFilterBase& a, const ImageFilterBase& b);
 class BlurImageFilter : public ImageFilterBase {
  public:
   BlurImageFilter(float sigma_x, float sigma_y)
-      : ImageFilterBase({nullptr}),
-        radius_x_(ConvertSigmaToRadius(sigma_x)),
-        radius_y_(ConvertSigmaToRadius(sigma_y)) {}
-  float GetRadiusX() const override { return radius_x_; }
-  float GetRadiusY() const override { return radius_y_; }
+      : ImageFilterBase({nullptr}), sigma_x_(sigma_x), sigma_y_(sigma_y) {}
+  float GetSigmaX() const override { return sigma_x_; }
+  float GetSigmaY() const override { return sigma_y_; }
 #if defined(SKITY_CPU)
   void OnFilter(Canvas* canvas, Bitmap& bitmap, const Rect& filter_bounds,
                 const Paint& paint) const override;
@@ -106,10 +122,12 @@ class BlurImageFilter : public ImageFilterBase {
   ImageFilterType GetType() const override { return ImageFilterType::kBlur; }
 
   Rect ComputeFastBounds(const Rect& src) const override {
-    return Rect::MakeLTRB(src.Left() - radius_x_,   //
-                          src.Top() - radius_y_,    //
-                          src.Right() + radius_x_,  //
-                          src.Bottom() + radius_y_);
+    const float pad_x = BlurSigmaToFastBoundsPad(sigma_x_);
+    const float pad_y = BlurSigmaToFastBoundsPad(sigma_y_);
+    return Rect::MakeLTRB(src.Left() - pad_x,   //
+                          src.Top() - pad_y,    //
+                          src.Right() + pad_x,  //
+                          src.Bottom() + pad_y);
   }
 
   std::string_view ProcName() const override;
@@ -117,8 +135,8 @@ class BlurImageFilter : public ImageFilterBase {
   void FlattenToBuffer(WriteBuffer& buffer) const override;
 
  private:
-  float radius_x_;
-  float radius_y_;
+  float sigma_x_;
+  float sigma_y_;
 };
 
 class DropShadowImageFilter : public ImageFilterBase {
@@ -131,8 +149,8 @@ class DropShadowImageFilter : public ImageFilterBase {
                         std::shared_ptr<const ColorSpace> color_space,
                         std::shared_ptr<ImageFilter> input,
                         const Rect& crop_rect);
-  float GetRadiusX() const override { return radius_x_; }
-  float GetRadiusY() const override { return radius_y_; }
+  float GetSigmaX() const override { return sigma_x_; }
+  float GetSigmaY() const override { return sigma_y_; }
   float GetOffsetX() const override { return dx_; }
   float GetOffsetY() const override { return dy_; }
   Color GetColor() const override { return Color4fToColor(color_); }
@@ -152,10 +170,12 @@ class DropShadowImageFilter : public ImageFilterBase {
   };
 
   Rect ComputeFastBounds(const Rect& src) const override {
-    auto rect = Rect::MakeLTRB(src.Left() - radius_x_,   //
-                               src.Top() - radius_y_,    //
-                               src.Right() + radius_x_,  //
-                               src.Bottom() + radius_y_);
+    const float pad_x = BlurSigmaToFastBoundsPad(sigma_x_);
+    const float pad_y = BlurSigmaToFastBoundsPad(sigma_y_);
+    auto rect = Rect::MakeLTRB(src.Left() - pad_x,   //
+                               src.Top() - pad_y,    //
+                               src.Right() + pad_x,  //
+                               src.Bottom() + pad_y);
     rect.Offset(dx_, dy_);
     rect.Join(src);
     return rect;
@@ -168,8 +188,8 @@ class DropShadowImageFilter : public ImageFilterBase {
  private:
   float dx_;
   float dy_;
-  float radius_x_;
-  float radius_y_;
+  float sigma_x_;
+  float sigma_y_;
   Color4f color_;
   std::shared_ptr<const ColorSpace> color_space_;
   const Rect crop_rect_;
@@ -182,8 +202,8 @@ class MorphologyImageFilter : public ImageFilterBase {
         radius_x_(radius_x),
         radius_y_(radius_y),
         type_(type) {}
-  float GetRadiusX() const override { return radius_x_; }
-  float GetRadiusY() const override { return radius_y_; }
+  float GetRadiusX() const { return radius_x_; }
+  float GetRadiusY() const { return radius_y_; }
 #if defined(SKITY_CPU)
   void OnFilter(Canvas* canvas, Bitmap& bitmap, const Rect& filter_bounds,
                 const Paint& paint) const override;

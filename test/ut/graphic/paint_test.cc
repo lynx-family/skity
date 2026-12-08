@@ -357,9 +357,17 @@ TEST(Paint, ComputeFastBoundsIncludesMaskFilterRadius) {
   paint.SetStrokeJoin(Paint::kBevel_Join);
   paint.SetMaskFilter(skity::MaskFilter::MakeBlur(skity::kNormal, 3.f));
 
-  // Stroke radius (5) plus the blur radius (3).
-  EXPECT_EQ(Rect::MakeLTRB(-8.f, -8.f, 18.f, 18.f),
-            paint.ComputeFastBounds(origin));
+  ASSERT_NE(paint.GetMaskFilter(), nullptr);
+  EXPECT_FLOAT_EQ(paint.GetMaskFilter()->GetBlurRadius(), 3.f);
+
+  // Stroke radius (5) plus 3*sigma fast bounds pad for radius=3:
+  // sigma = 0.57735f * 3.f + 0.5f = 2.23205f, pad = 3 * sigma = 6.69615f.
+  const float expected_pad = 5.f + 3.f * (0.57735f * 3.f + 0.5f);
+  const Rect bounds = paint.ComputeFastBounds(origin);
+  EXPECT_FLOAT_EQ(bounds.Left(), origin.Left() - expected_pad);
+  EXPECT_FLOAT_EQ(bounds.Top(), origin.Top() - expected_pad);
+  EXPECT_FLOAT_EQ(bounds.Right(), origin.Right() + expected_pad);
+  EXPECT_FLOAT_EQ(bounds.Bottom(), origin.Bottom() + expected_pad);
 }
 
 TEST(Paint, ComputeFastBoundsAppliesImageFilter) {

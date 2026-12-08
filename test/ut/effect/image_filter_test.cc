@@ -18,15 +18,50 @@ TEST(ImageFilter, ComputeFastBounds) {
   Rect src = Rect::MakeLTRB(100, 50, 200, 100);
   auto image_filter = ImageFilters::Blur(3, 4);
   Rect dst = image_filter->ComputeFastBounds(src);
-  ASSERT_EQ(dst, Rect::MakeLTRB(100 - ConvertSigmaToRadius(3),
-                                50 - ConvertSigmaToRadius(4),
-                                200 + ConvertSigmaToRadius(3),
-                                100 + ConvertSigmaToRadius(4)));
+  ASSERT_EQ(dst, Rect::MakeLTRB(100 - BlurSigmaToSupportRadius(3),
+                                50 - BlurSigmaToSupportRadius(4),
+                                200 + BlurSigmaToSupportRadius(3),
+                                100 + BlurSigmaToSupportRadius(4)));
 
   image_filter = ImageFilters::DropShadow(5, 10, 3, 4, Color_RED, nullptr);
   dst = image_filter->ComputeFastBounds(src);
-  ASSERT_EQ(dst, Rect::MakeLTRB(100, 50, 205 + ConvertSigmaToRadius(3),
-                                110 + ConvertSigmaToRadius(4)));
+  ASSERT_EQ(dst, Rect::MakeLTRB(100 + 5 - BlurSigmaToSupportRadius(3),
+                                50 + 10 - BlurSigmaToSupportRadius(4),
+                                205 + BlurSigmaToSupportRadius(3),
+                                110 + BlurSigmaToSupportRadius(4)));
+
+  image_filter = ImageFilters::DropShadow(20, 20, 3, 4, Color_RED, nullptr);
+  dst = image_filter->ComputeFastBounds(src);
+  ASSERT_EQ(dst, Rect::MakeLTRB(100, 50, 220 + BlurSigmaToSupportRadius(3),
+                                120 + BlurSigmaToSupportRadius(4)));
+
+  image_filter = ImageFilters::Blur(0.5f, 0.5f);
+  EXPECT_EQ(image_filter->ComputeFastBounds(src),
+            Rect::MakeLTRB(98.5f, 48.5f, 201.5f, 101.5f));
+
+  image_filter = ImageFilters::Blur(0.f, 0.f);
+  EXPECT_EQ(image_filter->ComputeFastBounds(src), src);
+
+  // Small positive local sigmas must remain conservative (3*sigma) rather than
+  // snapping to 0, since a subsequent CTM scale can magnify them above kMin.
+  image_filter = ImageFilters::Blur(0.02f, 0.02f);
+  dst = image_filter->ComputeFastBounds(src);
+  EXPECT_FLOAT_EQ(dst.Left(), 100.f - 0.06f);
+  EXPECT_FLOAT_EQ(dst.Top(), 50.f - 0.06f);
+  EXPECT_FLOAT_EQ(dst.Right(), 200.f + 0.06f);
+  EXPECT_FLOAT_EQ(dst.Bottom(), 100.f + 0.06f);
+
+  image_filter =
+      ImageFilters::DropShadow(0.f, 0.f, 0.02f, 0.02f, Color_RED, nullptr);
+  dst = image_filter->ComputeFastBounds(src);
+  EXPECT_FLOAT_EQ(dst.Left(), 100.f - 0.06f);
+  EXPECT_FLOAT_EQ(dst.Top(), 50.f - 0.06f);
+  EXPECT_FLOAT_EQ(dst.Right(), 200.f + 0.06f);
+  EXPECT_FLOAT_EQ(dst.Bottom(), 100.f + 0.06f);
+
+  image_filter = ImageFilters::Blur(10, 0);
+  EXPECT_EQ(image_filter->ComputeFastBounds(src),
+            Rect::MakeLTRB(70, 50, 230, 100));
 
   image_filter = ImageFilters::MatrixTransform(Matrix::Translate(-100, -100) *
                                                Matrix::Scale(2, 2));
@@ -115,9 +150,9 @@ TEST(ImageFilter, LocalMatrixScalesBlurRadiiAlongEachAxis) {
         ImageFilters::DropShadow(3, 2, 2, 4, Color_RED, nullptr)}) {
     auto rebuilt = ImageFilters::LocalMatrix(input, matrix);
     ASSERT_TRUE(rebuilt);
-    EXPECT_FLOAT_EQ(As_IFB(rebuilt.get())->GetRadiusX(),
-                    2 * As_IFB(input.get())->GetRadiusX());
-    EXPECT_FLOAT_EQ(As_IFB(rebuilt.get())->GetRadiusY(),
-                    3 * As_IFB(input.get())->GetRadiusY());
+    EXPECT_FLOAT_EQ(As_IFB(rebuilt.get())->GetSigmaX(),
+                    2 * As_IFB(input.get())->GetSigmaX());
+    EXPECT_FLOAT_EQ(As_IFB(rebuilt.get())->GetSigmaY(),
+                    3 * As_IFB(input.get())->GetSigmaY());
   }
 }

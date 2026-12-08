@@ -1,0 +1,470 @@
+// Copyright 2021 The Lynx Authors. All rights reserved.
+// Licensed under the Apache License Version 2.0 that can be found in the
+// LICENSE file in the root directory of this source tree.
+
+#include "src/render/hw/filters/hw_blur_filter.hpp"
+
+#include <gtest/gtest.h>
+#include <wgsl_cross.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <vector>
+
+#include "src/effect/image_filter_base.hpp"
+#include "src/render/hw/draw/fragment/wgsl_blur_filter.hpp"
+#include "src/render/hw/draw/geometry/wgsl_filter_geometry.hpp"
+#include "src/render/hw/draw/hw_wgsl_shader_writer.hpp"
+#include "src/render/hw/filters/hw_filters.hpp"
+#include "src/render/hw/hw_stage_buffer.hpp"
+#include "src/utils/arena_allocator.hpp"
+#include "src/utils/vector_cache.hpp"
+#include "test/ut/gpu/fake_gpu_context.hpp"
+
+namespace skity {
+namespace {
+
+float SampleClampLinearWithDecalX(const std::vector<float>& src, float uv_x) {
+  const float tex_w = static_cast<float>(src.size());
+  const float coord = uv_x * tex_w;
+  const float fx =
+      std::clamp(std::min(coord + 0.5f, tex_w + 0.5f - coord), 0.0f, 1.0f);
+  const float f = coord - 0.5f;
+  const int w_int = static_cast<int>(src.size());
+  const int i0 = std::clamp(static_cast<int>(std::floor(f)), 0, w_int - 1);
+  const int i1 = std::clamp(static_cast<int>(std::floor(f)) + 1, 0, w_int - 1);
+  const float alpha = f - std::floor(f);
+  const float linear_val = (1.0f - alpha) * src[i0] + alpha * src[i1];
+  return linear_val * fx;
+}
+
+std::vector<float> ReferenceDiscrete1DGaussian(const std::vector<float>& src,
+                                               float sigma, int pad) {
+  const int radius = BlurSigmaToSupportRadius(sigma);
+  const int w_in = static_cast<int>(src.size());
+  const int w_out = w_in + 2 * pad;
+  std::vector<float> weights(static_cast<size_t>(2 * radius + 1), 0.0f);
+  if (radius == 0) {
+    weights[0] = 1.0f;
+  } else {
+    const double coeff = 1.0 / (2.0 * sigma * sigma);
+    double sum = 0.0;
+    for (int i = -radius; i <= radius; ++i) {
+      double w = std::exp(-static_cast<double>(i * i) * coeff);
+      weights[static_cast<size_t>(i + radius)] = static_cast<float>(w);
+      sum += w;
+    }
+    for (float& w : weights) {
+      w = static_cast<float>(w / sum);
+    }
+  }
+
+  std::vector<float> dst(static_cast<size_t>(w_out), 0.0f);
+  for (int x_out = 0; x_out < w_out; ++x_out) {
+    const int x_in_center = x_out - pad;
+    double accum = 0.0;
+    for (int k = -radius; k <= radius; ++k) {
+      const int x_src = x_in_center + k;
+      if (x_src >= 0 && x_src < w_in) {
+        accum += src[static_cast<size_t>(x_src)] *
+                 weights[static_cast<size_t>(k + radius)];
+      }
+    }
+    dst[static_cast<size_t>(x_out)] = static_cast<float>(accum);
+  }
+  return dst;
+}
+
+std::shared_ptr<GPUTexture> MakeInputTexture(GPUDevice* device, uint32_t width,
+                                             uint32_t height) {
+  GPUTextureDescriptor desc{};
+  desc.width = width;
+  desc.height = height;
+  desc.format = GPUTextureFormat::kRGBA8Unorm;
+  desc.usage =
+      static_cast<GPUTextureUsageMask>(GPUTextureUsage::kTextureBinding) |
+      static_cast<GPUTextureUsageMask>(GPUTextureUsage::kRenderAttachment);
+  return device->CreateTexture(desc);
+}
+
+struct BlurTestFixture {
+  test::FakeGPUContext gpu_context;
+  ArenaAllocator arena;
+  VectorCache<float> vertex_cache;
+  VectorCache<uint32_t> index_cache;
+  std::unique_ptr<HWStageBuffer> stage_buffer;
+  std::unique_ptr<HWStaticBuffer> static_buffer;
+  HWDrawContext draw_context{};
+
+  bool Init() {
+    if (!gpu_context.Init()) {
+      return false;
+    }
+    auto* device = gpu_context.device();
+    if (!device) {
+      return false;
+    }
+    stage_buffer = std::make_unique<HWStageBuffer>(device);
+    static_buffer = std::make_unique<HWStaticBuffer>(device);
+    draw_context.arena_allocator = &arena;
+    draw_context.gpuContext = &gpu_context;
+    draw_context.pipelineLib = gpu_context.GetPipelineLib();
+    draw_context.stageBuffer = stage_buffer.get();
+    draw_context.static_buffer = static_buffer.get();
+    draw_context.vertex_vector_cache = &vertex_cache;
+    draw_context.index_vector_cache = &index_cache;
+    return true;
+  }
+
+  HWFilterContext MakeFilterContext(std::shared_ptr<GPUTexture> tex,
+                                    const Rect& layer_bounds,
+                                    Vec2 scale = {1.f, 1.f}) {
+    HWFilterContext ctx{};
+    ctx.device = gpu_context.device();
+    ctx.gpu_context = &gpu_context;
+    ctx.draw_context = &draw_context;
+    ctx.source = HWFilterOutput{std::move(tex), layer_bounds, Matrix{}};
+    ctx.scale = scale;
+    return ctx;
+  }
+};
+
+}  // namespace
+
+TEST(HWBlurFilterTest, ComputeLinearBlurKernelConservationAndBoundary) {
+  for (float sigma : {0.0f, 0.03f, 0.2f, 0.5f, 1.0f, 1.5f, 3.0f, 10.0f, 16.0f,
+                      32.0f, 100.0f}) {
+    const auto kernel = WGSLBlurFilter::ComputeLinearBlurKernel(sigma);
+    const float effective_sigma =
+        std::min(sigma, WGSLBlurFilter::kMaxShaderSigma);
+    const int expected_support = BlurSigmaToSupportRadius(effective_sigma);
+    const int expected_pairs = (expected_support + 1) / 2;
+    EXPECT_EQ(kernel.pair_count, expected_pairs) << "sigma=" << sigma;
+
+    double total_weight = kernel.center_weight;
+    for (int i = 0; i < kernel.pair_count; ++i) {
+      const float pair_w =
+          kernel.pair_vec4s[static_cast<size_t>(i / 2)][(i % 2) * 2 + 1];
+      EXPECT_GT(pair_w, 0.0f);
+      total_weight += 2.0 * pair_w;
+    }
+    EXPECT_NEAR(total_weight, 1.0, 1e-4) << "sigma=" << sigma;
+  }
+}
+
+TEST(HWBlurFilterTest, BilinearDecalConvolutionMatchesDiscreteGaussian) {
+  const std::vector<float> input_1 = {1.0f};
+  const std::vector<float> input_nonuniform = {
+      0.9f, 0.1f, 0.0f, 0.4f, 0.8f, 0.2f, 0.0f, 0.0f, 0.6f, 1.0f,
+      0.3f, 0.0f, 0.5f, 0.7f, 0.2f, 0.1f, 0.9f, 0.4f, 0.0f, 0.25f};
+
+  for (const auto& src : {input_1, input_nonuniform}) {
+    for (float sigma : {0.2f, 0.5f, 1.0f, 1.5f, 3.0f, 7.5f, 12.0f}) {
+      const auto kernel = WGSLBlurFilter::ComputeLinearBlurKernel(sigma);
+      const int pad = BlurSigmaToSupportRadius(sigma);
+      const auto reference = ReferenceDiscrete1DGaussian(src, sigma, pad);
+
+      const int w_in = static_cast<int>(src.size());
+      const int w_out = w_in + 2 * pad;
+      const float uv_scale =
+          static_cast<float>(w_out) / static_cast<float>(w_in);
+      const float uv_offset =
+          -static_cast<float>(pad) / static_cast<float>(w_in);
+      const float inv_w_in = 1.0f / static_cast<float>(w_in);
+
+      for (int x_out = 0; x_out < w_out; ++x_out) {
+        const float v = (static_cast<float>(x_out) + 0.5f) / w_out;
+        const float uv_center = uv_scale * v + uv_offset;
+        float accum =
+            SampleClampLinearWithDecalX(src, uv_center) * kernel.center_weight;
+        for (int i = 0; i < kernel.pair_count; ++i) {
+          const int vec_idx = i / 2;
+          const int comp = (i % 2) * 2;
+          const float offset_texel = kernel.pair_vec4s[vec_idx][comp];
+          const float weight = kernel.pair_vec4s[vec_idx][comp + 1];
+          const float uv_delta = offset_texel * inv_w_in;
+          accum +=
+              SampleClampLinearWithDecalX(src, uv_center + uv_delta) * weight;
+          accum +=
+              SampleClampLinearWithDecalX(src, uv_center - uv_delta) * weight;
+        }
+        EXPECT_NEAR(accum, reference[static_cast<size_t>(x_out)], 2e-5f)
+            << "w_in=" << w_in << " sigma=" << sigma << " x_out=" << x_out;
+      }
+    }
+  }
+}
+
+TEST(HWBlurFilterTest, WGSLBlurShaderCrossCompilesToGlslMslAndSpirv) {
+  BlurTestFixture fixture;
+  ASSERT_TRUE(fixture.Init());
+
+  auto tex = MakeInputTexture(fixture.gpu_context.device(), 64, 32);
+  WGSLBlurFilter fragment(tex, Vec2{1.0f, 0.0f}, 6.0f, Vec2{1.0f, 1.0f},
+                          Vec2{0.0f, 0.0f});
+  WGSLFilterGeometry geometry(1.0f, 1.0f);
+  HWWGSLShaderWriter shader_writer(&geometry, &fragment);
+
+  const std::string wgsl = shader_writer.GenFSSourceWGSL();
+  EXPECT_EQ(wgsl.find("inversesqrt"), std::string::npos);
+  EXPECT_EQ(wgsl.find("1e-"), std::string::npos);
+
+  auto program = wgx::Program::Parse(wgsl);
+  ASSERT_NE(program, nullptr);
+  ASSERT_FALSE(program->GetDiagnosis().has_value())
+      << program->GetDiagnosis()->message;
+
+  wgx::GlslOptions glsl_opts{};
+  glsl_opts.standard = wgx::GlslOptions::Standard::kDesktop;
+  glsl_opts.major_version = 3;
+  glsl_opts.minor_version = 3;
+  auto glsl_res = program->WriteToGlsl("fs_main", glsl_opts);
+  EXPECT_TRUE(glsl_res.success);
+  EXPECT_FALSE(glsl_res.content.empty());
+
+  wgx::GlslOptions gles_opts{};
+  gles_opts.standard = wgx::GlslOptions::Standard::kES;
+  gles_opts.major_version = 3;
+  gles_opts.minor_version = 0;
+  auto gles_res = program->WriteToGlsl("fs_main", gles_opts);
+  EXPECT_TRUE(gles_res.success);
+  EXPECT_FALSE(gles_res.content.empty());
+
+  auto msl_res = program->WriteToMsl("fs_main", wgx::MslOptions{});
+  EXPECT_TRUE(msl_res.success);
+  EXPECT_FALSE(msl_res.content.empty());
+
+#if defined(WGX_SPIRV)
+  auto spirv_res = program->WriteToSpirv("fs_main", wgx::SpirvOptions{});
+  EXPECT_TRUE(spirv_res.success);
+  EXPECT_FALSE(spirv_res.spirv.empty());
+#endif
+}
+
+TEST(HWBlurFilterTest, HWBlurFilterPreparePaddingAndTwoPassDims) {
+  BlurTestFixture fixture;
+  ASSERT_TRUE(fixture.Init());
+
+  auto tex = MakeInputTexture(fixture.gpu_context.device(), 40, 30);
+  const Rect bounds = Rect::MakeLTRB(10.f, 20.f, 50.f, 50.f);
+
+  // Zero / sub-threshold sigma skips blur pass.
+  {
+    HWBlurFilter filter(0.03f, Vec2{1.f, 0.f}, nullptr);
+    auto out =
+        filter.Prepare(fixture.MakeFilterContext(tex, bounds, {1.f, 1.f}));
+    EXPECT_EQ(out.texture, tex);
+    EXPECT_EQ(out.layer_bounds, bounds);
+  }
+
+  // Small sigma (0 < sigma <= 0.5) expands by ceil(3 * 0.5) = 2 texels.
+  {
+    HWBlurFilter filter(0.5f, Vec2{1.f, 0.f}, nullptr);
+    auto out =
+        filter.Prepare(fixture.MakeFilterContext(tex, bounds, {1.f, 1.f}));
+    EXPECT_NE(out.texture, tex);
+    EXPECT_EQ(out.texture->GetDescriptor().width, 44u);
+    EXPECT_EQ(out.texture->GetDescriptor().height, 30u);
+    EXPECT_EQ(out.layer_bounds, Rect::MakeLTRB(8.f, 20.f, 52.f, 50.f));
+  }
+
+  // Standard 2-pass blur: sigma=(3, 4) -> pad_x=9, pad_y=12.
+  {
+    auto filter = HWFilters::Blur(3.0f, 4.0f, {1.f, 1.f}, nullptr);
+    auto out =
+        filter->Prepare(fixture.MakeFilterContext(tex, bounds, {1.f, 1.f}));
+    EXPECT_EQ(out.texture->GetDescriptor().width, 58u);
+    EXPECT_EQ(out.texture->GetDescriptor().height, 54u);
+    EXPECT_EQ(out.layer_bounds, Rect::MakeLTRB(1.f, 8.f, 59.f, 62.f));
+    EXPECT_EQ(out.restore_filter, FilterMode::kNearest);
+  }
+
+  // CTM scale=2 along X doubles physical sigma and layer bounds align via
+  // layer_bounds.Width() / input_tex.width (= 0.5 per texel).
+  {
+    auto scaled_tex = MakeInputTexture(fixture.gpu_context.device(), 80, 30);
+    HWBlurFilter filter(3.0f, Vec2{1.f, 0.f}, nullptr);
+    auto out = filter.Prepare(
+        fixture.MakeFilterContext(scaled_tex, bounds, {2.f, 1.f}));
+    // sigma_tex = 3 * 2 = 6 -> support_tex = 18 texels each side.
+    EXPECT_EQ(out.texture->GetDescriptor().width, 116u);
+    EXPECT_EQ(out.texture->GetDescriptor().height, 30u);
+    // 18 texels * (40 / 80) = 9 layer units each side.
+    EXPECT_EQ(out.layer_bounds, Rect::MakeLTRB(1.f, 20.f, 59.f, 50.f));
+  }
+}
+
+TEST(HWBlurFilterTest, PerAxisDownsamplingPreservesOrthogonalResolution) {
+  BlurTestFixture fixture;
+  ASSERT_TRUE(fixture.Init());
+
+  auto tex = MakeInputTexture(fixture.gpu_context.device(), 40, 30);
+  const Rect bounds = Rect::MakeLTRB(10.f, 20.f, 50.f, 50.f);
+
+  // Blur(20, 0): X downsamples to 0.25x (40 -> 20 -> 10, sigma_tex = 5,
+  // support = 15 -> padded by 15 each side to 40), while Y stays full
+  // resolution (height 30) and unchanged layer bounds.
+  {
+    auto filter = HWFilters::Blur(20.0f, 0.0f, {1.f, 1.f}, nullptr);
+    auto out =
+        filter->Prepare(fixture.MakeFilterContext(tex, bounds, {1.f, 1.f}));
+    EXPECT_EQ(out.texture->GetDescriptor().width, 40u);
+    EXPECT_EQ(out.texture->GetDescriptor().height, 30u);
+    EXPECT_EQ(out.layer_bounds, Rect::MakeLTRB(-50.f, 20.f, 110.f, 50.f));
+    EXPECT_EQ(out.restore_filter, FilterMode::kLinear);
+  }
+
+  // Blur(0, 20): X stays 40px full resolution, Y downsamples to 0.25x
+  // (30 -> 15 -> 8, sigma_tex = 16/3, support = 16 -> 8 + 2*16 = 40).
+  {
+    auto filter = HWFilters::Blur(0.0f, 20.0f, {1.f, 1.f}, nullptr);
+    auto out =
+        filter->Prepare(fixture.MakeFilterContext(tex, bounds, {1.f, 1.f}));
+    EXPECT_EQ(out.texture->GetDescriptor().width, 40u);
+    EXPECT_EQ(out.texture->GetDescriptor().height, 40u);
+    EXPECT_EQ(out.layer_bounds, Rect::MakeLTRB(10.f, -40.f, 50.f, 110.f));
+  }
+
+  // Blur(20, 1): X downsamples to 0.25x (width 40), while Y stays 1.0x and
+  // expands by ceil(3*1) = 3 texels each side (height 36).
+  {
+    auto filter = HWFilters::Blur(20.0f, 1.0f, {1.f, 1.f}, nullptr);
+    auto out =
+        filter->Prepare(fixture.MakeFilterContext(tex, bounds, {1.f, 1.f}));
+    EXPECT_EQ(out.texture->GetDescriptor().width, 40u);
+    EXPECT_EQ(out.texture->GetDescriptor().height, 36u);
+    EXPECT_EQ(out.layer_bounds, Rect::MakeLTRB(-50.f, 17.f, 110.f, 53.f));
+  }
+
+  // Blur(60, 0) on 80x30: X iteratively halves three times
+  // (80 -> 40 -> 20 -> 10, 0.125x) then blurs with sigma_tex=7.5 (support=23 ->
+  // width=56, layer_bounds [-184, 264]), Y stays 30.
+  {
+    auto wide_tex = MakeInputTexture(fixture.gpu_context.device(), 80, 30);
+    const Rect wide_bounds = Rect::MakeLTRB(0.f, 0.f, 80.f, 30.f);
+    auto filter = HWFilters::Blur(60.0f, 0.0f, {1.f, 1.f}, nullptr);
+    auto out = filter->Prepare(
+        fixture.MakeFilterContext(wide_tex, wide_bounds, {1.f, 1.f}));
+    EXPECT_EQ(out.texture->GetDescriptor().width, 56u);
+    EXPECT_EQ(out.texture->GetDescriptor().height, 30u);
+    EXPECT_EQ(out.layer_bounds, Rect::MakeLTRB(-184.f, 0.f, 264.f, 30.f));
+    EXPECT_EQ(out.restore_filter, FilterMode::kLinear);
+
+    auto cmd = fixture.gpu_context.device()->CreateCommandBuffer();
+    ASSERT_NE(cmd, nullptr);
+    filter->Filter(cmd.get());
+    // 3 downsample passes (80->40, 40->20, 20->10) + 1 horizontal blur pass = 4.
+    EXPECT_EQ(fixture.gpu_context.device()->last_render_pass_count(), 4u);
+  }
+}
+
+TEST(HWBlurFilterTest, NarrowAndComposedBlursUseActualTexelDensity) {
+  BlurTestFixture fixture;
+  ASSERT_TRUE(fixture.Init());
+
+  // 1px-wide input cannot be halved below 1px: texel density remains 1.0, so
+  // large sigmas (20, 40, 64) must not be clamped to 32 and must expand by
+  // 60 / 120 / 192 texels per side.
+  {
+    auto narrow_tex = MakeInputTexture(fixture.gpu_context.device(), 1, 30);
+    const Rect bounds = Rect::MakeLTRB(10.f, 20.f, 11.f, 50.f);
+    {
+      auto filter = HWFilters::Blur(20.0f, 0.0f, {1.f, 1.f}, nullptr);
+      auto out = filter->Prepare(
+          fixture.MakeFilterContext(narrow_tex, bounds, {1.f, 1.f}));
+      EXPECT_EQ(out.texture->GetDescriptor().width, 121u);
+      EXPECT_EQ(out.texture->GetDescriptor().height, 30u);
+      EXPECT_EQ(out.layer_bounds, Rect::MakeLTRB(-50.f, 20.f, 71.f, 50.f));
+    }
+    {
+      auto filter = HWFilters::Blur(40.0f, 0.0f, {1.f, 1.f}, nullptr);
+      auto out = filter->Prepare(
+          fixture.MakeFilterContext(narrow_tex, bounds, {1.f, 1.f}));
+      EXPECT_EQ(out.texture->GetDescriptor().width, 241u);
+      EXPECT_EQ(out.texture->GetDescriptor().height, 30u);
+      EXPECT_EQ(out.layer_bounds, Rect::MakeLTRB(-110.f, 20.f, 131.f, 50.f));
+    }
+    {
+      auto filter = HWFilters::Blur(64.0f, 0.0f, {1.f, 1.f}, nullptr);
+      auto out = filter->Prepare(
+          fixture.MakeFilterContext(narrow_tex, bounds, {1.f, 1.f}));
+      EXPECT_EQ(out.texture->GetDescriptor().width, 385u);
+      EXPECT_EQ(out.texture->GetDescriptor().height, 30u);
+      EXPECT_EQ(out.layer_bounds, Rect::MakeLTRB(-182.f, 20.f, 203.f, 50.f));
+    }
+  }
+
+  // 1px-tall vertical input preserves exact sigma=64 along Y (192px pad).
+  {
+    auto thin_tex = MakeInputTexture(fixture.gpu_context.device(), 30, 1);
+    const Rect bounds = Rect::MakeLTRB(10.f, 20.f, 40.f, 21.f);
+    auto filter = HWFilters::Blur(0.0f, 64.0f, {1.f, 1.f}, nullptr);
+    auto out = filter->Prepare(
+        fixture.MakeFilterContext(thin_tex, bounds, {1.f, 1.f}));
+    EXPECT_EQ(out.texture->GetDescriptor().width, 30u);
+    EXPECT_EQ(out.texture->GetDescriptor().height, 385u);
+    EXPECT_EQ(out.layer_bounds, Rect::MakeLTRB(10.f, -172.f, 40.f, 213.f));
+  }
+
+  // 3px-wide input halves to ceil(1.5)=2px -> density 2/3, sigma_tex = 8,
+  // support_tex = 24, expand = 24 / (2/3) = 36 per side.
+  {
+    auto odd_tex = MakeInputTexture(fixture.gpu_context.device(), 3, 30);
+    const Rect bounds = Rect::MakeLTRB(10.f, 20.f, 13.f, 50.f);
+    auto filter = HWFilters::Blur(12.0f, 0.0f, {1.f, 1.f}, nullptr);
+    auto out =
+        filter->Prepare(fixture.MakeFilterContext(odd_tex, bounds, {1.f, 1.f}));
+    EXPECT_EQ(out.texture->GetDescriptor().width, 50u);
+    EXPECT_EQ(out.texture->GetDescriptor().height, 30u);
+    EXPECT_EQ(out.layer_bounds, Rect::MakeLTRB(-26.f, 20.f, 49.f, 50.f));
+  }
+
+  // Compose(Blur(32, 0), Blur(32, 0)): inner downsamples to 0.25x (25px) and
+  // pads 24 texels each side (73px, layer_bounds [-96, 196]). Outer sees density
+  // 0.25 (sigma_tex = 8 <= 8), skips redundant downsampling, and pads another
+  // 24 texels (width=121, total expand 192 per side, matching fast bounds).
+  {
+    auto tex = MakeInputTexture(fixture.gpu_context.device(), 100, 30);
+    const Rect bounds = Rect::MakeLTRB(0.f, 0.f, 100.f, 30.f);
+    auto inner = HWFilters::Blur(32.0f, 0.0f, {1.f, 1.f}, nullptr);
+    auto outer = HWFilters::Blur(32.0f, 0.0f, {1.f, 1.f}, inner);
+    auto out =
+        outer->Prepare(fixture.MakeFilterContext(tex, bounds, {1.f, 1.f}));
+    EXPECT_EQ(out.texture->GetDescriptor().width, 121u);
+    EXPECT_EQ(out.texture->GetDescriptor().height, 30u);
+    EXPECT_EQ(out.layer_bounds, Rect::MakeLTRB(-192.f, 0.f, 292.f, 30.f));
+    EXPECT_EQ(out.restore_filter, FilterMode::kLinear);
+  }
+}
+
+TEST(HWBlurFilterTest, LargeKernelsFitAfterDownsamplingOrUseInput) {
+  BlurTestFixture fixture;
+  ASSERT_TRUE(fixture.Init());
+  auto* device = fixture.gpu_context.device();
+  const Rect bounds = Rect::MakeWH(512, 32);
+  auto texture = MakeInputTexture(device, 512, 32);
+  const auto context = fixture.MakeFilterContext(texture, bounds);
+  for (float sigma : {512.f, 1024.f}) {
+    auto filter = HWFilters::Blur(sigma, 0.f, {1, 1}, nullptr);
+    const auto out = filter->Prepare(context);
+    ASSERT_NE(out.texture, texture);
+    EXPECT_EQ(out.layer_bounds,
+              ImageFilters::Blur(sigma, 0)->ComputeFastBounds(bounds));
+  }
+  {
+    auto filter = HWFilters::Blur(20000.f, 0.f, {1, 1}, nullptr);
+    ASSERT_TRUE(filter);
+    const auto out = filter->Prepare(context);
+    EXPECT_EQ(out.texture, texture);
+    EXPECT_EQ(out.layer_bounds, bounds);
+    auto cmd = device->CreateCommandBuffer();
+    filter->Filter(cmd.get());
+    EXPECT_EQ(device->last_render_pass_count(), 0u);
+  }
+  // An oversized X must not suppress the representable Y pass.
+  auto mixed = HWFilters::Blur(20000.f, 8.f, {1, 1}, nullptr);
+  EXPECT_EQ(mixed->Prepare(context).layer_bounds, bounds.MakeOutset(0, 24));
+}
+
+}  // namespace skity
