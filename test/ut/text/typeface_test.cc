@@ -21,6 +21,7 @@
 #include "src/text/ports/freetype_face.hpp"
 #include "src/text/ports/scaler_context_freetype.hpp"
 #include "src/text/ports/test/font_manager_test.hpp"
+#include "src/text/ports/typeface_freetype.hpp"
 #include "src/text/scaler_context.hpp"
 #include "src/text/scaler_context_desc.hpp"
 
@@ -309,6 +310,36 @@ TEST_F(TypefaceTest, UnicharsToGlyphsThreadSafe) {
       EXPECT_NE(g, 0);
     }
   });
+}
+
+TEST(TypefaceFreeTypeTest, InvalidFaceClearsOnlyRequestedGlyphs) {
+  auto data = Data::MakeWithCString("invalid font");
+  ASSERT_EQ(TypefaceFreeType::Make(data, FontArguments{}), nullptr);
+  TypefaceFreeTypeData typeface(data, FontArguments{}, FontStyle{});
+  const uint32_t chars[] = {'A', 'B'};
+  GlyphID glyphs[] = {1, 0xFFFF, 0xFFFF, 2};
+
+  typeface.UnicharsToGlyphs(chars, 2, glyphs + 1);
+
+  EXPECT_EQ(glyphs[0], 1);
+  EXPECT_EQ(glyphs[1], 0);
+  EXPECT_EQ(glyphs[2], 0);
+  EXPECT_EQ(glyphs[3], 2);
+}
+
+TEST(TypefaceFreeTypeTest, OnCharsToGlyphsIgnoresInvalidArguments) {
+  TypefaceFreeTypeData typeface(Data::MakeWithCString("invalid font"),
+                                FontArguments{}, FontStyle{});
+  const uint32_t character = 'A';
+  GlyphID glyph = 42;
+
+  typeface.OnCharsToGlyphs(&character, 0, &glyph);
+  EXPECT_EQ(glyph, 42);
+  typeface.OnCharsToGlyphs(&character, -1, &glyph);
+  EXPECT_EQ(glyph, 42);
+  typeface.OnCharsToGlyphs(nullptr, 1, &glyph);
+  EXPECT_EQ(glyph, 42);
+  typeface.OnCharsToGlyphs(&character, 1, nullptr);
 }
 
 TEST(TypefaceFreeTypeTest, MakeFromDataThreadSafe) {
