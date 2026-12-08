@@ -832,4 +832,79 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
   EXPECT_NE(std::find(units.begin(), units.end(), 1u), units.end());
 }
 
+TEST(WgxBackendNameResolutionTest, LowersTextureSampleLevelForGlslAndMsl) {
+  auto program = wgx::Program::Parse(R"(
+@group(0) @binding(0) var samp: sampler;
+@group(0) @binding(1) var tex_a: texture_2d<f32>;
+@group(0) @binding(2) var tex_b: texture_2d<f32>;
+
+@fragment
+fn fs_main(@location(0) @interpolate(flat) idx: i32,
+           @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> {
+  if idx == 0 {
+    return textureSampleLevel(tex_a, samp, uv, 0.0);
+  }
+  return textureSampleLevel(tex_b, samp, uv, 0.0);
+}
+)");
+
+  ASSERT_NE(program, nullptr);
+  ASSERT_FALSE(program->GetDiagnosis().has_value());
+
+  wgx::GlslOptions glsl_options;
+  glsl_options.standard = wgx::GlslOptions::Standard::kDesktop;
+  glsl_options.major_version = 3;
+  glsl_options.minor_version = 3;
+  auto glsl_result = program->WriteToGlsl("fs_main", glsl_options);
+  ASSERT_TRUE(glsl_result.success);
+  EXPECT_NE(glsl_result.content.find("textureLod("), std::string::npos);
+  ASSERT_EQ(glsl_result.bind_groups.size(), 1u);
+  auto* sampler_entry = glsl_result.bind_groups[0].GetEntry(0);
+  ASSERT_NE(sampler_entry, nullptr);
+  ASSERT_TRUE(sampler_entry->units.has_value());
+  EXPECT_EQ(sampler_entry->units->size(), 2u);
+  EXPECT_NE(
+      std::find(sampler_entry->units->begin(), sampler_entry->units->end(), 0u),
+      sampler_entry->units->end());
+  EXPECT_NE(
+      std::find(sampler_entry->units->begin(), sampler_entry->units->end(), 1u),
+      sampler_entry->units->end());
+
+  wgx::GlslOptions gles_options;
+  gles_options.standard = wgx::GlslOptions::Standard::kES;
+  gles_options.major_version = 3;
+  gles_options.minor_version = 0;
+  auto gles_result = program->WriteToGlsl("fs_main", gles_options);
+  ASSERT_TRUE(gles_result.success);
+  EXPECT_NE(gles_result.content.find("#version 300 es"), std::string::npos);
+  EXPECT_NE(gles_result.content.find("textureLod("), std::string::npos);
+
+  wgx::MslOptions msl_options;
+  auto msl_result = program->WriteToMsl("fs_main", msl_options);
+  ASSERT_TRUE(msl_result.success);
+  EXPECT_NE(msl_result.content.find(".sample("), std::string::npos);
+  EXPECT_NE(msl_result.content.find("metal::level("), std::string::npos);
+}
+
+TEST(WgxBackendNameResolutionTest, RejectsInvalidTextureSampleLevelArity) {
+  auto program = wgx::Program::Parse(R"(
+@group(0) @binding(0) var samp: sampler;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+  return textureSampleLevel(tex, samp, uv);
+}
+)");
+
+  ASSERT_NE(program, nullptr);
+  ASSERT_FALSE(program->GetDiagnosis().has_value());
+
+  wgx::GlslOptions glsl_options;
+  EXPECT_FALSE(program->WriteToGlsl("fs_main", glsl_options).success);
+
+  wgx::MslOptions msl_options;
+  EXPECT_FALSE(program->WriteToMsl("fs_main", msl_options).success);
+}
+
 }  // namespace
