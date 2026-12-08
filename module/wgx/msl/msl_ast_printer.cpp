@@ -157,6 +157,21 @@ void AstPrinter::Visit(ast::Expression* expression) {
         ss_ << ",";
         call->args[2]->Accept(this);
         ss_ << ")";
+      } else if (call->ident->ident->name == "textureSampleLevel") {
+        if (call->args.size() != 4) {
+          has_error_ = true;
+          return;
+        }
+        // textureSampleLevel(texture, sampler, uv, level) ->
+        // texture.sample(sampler, uv, metal::level(level))
+        call->args[0]->Accept(this);
+        ss_ << ".sample(";
+        call->args[1]->Accept(this);
+        ss_ << ", ";
+        call->args[2]->Accept(this);
+        ss_ << ", metal::level(";
+        call->args[3]->Accept(this);
+        ss_ << "))";
       } else if (call->ident->ident->name == "textureLoad") {
         if (call->args.size() != 3) {
           has_error_ = true;
