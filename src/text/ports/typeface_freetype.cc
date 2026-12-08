@@ -179,6 +179,10 @@ size_t TypefaceFreeType::OnGetTableData(FontTableTag tag, size_t offset,
 
 void TypefaceFreeType::OnCharsToGlyphs(const uint32_t* chars, int count,
                                        GlyphID glyphs[]) const {
+  if (count <= 0 || !chars || !glyphs) {
+    return;
+  }
+
   int i = 0;
   {
     std::lock_guard<std::mutex> ama(C2GCacheMutex_);
@@ -197,10 +201,7 @@ void TypefaceFreeType::OnCharsToGlyphs(const uint32_t* chars, int count,
   AutoFTAccess fta(this);
   FT_Face face = fta.Face();
   if (!face) {
-    if (count < 0) {
-      memset(glyphs, 0, count * sizeof(glyphs[0]));
-    }
-    // return all 0s
+    std::fill_n(glyphs, count, GlyphID{0});
     return;
   }
 
