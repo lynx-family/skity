@@ -158,25 +158,17 @@ fn get_text_atlas_color(font_index: i32, uv: vec2<f32>) -> vec4<f32> {
   var dimensions: vec2<u32> = vec2<u32>(textureDimensions(uTextAtlas0));
   var texture_uv: vec2<f32> =
       vec2<f32>(uv.x / f32(dimensions.x), uv.y / f32(dimensions.y));
-  var color0: vec4<f32> =
-      textureSample(uTextAtlas0, uTextSampler, texture_uv);
-  var color1: vec4<f32> =
-      textureSample(uTextAtlas1, uTextSampler, texture_uv);
-  var color2: vec4<f32> =
-      textureSample(uTextAtlas2, uTextSampler, texture_uv);
-  var color3: vec4<f32> =
-      textureSample(uTextAtlas3, uTextSampler, texture_uv);
 
   if font_index == 0 {
-    return color0;
+    return textureSampleLevel(uTextAtlas0, uTextSampler, texture_uv, 0.0);
   } else if font_index == 1 {
-    return color1;
+    return textureSampleLevel(uTextAtlas1, uTextSampler, texture_uv, 0.0);
   } else if font_index == 2 {
-    return color2;
+    return textureSampleLevel(uTextAtlas2, uTextSampler, texture_uv, 0.0);
   } else if font_index == 3 {
-    return color3;
+    return textureSampleLevel(uTextAtlas3, uTextSampler, texture_uv, 0.0);
   } else {
-    return color0;
+    return textureSampleLevel(uTextAtlas0, uTextSampler, texture_uv, 0.0);
   }
 }
 )";
