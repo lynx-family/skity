@@ -92,12 +92,14 @@ Canvas* GPUSurfaceImpl::LockCanvas(bool clear) {
 void GPUSurfaceImpl::Flush() {
   OnFlush();
 
-  ctx_->GetRenderTargetCache()->PurgeAsNeeded();
-  ctx_->GetTextureManager()->ClearGPUTextures();
-  ctx_->GetAtlasManager()->ClearExtraRes();
+  // Destroy frame draws before draining the textures they may enqueue.
   if (arena_allocator_ != nullptr) {
     arena_allocator_->Reset();
   }
+
+  ctx_->GetRenderTargetCache()->PurgeAsNeeded();
+  ctx_->GetTextureManager()->ClearGPUTextures();
+  ctx_->GetAtlasManager()->ClearExtraRes();
   ctx_->GetPipelineLib()->ResetCompileFailedPipelines();
 }
 
