@@ -6,6 +6,9 @@
 #define SRC_RECORDER_DISPLAY_LIST_BUILDER_HPP
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <skity/recorder/display_list.hpp>
 #include <skity/recorder/picture_recorder.hpp>
@@ -26,20 +29,43 @@ struct DisplayListBuilder {
     if (required <= allocated) {
       return allocated;
     }
+    constexpr size_t kMax = std::numeric_limits<size_t>::max();
+    CHECK(allocated <= kMax / 2);
     const size_t capacity = std::max(required, allocated * 2);
+    CHECK(capacity <= kMax - (kCapacityAlignment - 1));
     return (capacity + kCapacityAlignment - 1) & ~(kCapacityAlignment - 1);
   }
 
   explicit DisplayListBuilder(
       const Rect& cull_rect = kMaxCullRect,
-      const DisplayListBuildOptions& options = DisplayListBuildOptions{})
+      const DisplayListBuildOptions& options = DisplayListBuildOptions{},
+      DLAllocator allocator = {})
       : bounds_(Rect::MakeEmpty()),
         cull_rect_(cull_rect),
-        build_rtree_(options.build_rtree) {}
+        build_rtree_(options.build_rtree),
+        allocator_(allocator) {}
+  ~DisplayListBuilder() {
+    if (auto* ptr = storage_.get()) {
+      DisplayList::DisposeRecordedOps(ptr, ptr + used_);
+    }
+  }
+
+  void GrowStorage(size_t required) {
+    if (!storage_.get() && allocator_.acquire_initial) {
+      const auto block = allocator_.acquire_initial(allocator_.context);
+      CHECK((block.data == nullptr) == (block.capacity == 0));
+      CHECK(IsAligned(block.data));
+      storage_.Adopt(block, allocator_);
+      if (block.capacity >= required) {
+        return;
+      }
+    }
+    storage_.Reallocate(GrowCapacity(storage_.capacity(), required), allocator_);
+    CHECK(IsAligned(storage_.get()));
+  }
 
   DisplayListStorage storage_;
   size_t used_ = 0;
-  size_t allocated_ = 0;
   Rect bounds_;
   Rect cull_rect_;
   int32_t last_op_offset_ = -1;
@@ -74,6 +100,12 @@ struct DisplayListBuilder {
   bool build_rtree_ = false;
   std::vector<std::pair<Rect, int32_t>> spatial_ops_;
   std::vector<int32_t> save_op_stack_;
+
+ private:
+  static bool IsAligned(const void* data) {
+    return reinterpret_cast<uintptr_t>(data) % alignof(std::max_align_t) == 0;
+  }
+  DLAllocator allocator_;
 };
 
 }  // namespace skity
