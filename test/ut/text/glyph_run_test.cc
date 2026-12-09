@@ -11,6 +11,7 @@
 #include "src/render/text/atlas_glyph_run.hpp"
 #include "src/render/text/sdf_glyph_run.hpp"
 #include "test/ut/gpu/fake_gpu_context.hpp"
+#include "test/ut/text/emoji_test_glyph.hpp"
 #include "test/ut/text/glyph_test_typeface.hpp"
 #include "test/ut/text/recording_glyph_draw_target.hpp"
 
@@ -152,10 +153,11 @@ TEST(GlyphRunTest, EmptyAtlasRegionsDoNotCreateDrawsOrExpandBounds) {
 TEST(GlyphRunTest, RecordsWholeRunLayerBounds) {
   for (bool emoji : {false, true}) {
     auto typeface = Typeface::MakeFromFile(
-        emoji ? SKITY_FONT_DIR "fonts/resources/NotoColorEmoji.ttf"
+        emoji ? kTestEmoji.font_path
               : SKITY_FONT_DIR "fonts/resources/Roboto-Regular.ttf");
     ASSERT_NE(typeface, nullptr);
-    const GlyphID glyph = typeface->UnicharToGlyph(emoji ? 0x1F600 : 'O');
+    const GlyphID glyph =
+        typeface->UnicharToGlyph(emoji ? kTestEmoji.codepoint : 'O');
     ASSERT_NE(glyph, 0);
     const GlyphID glyphs[] = {glyph, glyph, glyph};
     // Overlapping and distant glyphs all contribute to the same draw's bounds.
@@ -293,11 +295,12 @@ TEST(GlyphRunTest, AtlasRunsOwnPreparedGeometryAndMetadata) {
     {
       const bool emoji = strategy == 2;
       auto typeface = Typeface::MakeFromFile(
-          emoji ? SKITY_FONT_DIR "fonts/resources/NotoColorEmoji.ttf"
+          emoji ? kTestEmoji.font_path
                 : SKITY_FONT_DIR "fonts/resources/Roboto-Regular.ttf");
       ASSERT_NE(typeface, nullptr);
       Font font(typeface, 20.f);
-      GlyphID glyph = typeface->UnicharToGlyph(emoji ? 0x1F600 : 'O');
+      GlyphID glyph =
+          typeface->UnicharToGlyph(emoji ? kTestEmoji.codepoint : 'O');
       float x = 7.f, y = 9.f;
       Paint paint;
       paint.SetBlendMode(BlendMode::kSrc);
@@ -336,10 +339,11 @@ TEST(GlyphRunTest, AtlasRunsOwnPreparedGeometryAndMetadata) {
 TEST(GlyphRunTest, BoundsMatchSeparatePaintStyles) {
   for (bool emoji : {false, true}) {
     auto typeface = Typeface::MakeFromFile(
-        emoji ? SKITY_FONT_DIR "fonts/resources/NotoColorEmoji.ttf"
+        emoji ? kTestEmoji.font_path
               : SKITY_FONT_DIR "fonts/resources/Roboto-Regular.ttf");
     ASSERT_NE(typeface, nullptr);
-    const GlyphID glyph = typeface->UnicharToGlyph(emoji ? 0x1F600 : 'O');
+    const GlyphID glyph =
+        typeface->UnicharToGlyph(emoji ? kTestEmoji.codepoint : 'O');
     ASSERT_NE(glyph, 0);
     const float position_x = 0.f;
     const float position_y = 0.f;

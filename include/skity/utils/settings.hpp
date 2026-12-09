@@ -27,13 +27,15 @@ class SKITY_API Settings {
   bool IsAnyWeightEnabled() const;
   void SetAnyWeightEnabled(bool enable);
 
+  // DirectWrite is enabled by default on Windows. Set this before the first
+  // call to FontManager::RefDefault().
   bool EnableDWriteFontManager() const;
   void SetEnableDWriteFontManager(bool enable);
 
  private:
   std::atomic<bool> enable_theme_font_{false};
   std::atomic<bool> enable_any_weight_{true};
-  std::atomic<bool> enable_dwrite_font_manager_{false};
+  std::atomic<bool> enable_dwrite_font_manager_{true};
 };
 
 }  // namespace skity

@@ -23,6 +23,7 @@
 #include "src/graphic/path_priv.hpp"
 #include "src/render/sw/sw_edge.hpp"
 #include "src/render/sw/sw_render_target.hpp"
+#include "test/ut/text/emoji_test_glyph.hpp"
 
 namespace {
 
@@ -57,13 +58,12 @@ TEST(SWCanvas, DrawGlyphsWithZeroCountLeavesPixelsUnchanged) {
 
 TEST(SWCanvas, TextPaintAlphaScalesColorAndOutlineGlyphs) {
   using namespace skity;
-  constexpr Unichar kBanana = 0x1F34C;
 #if SKITY_TEST_CT_FONT
   auto emoji = FontManager::RefDefault()->MatchFamilyStyleCharacter(
-      nullptr, FontStyle::Normal(), nullptr, 0, kBanana);
+      nullptr, FontStyle::Normal(), nullptr, 0,
+      test::kAlphaTestEmoji.codepoint);
 #else
-  auto emoji = Typeface::MakeFromFile(SKITY_FONT_DIR
-                                      "fonts/resources/NotoColorEmoji.ttf");
+  auto emoji = Typeface::MakeFromFile(test::kAlphaTestEmoji.font_path);
 #endif
   auto latin = Typeface::MakeFromFile(SKITY_FONT_DIR
                                       "fonts/resources/Roboto-Regular.ttf");
@@ -72,7 +72,8 @@ TEST(SWCanvas, TextPaintAlphaScalesColorAndOutlineGlyphs) {
   constexpr int kColumnWidth = 72;
   constexpr int kRowHeight = 64;
   const TextBlob blob({
-      TextRun(Font(emoji, 32), {emoji->UnicharToGlyph(kBanana)}, {0.f}),
+      TextRun(Font(emoji, 32),
+              {emoji->UnicharToGlyph(test::kAlphaTestEmoji.codepoint)}, {0.f}),
       TextRun(Font(latin, 32), {latin->UnicharToGlyph('A')}, {kColumnWidth}),
   });
 
@@ -162,10 +163,16 @@ TEST(SWCanvas, ImageFilterMovesAndTintsTextBlob) {
     draw(actual, 4, 24, paint);
     for (uint32_t y = 0; y < actual.Height(); ++y) {
       for (uint32_t x = 0; x < actual.Width(); ++x) {
+        const auto pixel = actual.GetPixel(x, y);
+        const auto expected_a = ColorGetA(expected.GetPixel(x, y));
+        const auto actual_a = ColorGetA(pixel);
         // The half-opacity tint is applied once, even where the two runs
-        // overlap.
-        auto alpha = (ColorGetA(expected.GetPixel(x, y)) + 1) / 2;
-        ASSERT_EQ(actual.GetPixel(x, y), ColorSetARGB(alpha, 0, 0, alpha))
+        // overlap. Allow a 1-LSB alpha difference on anti-aliased edges from
+        // the offscreen rasterization origin.
+        const auto alpha = (expected_a + 1) / 2;
+        ASSERT_EQ(pixel, ColorSetARGB(actual_a, 0, 0, actual_a))
+            << "blob=" << use_blob << " x=" << x << " y=" << y;
+        ASSERT_NEAR(actual_a, alpha, expected_a == 255 ? 0 : 1)
             << "blob=" << use_blob << " x=" << x << " y=" << y;
       }
     }
