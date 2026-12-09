@@ -27,22 +27,7 @@ namespace skity {
 
 namespace {
 
-struct TJHandlerWrapper {
-  explicit TJHandlerWrapper(tjhandle h) : handle(h) {}
-
-  ~TJHandlerWrapper() {
-    if (this->handle) {
-      tjDestroy(this->handle);
-    }
-  }
-
-  tjhandle handle = nullptr;
-};
-
-// Custom libjpeg error manager used by Decode() to recover from fatal errors
-// (e.g. truncated or corrupted scan data) via setjmp/longjmp, so the
-// already-decoded scanlines can be returned as a partial result instead of
-// discarding the whole image.
+// Recover from libjpeg's fatal errors instead of terminating the process.
 struct JpegErrorMgr {
   jpeg_error_mgr base;
   jmp_buf setjmp_buffer;
@@ -50,7 +35,6 @@ struct JpegErrorMgr {
 
 void JpegErrorExit(j_common_ptr cinfo) {
   auto* mgr = reinterpret_cast<JpegErrorMgr*>(cinfo->err);
-  // Jump back to Decode(); it returns whatever was decoded so far.
   longjmp(mgr->setjmp_buffer, 1);
 }
 
@@ -155,11 +139,10 @@ void skip_jpeg_input_data(j_decompress_ptr cinfo,
   if (num_bytes <= 0) {
     return;
   }
-  while (num_bytes >
-         static_cast<long>(src->bytes_in_buffer)) {  // NOLINT(runtime/int)
+  while (static_cast<size_t>(num_bytes) > src->bytes_in_buffer) {
     num_bytes -=
         static_cast<long>(src->bytes_in_buffer);  // NOLINT(runtime/int)
-    fill_jpeg_input_buffer(cinfo);
+    src->fill_input_buffer(cinfo);
   }
   src->bytes_in_buffer -= static_cast<size_t>(num_bytes);
   src->next_input_byte += static_cast<size_t>(num_bytes);
@@ -167,26 +150,43 @@ void skip_jpeg_input_data(j_decompress_ptr cinfo,
 
 void term_jpeg_source(j_decompress_ptr cinfo) { (void)cinfo; }
 
+// Parse the header the same way as Decode(), without requiring its sampling
+// factors to match one of TurboJPEG's named subsampling modes.
+bool ReadImageHeader(j_decompress_ptr cinfo, skity_jpeg_source* src) {
+  JpegErrorMgr err{};
+  cinfo->err = jpeg_std_error(&err.base);
+  err.base.error_exit = JpegErrorExit;
+  err.base.output_message = JpegOutputMessage;
+  if (setjmp(err.setjmp_buffer)) {
+    jpeg_destroy_decompress(cinfo);
+    return false;
+  }
+  jpeg_create_decompress(cinfo);
+  cinfo->src = src;
+  // A truncated header is not recognizable. Only pixel decoding may supply
+  // a synthetic EOI to recover partial scan data.
+  src->fill_input_buffer = [](j_decompress_ptr d) -> boolean {
+    JpegErrorExit(reinterpret_cast<j_common_ptr>(d));
+    return FALSE;
+  };
+  bool valid = jpeg_read_header(cinfo, TRUE) == JPEG_HEADER_OK &&
+               err.base.num_warnings == 0 && cinfo->image_width > 0 &&
+               cinfo->image_height > 0 &&
+               cinfo->jpeg_color_space != JCS_UNKNOWN;
+  jpeg_destroy_decompress(cinfo);
+  return valid;
+}
+
 }  // namespace
 
 bool JPEGCodec::RecognizeFileType(const char* header, size_t size) {
-  TJHandlerWrapper hw{tjInitDecompress()};
-
-  if (!hw.handle) {
-    // JPEG init failed
+  const auto* bytes = reinterpret_cast<const unsigned char*>(header);
+  if (!bytes || size < 2 || bytes[0] != 0xff || bytes[1] != 0xd8) {
     return false;
   }
-
-  int32_t width;
-  int32_t height;
-
-  int ret = tjDecompressHeader(hw.handle, (unsigned char*)header, size, &width,
-                               &height);
-  if (ret == 0) {
-    return true;
-  } else {
-    return false;
-  }
+  jpeg_decompress_struct cinfo{};
+  skity_jpeg_source src(bytes, size);
+  return ReadImageHeader(&cinfo, &src);
 }
 
 std::shared_ptr<Pixmap> JPEGCodec::Decode(const DecodeOptions& options) {
