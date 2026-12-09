@@ -86,6 +86,67 @@ float UnpackDepth(uint32_t value) {
   return static_cast<float>(value >> 8) / 0xFFFFFF;
 }
 
+TEST(SurfaceFlushGL, RetiresConsumedWrapperAndKeepsLiveImage) {
+  if (GoldenTestEnv::GetInstance()->GetBackend() != Backend::kGL) {
+    GTEST_SKIP() << "Requires the GL golden environment";
+  }
+
+  GPUTextureDescriptor desc{};
+  desc.width = 1;
+  desc.height = 1;
+  desc.format = GPUTextureFormat::kRGBA8Unorm;
+  auto source = GPUTextureGL::Create(desc);
+  ASSERT_NE(source->GetGLTextureID(), 0u);
+  desc.width = 2;
+  auto target = GPUTextureGL::Create(desc);
+  ASSERT_NE(target->GetGLTextureID(), 0u);
+
+  int consumed_releases = 0;
+  int retained_releases = 0;
+  auto context = GLContextCreate(reinterpret_cast<void*>(eglGetProcAddress));
+  GPUSurfaceDescriptorGL surface_desc{};
+  surface_desc.backend = GPUBackendType::kOpenGL;
+  surface_desc.surface_type = GLSurfaceType::kTexture;
+  surface_desc.gl_id = target->GetGLTextureID();
+  surface_desc.width = desc.width;
+  surface_desc.height = desc.height;
+  auto surface = context->CreateSurface(&surface_desc);
+  ASSERT_NE(surface, nullptr);
+
+  GPUBackendTextureInfoGL info{};
+  info.backend = GPUBackendType::kOpenGL;
+  info.format = TextureFormat::kRGBA;
+  info.alpha_type = AlphaType::kPremul_AlphaType;
+  info.width = 1;
+  info.height = 1;
+  info.tex_id = source->GetGLTextureID();
+  info.owned_by_engine = false;
+  auto wrap = [&](int& releases) {
+    return context->WrapTexture(
+        &info, [](void* data) { ++*static_cast<int*>(data); }, &releases);
+  };
+  auto consumed = wrap(consumed_releases);
+  auto retained = wrap(retained_releases);
+  ASSERT_NE(consumed, nullptr);
+  ASSERT_NE(retained, nullptr);
+
+  auto* canvas = surface->LockCanvas();
+  canvas->DrawImage(Image::MakeHWImage(std::move(consumed)), 0, 0);
+  auto retained_image = Image::MakeHWImage(std::move(retained));
+  canvas->DrawImage(retained_image, 1, 0);
+  EXPECT_EQ(consumed_releases, 0);
+  canvas->Flush();
+  surface->Flush();
+  EXPECT_EQ(consumed_releases, 1);
+  EXPECT_EQ(retained_releases, 0);
+
+  retained_image.reset();
+  surface->LockCanvas()->Flush();
+  surface->Flush();
+  EXPECT_EQ(consumed_releases, 1);
+  EXPECT_EQ(retained_releases, 1);
+}
+
 TEST(InitialColorClearGL, OnlyLeadingReplacementClearsTheColorBuffer) {
   auto* env = GoldenTestEnv::GetInstance();
   if (env->GetBackend() != Backend::kGL) {
