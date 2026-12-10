@@ -21,6 +21,7 @@
 #include "src/render/hw/hw_static_buffer.hpp"
 #include "src/render/text/glyph_run.hpp"
 #include "test/ut/gpu/fake_gpu_context.hpp"
+#include "test/ut/text/emoji_test_glyph.hpp"
 #include "test/ut/text/recording_glyph_draw_target.hpp"
 
 namespace skity::test {
@@ -134,10 +135,11 @@ TEST(HWTextDrawTest, BlendRoutesKeepRunsWholeAndProtectDrawBoundaries) {
   const DrawCase draw_cases[] = {{false, 0.f}, {true, 0.f}, {true, 64.f}};
   for (bool emoji : {false, true}) {
     auto typeface = Typeface::MakeFromFile(
-        emoji ? SKITY_FONT_DIR "fonts/resources/NotoColorEmoji.ttf"
+        emoji ? kTestEmoji.font_path
               : SKITY_FONT_DIR "fonts/resources/Roboto-Regular.ttf");
     ASSERT_NE(typeface, nullptr);
-    const GlyphID glyph = typeface->UnicharToGlyph(emoji ? 0x1F600 : 'O');
+    const GlyphID glyph =
+        typeface->UnicharToGlyph(emoji ? kTestEmoji.codepoint : 'O');
     ASSERT_NE(glyph, 0);
     std::vector<TextRun> runs;
     // Internal overlap is intentionally not split. FakeGPU only checks draw

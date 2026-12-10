@@ -30,6 +30,7 @@
 #include "src/render/hw/draw/step/color_step.hpp"
 #include "src/render/hw/hw_render_pass_builder.hpp"
 #include "test/ut/gpu/fake_gpu_context.hpp"
+#include "test/ut/text/emoji_test_glyph.hpp"
 
 namespace skity {
 namespace {
@@ -1804,10 +1805,9 @@ TEST(PrecompileDrawTest, TextPaintShadersHitPrecompiledPipelines) {
 }
 
 TEST(PrecompileDrawTest, EmojiPaintShadersHitPrecompiledPipelines) {
-  auto typeface = Typeface::MakeFromFile(SKITY_FONT_DIR
-                                         "fonts/resources/NotoColorEmoji.ttf");
+  auto typeface = Typeface::MakeFromFile(test::kTestEmoji.font_path);
   ASSERT_NE(typeface, nullptr);
-  const GlyphID glyph = typeface->UnicharToGlyph(0x1F600);
+  const GlyphID glyph = typeface->UnicharToGlyph(test::kTestEmoji.codepoint);
   ASSERT_NE(glyph, 0);
   std::vector<TextRun> runs;
   runs.emplace_back(Font(typeface, 16.f), std::vector<GlyphID>{glyph},

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -25,6 +26,7 @@
 #include <skity/text/font_manager.hpp>
 #include <skity/text/glyph.hpp>
 #include <skity/text/typeface.hpp>
+#include <skity/utils/settings.hpp>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -371,6 +373,48 @@ TEST_F(DWriteScalerContextTest, RasterizesFakeBoldPackedPhasesInDevicePixels) {
 
 TEST_F(DWriteScalerContextTest, RasterizesStrokePackedPhasesInDevicePixels) {
   ExpectPackedPhaseOffsets(Paint::kStroke_Style, false);
+}
+
+void ExitDeathTestChild() {
+  // Preserve assertion details in captured stderr before exiting.
+  const auto* test_info =
+      ::testing::UnitTest::GetInstance()->current_test_info();
+  if (test_info && test_info->result()) {
+    const auto* result = test_info->result();
+    for (int i = 0; i < result->total_part_count(); ++i) {
+      const auto& part = result->GetTestPartResult(i);
+      if (part.failed()) {
+        std::fprintf(stderr, "%s\n", part.message());
+      }
+    }
+  }
+  std::fflush(stderr);
+  std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
+}
+
+void ExpectDefaultTypefaceFactory(FourByteTag expected_factory) {
+  auto manager = FontManager::RefDefault();
+  ASSERT_NE(manager, nullptr);
+  auto face = MakeDataTypeface(manager, "Roboto-Regular.ttf");
+  ASSERT_NE(face, nullptr);
+  EXPECT_EQ(face->GetFontDescriptor().factory_id, expected_factory);
+}
+
+TEST(DWriteFontManagerTest, UsesDirectWriteByDefault) {
+  EXPECT_TRUE(Settings::GetSettings().EnableDWriteFontManager());
+  ExpectDefaultTypefaceFactory(SetFourByteTag('d', 'w', 'r', 't'));
+}
+
+TEST(DWriteFontManagerDeathTest, CanDisableDirectWriteBeforeFirstUse) {
+  // RefDefault() caches the manager. Check the override in a fresh process.
+  ASSERT_EXIT(
+      {
+        Settings::GetSettings().SetEnableDWriteFontManager(false);
+        EXPECT_FALSE(Settings::GetSettings().EnableDWriteFontManager());
+        ExpectDefaultTypefaceFactory(SetFourByteTag('f', 'r', 'e', 'e'));
+        ExitDeathTestChild();
+      },
+      ::testing::ExitedWithCode(0), "");
 }
 
 TEST(DWriteFontStabilityTest, DataBackedAndTtcFacesSurviveRepeatedUse) {

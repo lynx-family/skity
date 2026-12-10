@@ -12,6 +12,7 @@
 #include "src/render/hw/draw/hw_dynamic_text_draw.hpp"
 #include "src/render/text/atlas/atlas_manager.hpp"
 #include "test/ut/gpu/fake_gpu_context.hpp"
+#include "test/ut/text/emoji_test_glyph.hpp"
 #include "test/ut/text/recording_glyph_draw_target.hpp"
 
 namespace skity {
@@ -33,17 +34,18 @@ class TransformedMaskBearingTest : public ::testing::TestWithParam<bool> {};
 TEST_P(TransformedMaskBearingTest,
        UsesRasterizedBearingForColdAndCachedGlyphs) {
   const bool color = GetParam();
-  auto face = Typeface::MakeFromFile(
-      color ? SKITY_FONT_DIR "fonts/resources/NotoColorEmoji.ttf"
-            : SKITY_FONT_DIR "fonts/resources/Roboto-Regular.ttf");
-#if SKITY_TEST_CT_FONT
+  const char* font_path = SKITY_FONT_DIR "fonts/resources/Roboto-Regular.ttf";
   if (color) {
-    face =
-        Typeface::MakeFromFile("/System/Library/Fonts/Apple Color Emoji.ttc");
-  }
+#if SKITY_TEST_CT_FONT
+    font_path = "/System/Library/Fonts/Apple Color Emoji.ttc";
+#else
+    font_path = test::kTestEmoji.font_path;
 #endif
+  }
+  auto face = Typeface::MakeFromFile(font_path);
   ASSERT_NE(face, nullptr);
-  GlyphID glyph = face->UnicharToGlyph(color ? 0x1F600 : 'j');
+  GlyphID glyph =
+      face->UnicharToGlyph(color ? test::kTestEmoji.codepoint : 'j');
   ASSERT_NE(glyph, 0);
   const AtlasFormat format = color ? AtlasFormat::RGBA32 : AtlasFormat::A8;
   for (float offset : {0.f, 0.25f}) {

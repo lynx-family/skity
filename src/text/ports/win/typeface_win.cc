@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "src/logging.hpp"
+#include "src/text/scaler_context_cache.hpp"
 
 namespace skity {
 namespace {
@@ -1235,6 +1236,11 @@ class TypefaceDWrite : public Typeface {
     (void)font_face_->QueryInterface(&font_face2_);
     (void)font_face_->QueryInterface(&font_face3_);
     (void)font_face_->QueryInterface(&font_face5_);
+  }
+
+  ~TypefaceDWrite() override {
+    ScalerContextCache::GlobalScalerContextCache()->PurgeByTypeface(
+        typeface_id_);
   }
 
  protected:
