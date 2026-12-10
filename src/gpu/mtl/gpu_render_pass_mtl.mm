@@ -183,6 +183,9 @@ void GPURenderPassMTL::EncodeCommands(std::optional<GPUViewport> viewport,
                                             .height = command_scissor.height}];
     SetStencilReference(command->stencil_reference);
     SetPipeline(cache, command->pipeline);
+    if (!command->storage_bindings.empty() && !SetStorageBindings(cache, *command)) {
+      continue;
+    }
     SetUniformBindings(cache, command->uniform_bindings);
 
     // handle texture and sampler bindings separately
@@ -216,6 +219,32 @@ void GPURenderPassMTL::EncodeCommands(std::optional<GPUViewport> viewport,
   }
 
   [encoder_ endEncoding];
+}
+
+bool GPURenderPassMTL::SetStorageBindings(BindingsCache& cache, const Command& command) {
+  const auto& pipeline = command.pipeline->GetDescriptor();
+  for (const auto& binding : command.storage_bindings) {
+    id<MTLBuffer> buffer = static_cast<GPUBufferMTL*>(binding.buffer.get())->GetMTLBuffer();
+    const NSUInteger length = buffer.length;
+    if (binding.offset > length || binding.range > length - binding.offset) {
+      return false;
+    }
+
+    for (auto stage : {GPUShaderStage::kVertex, GPUShaderStage::kFragment}) {
+      const auto& function =
+          stage == GPUShaderStage::kVertex ? pipeline.vertex_function : pipeline.fragment_function;
+      for (const auto& group : function->GetBindGroups()) {
+        if (group.group != binding.group) {
+          continue;
+        }
+        const auto* entry = group.GetEntry(binding.binding);
+        if (entry != nullptr && entry->type == wgx::BindingType::kStorageBuffer) {
+          cache.SetBuffer(stage, entry->index, binding.offset, buffer);
+        }
+      }
+    }
+  }
+  return true;
 }
 
 void GPURenderPassMTL::SetUniformBindings(BindingsCache& cache,
