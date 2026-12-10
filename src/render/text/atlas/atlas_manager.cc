@@ -9,10 +9,10 @@
 #include <chrono>
 #include <skity/text/font.hpp>
 #include <tuple>
-#include <unordered_set>
 
 #include "src/geometry/math.hpp"
 #include "src/gpu/gpu_context_impl.hpp"
+#include "src/gpu/gpu_device.hpp"
 #include "src/render/text/atlas/atlas_texture.hpp"
 #include "src/render/text/sdf_gen.hpp"
 #include "src/render/text/text_render_control.hpp"
@@ -24,14 +24,26 @@
 namespace skity {
 
 struct AtlasPinState {
+  struct ArenaGroupPin {
+    bool full_group = false;
+    uint64_t tile_mask = 0;
+  };
+
+  explicit AtlasPinState(uint32_t capacity) : group_capacity(capacity) {}
+
+  uint32_t group_capacity;
   std::vector<uint32_t> group_pins;
-  std::unordered_map<ArenaAllocator*, std::unordered_set<uint32_t>>
+  std::vector<uint32_t> full_group_pins;
+  std::vector<uint32_t> tile_pins;
+  std::unordered_map<ArenaAllocator*,
+                     std::unordered_map<uint32_t, ArenaGroupPin>>
       arena_groups;
 };
 
 namespace {
 
 constexpr size_t kMiB = 1024 * 1024;
+constexpr uint64_t kMinRecycleAge = 2;
 constexpr uint64_t kBurstFrames = 4;
 constexpr uint64_t kBurstMs = 200;
 constexpr uint64_t kNormalFrames = 60;
@@ -50,8 +62,21 @@ struct AtlasGroupPinGuard {
 
   ~AtlasGroupPinGuard() {
     auto it = state->arena_groups.find(arena);
-    for (uint32_t group : it->second) {
+    if (it == state->arena_groups.end()) {
+      return;
+    }
+    for (const auto& [group, pin] : it->second) {
       --state->group_pins[group];
+      if (pin.full_group) {
+        --state->full_group_pins[group];
+      }
+      uint64_t mask = pin.tile_mask;
+      const size_t base = size_t(group) * state->group_capacity;
+      for (uint32_t local = 0; mask != 0; ++local, mask >>= 1) {
+        if (mask & uint64_t{1}) {
+          --state->tile_pins[base + local];
+        }
+      }
     }
     state->arena_groups.erase(it);
   }
@@ -180,7 +205,10 @@ Atlas::Atlas(AtlasFormat format, GPUDevice* gpu_device,
           32 * kMiB,
           4 * AtlasConfig::MAX_NUM_TEXTURE_PER_ATLAS * single_texture_bytes_)),
       clock_(clock ? std::move(clock) : SteadyTimeMs),
-      pin_state_(std::make_shared<AtlasPinState>()) {}
+      pin_state_(std::make_shared<AtlasPinState>(
+          atlas_config_.max_num_bitmap_per_atlas)) {
+  assert(atlas_config_.max_num_bitmap_per_atlas <= 64);
+}
 
 AtlasGlyphResult Atlas::GetGlyphRegion(const Font& font,
                                        PackedGlyphID packed_glyph_id,
@@ -257,11 +285,20 @@ AtlasGlyphResult Atlas::GetGlyphRegion(const Font& font,
     return result;
   }
   ++stats_.glyph_misses;
-  const auto tile = current_bitmap_index_;
+  const auto tile = result.region.index_in_group;
+  if (tile != current_bitmap_index_) {
+    auto& writers =
+        groups_[tile / atlas_config_.max_num_bitmap_per_atlas]->writable_tiles;
+    // Move this tile to the front, dropping the oldest if it is new.
+    auto pos = std::find(writers.begin(), writers.end() - 1, tile);
+    std::move_backward(writers.begin(), pos, pos + 1);
+    writers.front() = tile;
+    current_bitmap_index_ = tile;
+  }
   const auto& entries = atlas_bitmap_[tile]->Entries();
   glyph_cache_.emplace(
       key, CachedGlyphRef{tile, static_cast<uint32_t>(entries.size() - 1)});
-  return MakeGlyphResult(tile, entries.back().second, sdf_scale);
+  return MakeGlyphResult(tile, result.region, sdf_scale);
 }
 
 AtlasGlyphResult Atlas::MakeGlyphResult(uint32_t tile_index, GlyphRegion region,
@@ -380,35 +417,97 @@ AtlasGlyphResult Atlas::GenerateGlyphRegionInternal(
     const GlyphKey& key, const GlyphBitmapData& glyph_bitmap) {
   SKITY_TRACE_EVENT(Atlas_GenerateGlyphRegionInternal);
   const uint32_t side = atlas_config_.max_bitmap_size;
+  auto image =
+      AtlasBitmap::ValidateImage(glyph_bitmap, side, side, bytes_per_pixel_);
+  if (!image.IsReady()) {
+    return image;
+  }
   if (current_bitmap_index_ != kInvalidTileIndex) {
-    auto result = atlas_bitmap_[current_bitmap_index_]->GenerateGlyphRegion(
-        key, glyph_bitmap);
-    if (result.status != AtlasGlyphStatus::kPageFull) {
-      return result;
+    const auto& group = *groups_[current_bitmap_index_ /
+                                 atlas_config_.max_num_bitmap_per_atlas];
+    for (uint32_t tile : group.writable_tiles) {
+      if (tile == kInvalidTileIndex) {
+        break;
+      }
+      auto result =
+          atlas_bitmap_[tile]->InsertGlyph(tile, key, glyph_bitmap, image);
+      if (result.status != AtlasGlyphStatus::kPageFull) {
+        return result;
+      }
     }
-  } else {
-    auto image =
-        AtlasBitmap::ValidateImage(glyph_bitmap, side, side, bytes_per_pixel_);
-    if (!image.IsReady()) {
-      return image;
+  }
+  return AcquireWritableTile(key, glyph_bitmap, image);
+}
+
+uint32_t Atlas::FindColdTile(uint64_t min_age) const {
+  uint32_t oldest = kInvalidTileIndex;
+  if (current_frame_ < min_age) {
+    return oldest;
+  }
+  const uint64_t cutoff = current_frame_ - min_age;
+  uint64_t oldest_frame = std::numeric_limits<uint64_t>::max();
+  const uint32_t capacity = atlas_config_.max_num_bitmap_per_atlas;
+  for (uint32_t group = 0; group < groups_.size(); ++group) {
+    if (!groups_[group] || pin_state_->full_group_pins[group]) {
+      continue;
+    }
+    for (uint32_t i = 0; i < groups_[group]->tile_count; ++i) {
+      const uint32_t tile = group * capacity + i;
+      if (pin_state_->tile_pins[tile]) {
+        continue;
+      }
+      const uint64_t frame = atlas_bitmap_[tile]->LastUsedFrame();
+      if (frame <= cutoff && frame < oldest_frame) {
+        oldest = tile;
+        oldest_frame = frame;
+      }
+    }
+  }
+  return oldest;
+}
+
+AtlasGlyphResult Atlas::AcquireWritableTile(const GlyphKey& key,
+                                            const GlyphBitmapData& glyph_bitmap,
+                                            const AtlasGlyphResult& image) {
+  const uint32_t tile = NextTileIndex();
+  const size_t extra_bytes =
+      tile % atlas_config_.max_num_bitmap_per_texture == 0
+          ? single_texture_bytes_
+          : 0;
+  if (stats_.live_bitmap_count >= atlas_config_.max_num_bitmap_per_atlas) {
+    // Oldest-first still selects an age >= 2 tile before any age 1 tile.
+    const bool over_limit =
+        CommittedGPUTextureBytes() + extra_bytes > hard_limit_bytes_;
+    const uint32_t cold = FindColdTile(over_limit ? 1 : kMinRecycleAge);
+    if (cold != kInvalidTileIndex) {
+      auto& bitmap = *atlas_bitmap_[cold];
+      EraseCachedGlyphs(bitmap);
+      if (!bitmap.Reset()) {
+        return {AtlasGlyphStatus::kInvalidImage};
+      }
+      ++stats_.recycled_tiles;
+      return bitmap.InsertGlyph(cold, key, glyph_bitmap, image);
     }
   }
 
   // Publish the tile and charge its slot only after its first image fits.
+  const uint32_t side = atlas_config_.max_bitmap_size;
   auto bitmap = std::make_unique<AtlasBitmap>(side, side, bytes_per_pixel_);
   if (!bitmap->IsValid()) {
     return {AtlasGlyphStatus::kInvalidImage};
   }
-  auto result = bitmap->GenerateGlyphRegion(key, glyph_bitmap);
+  auto result = bitmap->InsertGlyph(tile, key, glyph_bitmap, image);
   if (!result.IsReady()) {
     return result;
   }
 
-  const uint32_t tile = NextTileIndex();
   const uint32_t group = tile / atlas_config_.max_num_bitmap_per_atlas;
   if (group == groups_.size()) {
     groups_.emplace_back();
     pin_state_->group_pins.push_back(0);
+    pin_state_->full_group_pins.push_back(0);
+    pin_state_->tile_pins.resize(
+        groups_.size() * atlas_config_.max_num_bitmap_per_atlas, 0);
   }
   if (!groups_[group]) {
     groups_[group] =
@@ -419,14 +518,11 @@ AtlasGlyphResult Atlas::GenerateGlyphRegionInternal(
     atlas_bitmap_.resize(size_t(tile) + 1);
   }
   atlas_bitmap_[tile] = std::move(bitmap);
-  current_bitmap_index_ = tile;
   ++groups_[group]->tile_count;
   ++stats_.live_bitmap_count;
   // A texture can only exist for a committed slot and is released with its
   // group.
-  if (tile % atlas_config_.max_num_bitmap_per_texture == 0) {
-    stats_.committed_gpu_bytes += single_texture_bytes_;
-  }
+  stats_.committed_gpu_bytes += extra_bytes;
   return result;
 }
 
@@ -454,7 +550,31 @@ bool Atlas::UploadAtlas(uint32_t group_index) {
   if (start >= atlas_bitmap_.size() || !group.tile_count) {
     return false;
   }
-  for (uint32_t i = 0; i < group.tile_count; ++i) {
+  uint32_t first_dirty = 0;
+  while (first_dirty < group.tile_count &&
+         !atlas_bitmap_[start + first_dirty]->DirtyRect()) {
+    ++first_dirty;
+  }
+  if (first_dirty == group.tile_count) {
+    return true;
+  }
+
+  auto cmd_buffer = gpu_device_ ? gpu_device_->CreateCommandBuffer() : nullptr;
+  if (!cmd_buffer) {
+    ++stats_.upload_failures;
+    return false;
+  }
+  cmd_buffer->SetLabel("AtlasTexture Upload CommandBuffer");
+  auto blit_pass = cmd_buffer->BeginBlitPass();
+  if (!blit_pass) {
+    ++stats_.upload_failures;
+    return false;
+  }
+
+  std::vector<AtlasBitmap*> encoded_tiles;
+  encoded_tiles.reserve(group.tile_count - first_dirty);
+  bool all_encoded = true;
+  for (uint32_t i = first_dirty; i < group.tile_count; ++i) {
     auto& bitmap = *atlas_bitmap_[start + i];
     auto dirty = bitmap.DirtyRect();
     if (!dirty) {
@@ -467,12 +587,28 @@ bool Atlas::UploadAtlas(uint32_t group_index) {
     const uint32_t y = side * (in_texture >> atlas_config_.row_shift);
     ++stats_.upload_calls;
     if (!group.textures.UploadAtlas(
-            slot, x, y + dirty->y, side, dirty->w - dirty->y,
+            blit_pass.get(), slot, x, y + dirty->y, side, dirty->w - dirty->y,
             bitmap.MemData() + size_t(side) * dirty->y * bytes_per_pixel_)) {
+      all_encoded = false;
+      break;
+    }
+    encoded_tiles.push_back(&bitmap);
+  }
+  blit_pass->End();
+  // Submit the successful prefix even if a later copy could not be encoded.
+  if (!encoded_tiles.empty()) {
+    ++stats_.blit_submits;
+    if (!cmd_buffer->Submit()) {
       ++stats_.upload_failures;
       return false;
     }
-    bitmap.SetAllClean();
+    for (auto* bitmap : encoded_tiles) {
+      bitmap->SetAllClean();
+    }
+  }
+  if (!all_encoded) {
+    ++stats_.upload_failures;
+    return false;
   }
   return true;
 }
@@ -540,12 +676,43 @@ bool Atlas::PinGroup(uint32_t group_index, ArenaAllocator& arena) {
   if (group_index >= groups_.size() || !groups_[group_index]) {
     return false;
   }
-  auto [it, inserted] = pin_state_->arena_groups.try_emplace(&arena);
-  if (inserted) {
+  auto [arena_it, arena_inserted] =
+      pin_state_->arena_groups.try_emplace(&arena);
+  if (arena_inserted) {
     arena.Make<AtlasGroupPinGuard>(pin_state_, &arena);
   }
-  if (it->second.insert(group_index).second) {
+  auto [group_it, group_inserted] = arena_it->second.try_emplace(group_index);
+  if (group_inserted) {
     ++pin_state_->group_pins[group_index];
+  }
+  if (!group_it->second.full_group) {
+    group_it->second.full_group = true;
+    ++pin_state_->full_group_pins[group_index];
+  }
+  return true;
+}
+
+bool Atlas::PinTile(uint32_t tile_index, ArenaAllocator& arena) {
+  const uint32_t capacity = atlas_config_.max_num_bitmap_per_atlas;
+  const uint32_t group_index = tile_index / capacity;
+  const uint32_t local_tile = tile_index % capacity;
+  if (group_index >= groups_.size() || !groups_[group_index] ||
+      local_tile >= 64) {
+    return false;
+  }
+  auto [arena_it, arena_inserted] =
+      pin_state_->arena_groups.try_emplace(&arena);
+  if (arena_inserted) {
+    arena.Make<AtlasGroupPinGuard>(pin_state_, &arena);
+  }
+  auto [group_it, group_inserted] = arena_it->second.try_emplace(group_index);
+  if (group_inserted) {
+    ++pin_state_->group_pins[group_index];
+  }
+  const uint64_t bit = uint64_t{1} << local_tile;
+  if ((group_it->second.tile_mask & bit) == 0) {
+    group_it->second.tile_mask |= bit;
+    ++pin_state_->tile_pins[size_t(group_index) * capacity + local_tile];
   }
   return true;
 }
@@ -553,6 +720,16 @@ bool Atlas::PinGroup(uint32_t group_index, ArenaAllocator& arena) {
 uint32_t Atlas::GroupPinCount(uint32_t group_index) const {
   const auto& pins = pin_state_->group_pins;
   return group_index < pins.size() ? pins[group_index] : 0;
+}
+
+uint32_t Atlas::TilePinCount(uint32_t tile_index) const {
+  const uint32_t capacity = atlas_config_.max_num_bitmap_per_atlas;
+  const uint32_t group_index = tile_index / capacity;
+  if (group_index >= pin_state_->group_pins.size()) {
+    return 0;
+  }
+  return pin_state_->full_group_pins[group_index] +
+         pin_state_->tile_pins[tile_index];
 }
 
 bool Atlas::IdleGroup::OlderFirst(const IdleGroup& a, const IdleGroup& b) {
@@ -579,6 +756,12 @@ void Atlas::CollectIdleGroups(std::vector<IdleGroup>& candidates, uint64_t now,
   }
 }
 
+void Atlas::EraseCachedGlyphs(const AtlasBitmap& bitmap) {
+  for (const auto& entry : bitmap.Entries()) {
+    glyph_cache_.erase(entry.first);
+  }
+}
+
 void Atlas::ReleaseGroup(uint32_t group_index) {
   assert(!GroupPinCount(group_index));
   const uint32_t capacity = atlas_config_.max_num_bitmap_per_atlas;
@@ -589,9 +772,7 @@ void Atlas::ReleaseGroup(uint32_t group_index) {
   const uint32_t count = groups_[group_index]->tile_count;
   for (uint32_t i = 0; i < count; ++i) {
     auto& bitmap = atlas_bitmap_[size_t(group_index) * capacity + i];
-    for (const auto& entry : bitmap->Entries()) {
-      glyph_cache_.erase(entry.first);
-    }
+    EraseCachedGlyphs(*bitmap);
     bitmap.reset();
   }
   groups_[group_index].reset();
@@ -601,7 +782,9 @@ void Atlas::ReleaseGroup(uint32_t group_index) {
   while (!groups_.empty() && !groups_.back()) {
     groups_.pop_back();
     pin_state_->group_pins.pop_back();
+    pin_state_->full_group_pins.pop_back();
   }
+  pin_state_->tile_pins.resize(groups_.size() * capacity);
   const auto per_texture = atlas_config_.max_num_bitmap_per_texture;
   stats_.committed_gpu_bytes -=
       ((count + per_texture - 1) / per_texture) * single_texture_bytes_;

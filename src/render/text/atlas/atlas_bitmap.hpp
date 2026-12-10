@@ -36,6 +36,7 @@ class AtlasBitmap {
 
   uint8_t* MemData() const { return mem_data_; }
   bool IsValid() const { return mem_data_ != nullptr; }
+  bool Reset();
 
   void Touch(uint64_t frame) { last_used_frame_ = frame; }
   uint64_t LastUsedFrame() const { return last_used_frame_; }
@@ -46,6 +47,13 @@ class AtlasBitmap {
                                         uint32_t bytes_per_pixel);
 
  private:
+  friend class Atlas;
+  // The same validated image may be tried on several tiles without rasterizing
+  // or validating it again.
+  AtlasGlyphResult InsertGlyph(uint32_t tile_index, const GlyphKey& key,
+                               const GlyphBitmapData& bitmap,
+                               const AtlasGlyphResult& image);
+
   uint32_t width_;
   uint32_t height_;
   uint32_t bytes_per_pixel_;

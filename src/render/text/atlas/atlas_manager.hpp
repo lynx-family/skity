@@ -35,7 +35,9 @@ struct AtlasStats {
   size_t allocated_gpu_bytes = 0;
   size_t cpu_backing_bytes = 0;
   uint64_t upload_calls = 0;
+  uint64_t blit_submits = 0;
   uint64_t upload_failures = 0;
+  uint64_t recycled_tiles = 0;
   uint64_t reclaimed_groups = 0;
 };
 
@@ -69,12 +71,14 @@ class Atlas {
                  GPUFilterMode filter_mode = GPUFilterMode::kNearest);
 
   bool PinGroup(uint32_t group_index, ArenaAllocator& arena);
+  bool PinTile(uint32_t tile_index, ArenaAllocator& arena);
   void ClearExtraRes();
   void PurgeIdleRes(uint64_t min_idle_frames = 1,
                     bool allow_purge_last_group = false);
 
   AtlasStats GetStats() const;
   uint32_t GroupPinCount(uint32_t group_index) const;
+  uint32_t TilePinCount(uint32_t tile_index) const;
   size_t CommittedGPUTextureBytes() const { return stats_.committed_gpu_bytes; }
   size_t SoftLimitBytes() const { return soft_limit_bytes_; }
   size_t HardLimitBytes() const { return hard_limit_bytes_; }
@@ -93,6 +97,10 @@ class Atlas {
         : textures(config.max_texture_size, config.max_texture_size, format,
                    device) {}
     AtlasTextureArray textures;
+    // Most recent writers first. A tile that rejected a wide glyph can still
+    // have room for a narrow one.
+    std::array<uint32_t, 3> writable_tiles{kInvalidTileIndex, kInvalidTileIndex,
+                                           kInvalidTileIndex};
     uint32_t tile_count = 0;
     uint64_t last_used_frame = 0;
     uint64_t last_used_ms = 0;
@@ -114,7 +122,12 @@ class Atlas {
                                               const GlyphBitmapData& source);
   AtlasGlyphResult MakeGlyphResult(uint32_t tile_index, GlyphRegion region,
                                    float sdf_scale);
+  AtlasGlyphResult AcquireWritableTile(const GlyphKey& key,
+                                       const GlyphBitmapData& bitmap,
+                                       const AtlasGlyphResult& image);
+  uint32_t FindColdTile(uint64_t min_age) const;
   uint32_t NextTileIndex() const;
+  void EraseCachedGlyphs(const AtlasBitmap& bitmap);
   void CollectIdleGroups(std::vector<IdleGroup>& candidates, uint64_t now,
                          uint64_t min_frames, std::optional<uint64_t> min_ms);
   void ReclaimAtFrameEnd(uint64_t now);

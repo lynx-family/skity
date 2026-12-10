@@ -8,10 +8,14 @@
 
 #include <skity/gpu/gpu_context_mtl.h>
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <skity/skity.hpp>
 #include <vector>
 
 #include "src/gpu/gpu_context_impl.hpp"
+#include "src/text/ports/win/glyph_data_win_access.hpp"
+#include "src/text/scaler_context.hpp"
 
 namespace skity {
 namespace {
@@ -271,6 +275,207 @@ TEST_F(AtlasCorrectnessMetalTest, StaticCJKPageIsPixelExactAcrossFrames) {
       CheckInk(first, width, 20);
     } else {
       ExpectPixels(pixels, first, width);
+    }
+  }
+}
+
+constexpr GlyphID kShelf = 16, kBand = 17, kSmall = 18;
+constexpr uint32_t kBandHeight = 5, kSmallWidth = 17, kSmallHeight = 11;
+
+std::array<uint8_t, 4> AtlasTestPixel(GlyphID id) {
+  if (id < kShelf) return {255, 224, 0, 255};
+  if (id == kBand) return {91, 0, 224, 255};
+  return {144, 32, 64, 255};
+}
+
+// The first 16 glyphs each fill a tile. In the recycled tile the full-width
+// shelf and band place the small glyph against the bottom-left tile borders.
+class StridedAtlasTypeface final : public Typeface {
+ public:
+  StridedAtlasTypeface(GlyphFormat format, uint32_t full_side)
+      : Typeface(FontStyle{}), format_(format), full_side_(full_side) {}
+
+ private:
+  class Context final : public ScalerContext {
+   public:
+    Context(const ScalerContextDesc* desc, GlyphFormat format, uint32_t full_side)
+        : ScalerContext({}, desc), format_(format), full_side_(full_side) {}
+
+   private:
+    void GenerateMetrics(GlyphData* glyph) override {
+      GlyphDataWinAccess::SetMetrics(glyph, 20, 0, Rect::MakeWH(20, 20), format_);
+    }
+    void GenerateImage(PackedGlyphID packed, GlyphData* glyph, const StrokeDesc&) override {
+      const auto id = packed.GetGlyphID();
+      const uint32_t width = id == kSmall ? kSmallWidth : full_side_;
+      uint32_t height = full_side_;
+      if (id == kShelf) height -= kBandHeight + kSmallHeight + 2 * Atlas_Padding;
+      if (id == kBand) height = kBandHeight;
+      if (id == kSmall) height = kSmallHeight;
+
+      GlyphBitmapData image{};
+      image.width = width;
+      image.height = height;
+      image.format = format_ == GlyphFormat::A8       ? BitmapFormat::kGray8
+                     : format_ == GlyphFormat::RGBA32 ? BitmapFormat::kRGBA8
+                                                      : BitmapFormat::kBGRA8;
+      const size_t bpp = format_ == GlyphFormat::A8 ? 1 : 4;
+      image.row_bytes = (width + 7) * bpp;
+      pixels_.assign(image.row_bytes * height, 0xcd);
+      image.buffer = pixels_.data();
+      const auto pixel = AtlasTestPixel(id);
+      for (uint32_t y = 0; y < height; ++y) {
+        auto* row = image.buffer + y * image.row_bytes;
+        for (uint32_t x = 0; x < width; ++x) {
+          std::copy_n(pixel.begin(), bpp, row + x * bpp);
+        }
+      }
+      GlyphDataWinAccess::SetImage(glyph, image);
+    }
+    void GenerateImageInfo(PackedGlyphID, GlyphData*, const StrokeDesc&) override {}
+    bool GeneratePath(GlyphData*) override { return false; }
+    void GenerateFontMetrics(FontMetrics* metrics) override { *metrics = {}; }
+    uint16_t OnGetFixedSize() override { return 0; }
+
+    GlyphFormat format_;
+    uint32_t full_side_;
+    std::vector<uint8_t> pixels_;
+  };
+
+  std::unique_ptr<ScalerContext> OnCreateScalerContext(
+      const ScalerContextDesc* desc) const override {
+    return std::make_unique<Context>(desc, format_, full_side_);
+  }
+  int OnGetTableTags(FontTableTag*) const override { return 0; }
+  size_t OnGetTableData(FontTableTag, size_t, size_t, void*) const override { return 0; }
+  void OnCharsToGlyphs(const uint32_t* chars, int count, GlyphID* glyphs) const override {
+    std::copy_n(chars, count, glyphs);
+  }
+  std::shared_ptr<Data> OnGetData() override { return nullptr; }
+  uint32_t OnGetUPEM() const override { return 1000; }
+  bool OnContainsColorTable() const override { return format_ != GlyphFormat::A8; }
+  VariationPosition OnGetVariationDesignPosition() const override { return {}; }
+  std::vector<VariationAxis> OnGetVariationDesignParameters() const override { return {}; }
+  std::shared_ptr<Typeface> OnMakeVariation(const FontArguments&) const override { return nullptr; }
+  void OnGetFontDescriptor(FontDescriptor&) const override {}
+
+  GlyphFormat format_;
+  uint32_t full_side_;
+};
+
+TEST_F(AtlasCorrectnessMetalTest, RecycledTileLinearFilterHasNoStaleBleed) {
+  constexpr uint32_t width = 64, height = 48;
+  constexpr GlyphID victim = 1;  // Top-right tile, sharing two seams in texture slot zero.
+  for (GlyphFormat format : {GlyphFormat::A8, GlyphFormat::RGBA32, GlyphFormat::BGRA32}) {
+    SCOPED_TRACE(static_cast<int>(format));
+    auto context = MTLContextCreate(device_, queue_);
+    auto fresh = MTLContextCreate(device_, queue_);
+    ASSERT_TRUE(context && fresh);
+    context->SetEnableTextLinearFilter(true);
+    fresh->SetEnableTextLinearFilter(true);
+    auto& impl = static_cast<GPUContextImpl&>(*context);
+    auto& atlas = *impl.GetAtlasManager()->GetAtlas(FromGlyphFormat(format));
+    const uint32_t side = atlas.GetConfig().max_bitmap_size;
+    const uint32_t full_side = side - Atlas_Padding - 2;
+    // This bitmap-only strike fits at creation scale 1. The transformed mask
+    // draws it at 2x, sampling its transparent padding at all eight edge probes.
+    Font font(std::make_shared<StridedAtlasTypeface>(format, full_side), full_side - 2);
+    Paint paint;
+    paint.SetFontThreshold(1.f);
+    auto lookup = [&](GlyphID id) {
+      return atlas.GetGlyphRegion(font, PackedGlyphID(id), paint, false, 1.f, Matrix{});
+    };
+    auto draw = [&](Target& target, GlyphID id) {
+      auto* canvas = target.Begin();
+      canvas->Save();
+      canvas->Scale(2.f, 2.f);
+      const float pos = 4.f;
+      canvas->DrawGlyphs(1, &id, &pos, &pos, font, paint);
+      canvas->Restore();
+      target.Flush(canvas);
+    };
+    auto target = MakeTarget(*context, width, height);
+    auto reference = MakeTarget(*fresh, width, height);
+    ASSERT_TRUE(target.surface && reference.surface);
+    ASSERT_EQ(atlas.GetConfig().max_num_bitmap_per_atlas, kShelf);
+    for (GlyphID id = 0; id < kShelf; ++id) {
+      auto old = lookup(id);
+      ASSERT_TRUE(old.IsReady());
+      ASSERT_EQ(old.region.index_in_group, id);
+    }
+    draw(target, victim);
+    auto old_pixels = Read(target);
+    ASSERT_EQ(old_pixels.size(), width * height);
+    ASSERT_NE(old_pixels[20 * width + 20], 0xffffffffu);
+    auto texture = atlas.GetGPUTexture(0)[0];
+    ASSERT_TRUE(texture);
+    auto before = impl.ReadPixels(texture);
+    ASSERT_TRUE(before);
+    for (GlyphID id = 0; id < kShelf; ++id) {
+      if (id != victim) ASSERT_EQ(lookup(id).region.index_in_group, id);
+    }
+    atlas.ClearExtraRes();
+    ASSERT_EQ(atlas.GroupPinCount(0), 0u);
+
+    const auto shelf = lookup(kShelf);
+    ASSERT_TRUE(shelf.IsReady());
+    ASSERT_EQ(shelf.region.index_in_group, victim);
+    ASSERT_EQ(atlas.GetStats().recycled_tiles, 1u);
+    ASSERT_TRUE(atlas.UploadAtlas(0));
+    const auto uploaded = atlas.GetStats();
+    const auto band = lookup(kBand);
+    const auto small = lookup(kSmall);
+    ASSERT_TRUE(band.IsReady() && small.IsReady());
+    ASSERT_EQ(band.region.index_in_group, victim);
+    ASSERT_EQ(small.region.index_in_group, victim);
+    ASSERT_GT(band.region.loc.y, shelf.region.loc.y + shelf.region.loc.w);
+    ASSERT_EQ(small.region.loc.y, band.region.loc.y + band.region.loc.w + Atlas_Padding);
+    ASSERT_EQ(small.region.loc.x, 2);
+    ASSERT_EQ(small.region.loc.y + small.region.loc.w, side - 2);
+    draw(target, kSmall);
+    ASSERT_EQ(atlas.GetStats().upload_calls, uploaded.upload_calls + 1);
+    ASSERT_EQ(atlas.GetStats().blit_submits, uploaded.blit_submits + 1);
+    ASSERT_EQ(atlas.GetStats().glyph_misses, uploaded.glyph_misses + 2);
+    ASSERT_EQ(atlas.GetGPUTexture(0)[0], texture);
+
+    draw(reference, kSmall);
+    const auto expected = Read(reference);
+    ASSERT_EQ(expected.size(), width * height);
+    const uint32_t left = 8, right = left + 2 * kSmallWidth - 1;
+    const uint32_t top = 8, bottom = top + 2 * kSmallHeight - 1;
+    const uint32_t mid_x = (left + right) / 2, mid_y = (top + bottom) / 2;
+    const auto interior = expected[mid_y * width + mid_x];
+    ASSERT_NE(interior, 0xffffffffu);
+    for (uint32_t y : {top, mid_y, bottom}) {
+      for (uint32_t x : {left, mid_x, right}) {
+        if (x == mid_x && y == mid_y) continue;
+        const auto filtered = expected[y * width + x];
+        EXPECT_NE(filtered, interior) << x << ", " << y;
+        EXPECT_NE(filtered, 0xffffffffu) << x << ", " << y;
+      }
+    }
+    ExpectPixels(Read(target), expected, width);
+
+    // Inspect the merged upload and the three neighbors in the same physical
+    // texture. Compare only rows initialized by their original padded uploads.
+    auto after = impl.ReadPixels(texture);
+    ASSERT_TRUE(after);
+    const size_t bpp = format == GlyphFormat::A8 ? 1 : 4;
+    const size_t pitch = texture->GetDescriptor().width * bpp;
+    ASSERT_EQ(after->Size(), 2 * side * pitch);
+    ASSERT_EQ(before->Size(), after->Size());
+    const auto band_pixel = AtlasTestPixel(kBand);
+    for (int y = band.region.loc.y; y < band.region.loc.y + band.region.loc.w; ++y) {
+      const auto* row = after->Bytes() + y * pitch + (side + band.region.loc.x) * bpp;
+      ASSERT_EQ(std::memcmp(row, band_pixel.data(), bpp), 0) << y;
+    }
+    for (uint32_t neighbor : {0u, 2u, 3u}) {
+      const size_t origin = (neighbor / 2) * side * pitch + (neighbor % 2) * side * bpp;
+      for (uint32_t y = 1; y < side - 1; ++y) {
+        const size_t offset = origin + y * pitch;
+        ASSERT_EQ(std::memcmp(before->Bytes() + offset, after->Bytes() + offset, side * bpp), 0)
+            << "neighbor " << neighbor << " row " << y;
+      }
     }
   }
 }

@@ -27,6 +27,17 @@ AtlasBitmap::AtlasBitmap(uint32_t width, uint32_t height,
 
 AtlasBitmap::~AtlasBitmap() { std::free(mem_data_); }
 
+bool AtlasBitmap::Reset() {
+  if (!IsValid()) {
+    return false;
+  }
+  entries_.clear();
+  dirty_rect_ = std::nullopt;
+  allocator_->Clear();
+  std::memset(mem_data_, 0, size_t(width_) * height_ * bytes_per_pixel_);
+  return true;
+}
+
 GlyphRegion AtlasBitmap::GetGlyphRegion(const GlyphKey& key) {
   for (const auto& entry : entries_) {
     if (GlyphKey::Equal{}(entry.first, key)) {
@@ -93,6 +104,13 @@ AtlasGlyphResult AtlasBitmap::GenerateGlyphRegion(
   if (!image.IsReady()) {
     return image;
   }
+  return InsertGlyph(0, key, bitmap, image);
+}
+
+AtlasGlyphResult AtlasBitmap::InsertGlyph(uint32_t tile_index,
+                                          const GlyphKey& key,
+                                          const GlyphBitmapData& bitmap,
+                                          const AtlasGlyphResult& image) {
   const auto glyph_width = image.width;
   const auto glyph_height = image.height;
   glm::ivec4 region = allocator_->AllocateRegion(glyph_width + Atlas_Padding,
@@ -101,17 +119,16 @@ AtlasGlyphResult AtlasBitmap::GenerateGlyphRegion(
     return {AtlasGlyphStatus::kPageFull, {}, glyph_width, glyph_height};
   }
 
-  // Do not assume textures are zero-initialized on macOS — newly created
-  // texture contents may be non-zero.Therefore, we need to treat the padding
-  // area as a dirty region. Since the padding region is initialized to zero,
-  // sampling from it will result in transparent output.
-  glm::ivec4 dirty_region = region;
+  // Upload the zeroed padding too. The GPU slot may still hold pixels from
+  // before a reset, or be uninitialized on its first upload.
+  const glm::ivec4 dirty_region = region;
   region.x += Atlas_Padding / 2;
   region.y += Atlas_Padding / 2;
   region.z -= Atlas_Padding;
   region.w -= Atlas_Padding;
   GlyphRegion glyph_region{
-      0, region, 1.f, bitmap.origin_x, bitmap.origin_y, image.region.format};
+      tile_index,      region,          1.f,
+      bitmap.origin_x, bitmap.origin_y, image.region.format};
   entries_.emplace_back(key, glyph_region);
 
   // Copy bitmap to memory storage

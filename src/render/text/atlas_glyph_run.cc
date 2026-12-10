@@ -20,11 +20,19 @@ void AtlasGlyphBatchBuilder::Append(const GlyphRegion& region,
   const uint32_t group_size = atlas_.GetConfig().max_num_bitmap_per_atlas;
   const uint32_t group_index = region.index_in_group / group_size;
   const uint32_t bitmap_index = region.index_in_group % group_size;
-  if (batches_.empty() || batches_.back().group_index != group_index ||
-      batches_.back().format != format) {
-    if (arena_ && !atlas_.PinGroup(group_index, *arena_)) {
-      return;
+  const bool same_group =
+      !batches_.empty() && batches_.back().group_index == group_index;
+  if (arena_) {
+    const uint64_t tile_bit = uint64_t{1} << bitmap_index;
+    if (!same_group || (last_batch_pinned_tiles_ & tile_bit) == 0) {
+      if (!atlas_.PinTile(region.index_in_group, *arena_)) {
+        return;
+      }
+      last_batch_pinned_tiles_ =
+          same_group ? (last_batch_pinned_tiles_ | tile_bit) : tile_bit;
     }
+  }
+  if (!same_group || batches_.back().format != format) {
     batches_.push_back({group_index, format, {}});
   }
 

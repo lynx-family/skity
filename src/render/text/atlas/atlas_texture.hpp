@@ -13,6 +13,7 @@
 
 namespace skity {
 
+class GPUBlitPass;
 class GPUDevice;
 
 class AtlasTexture {
@@ -21,9 +22,6 @@ class AtlasTexture {
                GPUDevice* gpu_device);
 
   ~AtlasTexture();
-
-  bool UploadAtlas(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
-                   uint8_t* data);
 
   std::shared_ptr<GPUTexture> GetTexture() const;
 
@@ -39,7 +37,6 @@ class AtlasTexture {
   AtlasFormat format_;
   GPUDevice* gpu_device_;
   std::shared_ptr<GPUTexture> texture_;
-  bool valid_texture_ = false;
 };
 
 class AtlasTextureArray {
@@ -56,10 +53,12 @@ class AtlasTextureArray {
 
   uint32_t GetHeight() const { return height_; }
 
-  bool UploadAtlas(uint32_t index, uint32_t x, uint32_t y, uint32_t width,
-                   uint32_t height, uint8_t* data);
+  bool UploadAtlas(GPUBlitPass* blit_pass, uint32_t index, uint32_t x,
+                   uint32_t y, uint32_t width, uint32_t height, uint8_t* data);
 
  private:
+  std::shared_ptr<GPUTexture> EnsureTexture(uint32_t index);
+
   uint32_t width_;
   uint32_t height_;
   AtlasFormat format_;

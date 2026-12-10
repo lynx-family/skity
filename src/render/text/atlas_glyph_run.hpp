@@ -5,6 +5,7 @@
 #ifndef SRC_RENDER_TEXT_ATLAS_GLYPH_RUN_HPP
 #define SRC_RENDER_TEXT_ATLAS_GLYPH_RUN_HPP
 
+#include <cstdint>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -35,12 +36,16 @@ class AtlasGlyphBatchBuilder {
   void Append(const GlyphRegion& region, GlyphFormat format,
               const Rect& bounds);
 
-  std::vector<AtlasGlyphBatch> TakeBatches() { return std::move(batches_); }
+  std::vector<AtlasGlyphBatch> TakeBatches() {
+    last_batch_pinned_tiles_ = 0;
+    return std::move(batches_);
+  }
 
  private:
   Atlas& atlas_;
   ArenaAllocator* arena_;
   std::vector<AtlasGlyphBatch> batches_;
+  uint64_t last_batch_pinned_tiles_ = 0;
 };
 
 // CPU quad mapping and GPU vertex mapping are separate: mapping a quad to an

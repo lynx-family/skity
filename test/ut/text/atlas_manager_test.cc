@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <limits>
 #include <numeric>
 
@@ -322,15 +323,15 @@ TEST(AtlasManagerTest, FailedUploadsSkipDrawAndRetryOnlyDirtyTiles) {
     io.fail_upload_call = fault == Fault::kSecondCopy ? 2 : 0;
     io.fail_submit = fault == Fault::kSubmit;
     EXPECT_EQ(page.Record(manager, arena, font), 0u);
-    EXPECT_EQ(io.upload_calls, fault == Fault::kSecondCopy
-                                   ? 2u
-                                   : (fault == Fault::kSubmit ? 1u : 0u));
-    EXPECT_EQ(io.submit_calls,
-              fault == Fault::kSecondCopy || fault == Fault::kSubmit ? 1u : 0u);
+    const bool encoded = fault == Fault::kSecondCopy || fault == Fault::kSubmit;
+    EXPECT_EQ(io.upload_calls, encoded ? 2u : 0u);
+    EXPECT_EQ(atlas.GetStats().upload_calls,
+              encoded ? 2u : (fault == Fault::kTexture ? 1u : 0u));
+    EXPECT_EQ(io.submit_calls, encoded ? 1u : 0u);
+    EXPECT_EQ(atlas.GetStats().blit_submits, io.submit_calls);
     EXPECT_EQ(atlas.GetStats().upload_failures, 1u);
     EXPECT_EQ(atlas.GetStats().committed_gpu_bytes, kMiB);
-    EXPECT_EQ(atlas.GetStats().allocated_gpu_bytes,
-              fault == Fault::kTexture ? 0u : kMiB);
+    EXPECT_EQ(atlas.GetStats().allocated_gpu_bytes, encoded ? kMiB : 0u);
     const auto copies = io.upload_calls;
     const auto submits = io.submit_calls;
 
@@ -343,9 +344,11 @@ TEST(AtlasManagerTest, FailedUploadsSkipDrawAndRetryOnlyDirtyTiles) {
     const auto remaining = fault == Fault::kSecondCopy ? 1u : 2u;
     EXPECT_EQ(io.upload_calls, copies + remaining);
     EXPECT_EQ(io.last_upload_x, atlas.GetConfig().max_bitmap_size);
-    EXPECT_EQ(io.submit_calls, submits + remaining);
+    EXPECT_EQ(io.submit_calls, submits + 1);
     EXPECT_EQ(page.Record(manager, arena, font), 1u);
     EXPECT_EQ(io.upload_calls, copies + remaining);
+    EXPECT_EQ(io.submit_calls, submits + 1);
+    EXPECT_EQ(atlas.GetStats().blit_submits, io.submit_calls);
     EXPECT_EQ(atlas.GetStats().glyph_misses, 2u);
     EXPECT_EQ(atlas.GetStats().upload_failures, 1u);
   }
@@ -504,7 +507,12 @@ TEST(AtlasManagerTest, BurstReclaimsNormalExpiredGroupsInSameFrame) {
 
     // The fifth group pushes the atlas over budget as the first four expire.
     now = age.ms;
+    ArenaAllocator pending;
+    for (uint32_t group = 0; group < 4; ++group) {
+      ASSERT_TRUE(atlas.PinGroup(group, pending));
+    }
     ASSERT_TRUE(Lookup(atlas, font, 64).IsReady());
+    pending.Reset();
     ASSERT_EQ(atlas.GetStats().live_group_count, 5u);
     ASSERT_GT(atlas.CommittedGPUTextureBytes(), atlas.SoftLimitBytes());
     atlas.ClearExtraRes();
@@ -634,7 +642,13 @@ TEST(AtlasManagerTest, CombinedCapSelectsOldestAcrossFormats) {
   }
   ASSERT_EQ(rgba.CommittedGPUTextureBytes() + a8.CommittedGPUTextureBytes(),
             24 * kMiB);
+  // Force growth without refreshing the timestamps used by the combined cap.
+  ArenaAllocator pending;
+  for (uint32_t group = 0; group < 3; ++group) {
+    ASSERT_TRUE(a8.PinGroup(group, pending));
+  }
   ASSERT_TRUE(Lookup(a8, font, 48).IsReady());
+  pending.Reset();
   manager.ClearExtraRes();
   EXPECT_EQ(a8.CommittedGPUTextureBytes(), 13 * kMiB);
   EXPECT_EQ(rgba.CommittedGPUTextureBytes(), 8 * kMiB);
@@ -709,6 +723,527 @@ TEST(AtlasManagerTest, RejectedGlyphsDoNotAllocateTilesOrCountAsMisses) {
   EXPECT_EQ(atlas.GetStats().no_image_or_too_large, 4u);
   ASSERT_TRUE(Lookup(atlas, font, 2).IsReady());
   EXPECT_EQ(atlas.GetStats().glyph_misses, 1u);
+}
+
+TEST(AtlasManagerTest, InfiniteScroll_InPlaceLRURecyclingBoundedMemory) {
+  constexpr uint32_t frames = 40;
+  constexpr uint32_t visible = 19;
+  constexpr uint32_t step = 2;
+  FakeGPUContext gpu;
+  ASSERT_TRUE(gpu.Init());
+  auto& device = *gpu.device();
+  AtlasManager manager(&device, &gpu, [] { return 0; });
+  auto& atlas = *manager.GetAtlas(AtlasFormat::A8);
+  auto face = TileFace(visible + (frames - 1) * step);
+  Font font(face, 20);
+  uint32_t warm_textures = 0;
+  for (uint32_t frame = 0; frame < frames; ++frame) {
+    SCOPED_TRACE(frame);
+    ArenaAllocator arena;
+    const auto before = atlas.GetStats();
+    ASSERT_GT(Page(visible, frame * step).Record(manager, arena, font), 0u);
+    const auto after = atlas.GetStats();
+    EXPECT_EQ(after.glyph_misses - before.glyph_misses, frame ? step : visible);
+    EXPECT_EQ(after.glyph_hits - before.glyph_hits,
+              frame ? visible - step : 0u);
+    EXPECT_EQ(after.live_bitmap_count, frame ? visible + step : visible);
+    EXPECT_EQ(after.live_group_count, 2u);
+    if (frame == 1) {
+      warm_textures = device.texture_count();
+      ASSERT_GT(warm_textures, 0u);
+    } else if (frame > 1) {
+      EXPECT_EQ(after.recycled_tiles - before.recycled_tiles, step);
+      EXPECT_EQ(device.texture_count(), warm_textures);
+      EXPECT_EQ(device.GetState().texture_destroys, 0u);
+      EXPECT_EQ(after.committed_gpu_bytes, before.committed_gpu_bytes);
+    }
+    arena.Reset();
+    manager.ClearExtraRes();
+  }
+  for (auto requests : face->state->image_requests) {
+    EXPECT_EQ(requests, 1u);
+  }
+}
+
+TEST(AtlasManagerTest, DrawOrderFlip_NormalProtected_HardLimitDegradesSafely) {
+  Font font(TileFace(131), 20);
+  {
+    Atlas atlas(AtlasFormat::A8, nullptr, false);
+    Fill(atlas, font, 16);
+    atlas.ClearExtraRes();
+    ASSERT_EQ(Lookup(atlas, font, 16).region.index_in_group, 16u);
+    const auto before = atlas.GetStats();
+    EXPECT_EQ(before.glyph_misses, 17u);
+    EXPECT_EQ(before.recycled_tiles, 0u);
+    EXPECT_EQ(Lookup(atlas, font, 0).region.index_in_group, 0u);
+    EXPECT_EQ(atlas.GetStats().glyph_misses, before.glyph_misses);
+    EXPECT_EQ(atlas.GetStats().glyph_hits, before.glyph_hits + 1);
+    ArenaAllocator pending;
+    ASSERT_TRUE(atlas.PinGroup(0, pending));
+    atlas.ClearExtraRes();
+    // The age-2 tiles are pinned, and the unpinned tile is only one frame old.
+    ASSERT_EQ(Lookup(atlas, font, 17).region.index_in_group, 17u);
+    EXPECT_EQ(atlas.GetStats().recycled_tiles, 0u);
+    atlas.ClearExtraRes();
+    pending.Reset();
+    // Tile 1 is older than tile 0, even though both are eligible.
+    ASSERT_EQ(Lookup(atlas, font, 18).region.index_in_group, 1u);
+    EXPECT_EQ(atlas.GetStats().recycled_tiles, 1u);
+  }
+
+  Atlas atlas(AtlasFormat::A8, nullptr, false, [] { return 0; });
+  Fill(atlas, font, 125);
+  ASSERT_EQ(atlas.CommittedGPUTextureBytes(), atlas.HardLimitBytes());
+  ArenaAllocator pending;
+  ASSERT_TRUE(atlas.PinGroup(0, pending));
+  atlas.ClearExtraRes();
+  // Three empty tiles still fit in the last committed texture.
+  for (GlyphID id = 125; id < 128; ++id) {
+    ASSERT_EQ(Lookup(atlas, font, id).region.index_in_group, id);
+  }
+  ASSERT_EQ(atlas.GetStats().recycled_tiles, 0u);
+  ASSERT_EQ(Lookup(atlas, font, 16).region.index_in_group, 16u);
+  auto replacement = Lookup(atlas, font, 128);
+  ASSERT_TRUE(replacement.IsReady());
+  EXPECT_EQ(replacement.region.index_in_group, 17u);
+  EXPECT_EQ(atlas.GetStats().recycled_tiles, 1u);
+  EXPECT_EQ(atlas.CommittedGPUTextureBytes(), atlas.HardLimitBytes());
+
+  // Every previous-frame candidate is now pinned. The only unpinned tiles
+  // belong to this frame, so even at the hard limit we must grow.
+  ArenaAllocator other;
+  for (uint32_t group = 1; group < 7; ++group) {
+    ASSERT_TRUE(atlas.PinGroup(group, other));
+  }
+  for (GlyphID id = 112; id < 128; ++id) {
+    ASSERT_EQ(Lookup(atlas, font, id).region.index_in_group, id);
+  }
+  ASSERT_EQ(Lookup(atlas, font, 129).region.index_in_group, 128u);
+  EXPECT_GT(atlas.CommittedGPUTextureBytes(), atlas.HardLimitBytes());
+  EXPECT_EQ(atlas.GetStats().recycled_tiles, 1u);
+
+  // Even above the limit, the outstanding group and this frame's tiles keep
+  // their exact cached entries. The oldest unpinned tile is now tile 18.
+  other.Reset();
+  ASSERT_EQ(Lookup(atlas, font, 130).region.index_in_group, 18u);
+  const auto before = atlas.GetStats();
+  EXPECT_EQ(before.recycled_tiles, 2u);
+  EXPECT_EQ(atlas.GroupPinCount(0), 1u);
+  for (GlyphID id : {0, 15, 16, 112, 127}) {
+    EXPECT_EQ(Lookup(atlas, font, id).region.index_in_group, id);
+  }
+  EXPECT_EQ(Lookup(atlas, font, 128).region.index_in_group, 17u);
+  EXPECT_EQ(Lookup(atlas, font, 129).region.index_in_group, 128u);
+  EXPECT_EQ(atlas.GetStats().glyph_misses, before.glyph_misses);
+  pending.Reset();
+  for (int frame = 0; frame < 5; ++frame) {
+    atlas.ClearExtraRes();
+  }
+  EXPECT_LE(atlas.CommittedGPUTextureBytes(), atlas.SoftLimitBytes());
+}
+
+TEST(AtlasManagerTest, BatchedBlitUpload_SingleSubmitPerDirtyGroup) {
+  Font font(TileFace(16), 20);
+  {
+    struct CountingDevice : FakeGPUDevice {
+      std::shared_ptr<GPUCommandBuffer> CreateCommandBuffer() override {
+        ++command_buffers;
+        return FakeGPUDevice::CreateCommandBuffer();
+      }
+      uint32_t command_buffers = 0;
+    } device;
+    Atlas atlas(AtlasFormat::A8, &device, false);
+    Fill(atlas, font, 16);
+    ASSERT_TRUE(atlas.UploadAtlas(0));
+    auto& io = device.GetState();
+    EXPECT_EQ(atlas.GetStats().upload_calls, 16u);
+    EXPECT_EQ(atlas.GetStats().blit_submits, 1u);
+    EXPECT_EQ(io.upload_calls, 16u);
+    EXPECT_EQ(io.submit_calls, 1u);
+    EXPECT_EQ(device.command_buffers, 1u);
+    io.fail_command_buffer = true;
+    EXPECT_TRUE(atlas.UploadAtlas(0));
+    EXPECT_EQ(io.submit_calls, 1u);
+    EXPECT_EQ(io.upload_calls, 16u);
+    EXPECT_EQ(device.command_buffers, 1u);
+  }
+
+  for (bool fail_copy : {false, true}) {
+    for (bool fail_submit : {false, true}) {
+      if (!fail_copy && !fail_submit) {
+        continue;
+      }
+      SCOPED_TRACE(::testing::Message() << fail_copy << ", " << fail_submit);
+      FakeGPUDevice device;
+      Atlas atlas(AtlasFormat::A8, &device, false);
+      Fill(atlas, font, 4);
+      auto& io = device.GetState();
+      io.fail_upload_call = fail_copy ? 2 : 0;
+      io.fail_submit = fail_submit;
+      ASSERT_FALSE(atlas.UploadAtlas(0));
+      EXPECT_EQ(io.upload_calls, fail_copy ? 2u : 4u);
+      EXPECT_EQ(io.submit_calls, 1u);
+      EXPECT_EQ(atlas.GetStats().upload_failures, 1u);
+
+      // Fail the first copy on a same-frame retry to observe the first dirty
+      // slot without changing it. The subsequent retry must copy the suffix.
+      io.fail_submit = false;
+      io.fail_upload_call = io.upload_calls + 1;
+      ASSERT_FALSE(atlas.UploadAtlas(0));
+      EXPECT_EQ(io.last_upload_x,
+                fail_submit ? 0u : atlas.GetConfig().max_bitmap_size);
+      EXPECT_EQ(io.submit_calls, 1u);
+      atlas.ClearExtraRes();
+      const auto copies = io.upload_calls;
+      io.fail_upload_call = 0;
+      ASSERT_TRUE(atlas.UploadAtlas(0));
+      EXPECT_EQ(io.upload_calls - copies, fail_submit ? 4u : 3u);
+      EXPECT_EQ(io.submit_calls, 2u);
+      EXPECT_EQ(atlas.GetStats().upload_calls, io.upload_calls);
+      EXPECT_EQ(atlas.GetStats().blit_submits, io.submit_calls);
+      EXPECT_TRUE(atlas.UploadAtlas(0));
+      EXPECT_EQ(io.submit_calls, 2u);
+    }
+  }
+}
+
+TEST(AtlasBitmapTest, ResetReusesAndClearsEntireBacking) {
+  AtlasBitmap invalid(32, 0, 1);
+  ASSERT_FALSE(invalid.IsValid());
+  EXPECT_FALSE(invalid.Reset());
+  for (uint32_t bpp : {1u, 4u}) {
+    const uint32_t side = bpp == 1 ? 512 : 256;
+    AtlasBitmap tile(side, side, bpp);
+    ASSERT_TRUE(tile.IsValid());
+    auto* backing = tile.MemData();
+    const size_t bytes = size_t(side) * side * bpp;
+    std::fill_n(backing, bytes, 0xff);
+    uint8_t pixel[4] = {42, 64, 128, 255};
+    GlyphBitmapData bitmap{};
+    bitmap.width = bitmap.height = 1;
+    bitmap.format = bpp == 1 ? BitmapFormat::kGray8 : BitmapFormat::kRGBA8;
+    bitmap.buffer = pixel;
+    GlyphKey key(1, ScalerContextDesc{});
+    const auto first = tile.GenerateGlyphRegion(key, bitmap);
+    ASSERT_TRUE(first.IsReady());
+    ASSERT_TRUE(tile.DirtyRect());
+    ASSERT_EQ(tile.Entries().size(), 1u);
+    ASSERT_TRUE(tile.Reset());
+    EXPECT_EQ(tile.MemData(), backing);
+    EXPECT_FALSE(tile.DirtyRect());
+    EXPECT_TRUE(tile.Entries().empty());
+    EXPECT_TRUE(std::all_of(backing, backing + bytes,
+                            [](uint8_t value) { return value == 0; }));
+    const auto next = tile.GenerateGlyphRegion(key, bitmap);
+    ASSERT_TRUE(next.IsReady());
+    EXPECT_EQ(next.region.loc, first.region.loc);
+  }
+}
+
+TEST(AtlasManagerTest, SecondaryWritableTileReuseAndCorrectCacheIndex) {
+  std::vector<TestGlyphSpec> specs(18, {508, 508});
+  specs[0].width = 300;
+  specs[2] = {17, 23};
+  auto face = std::make_shared<GlyphTestTypeface>(std::move(specs));
+  Font font(face, 20);
+  Atlas atlas(AtlasFormat::A8, nullptr, false);
+  const auto first = Lookup(atlas, font, 0);
+  const auto wide = Lookup(atlas, font, 1);
+  const auto narrow = Lookup(atlas, font, 2);
+  ASSERT_TRUE(first.IsReady() && wide.IsReady() && narrow.IsReady());
+  EXPECT_EQ(first.region.index_in_group, 0u);
+  EXPECT_EQ(wide.region.index_in_group, 1u);
+  EXPECT_EQ(narrow.region.index_in_group, 0u);
+  EXPECT_GT(narrow.region.loc.x, first.region.loc.x);
+  EXPECT_EQ(atlas.GetStats().live_bitmap_count, 2u);
+  const auto hit = Lookup(atlas, font, 2);
+  ASSERT_TRUE(hit.IsReady());
+  EXPECT_EQ(hit.region.index_in_group, narrow.region.index_in_group);
+  EXPECT_EQ(hit.region.loc, narrow.region.loc);
+  EXPECT_EQ(face->state->image_requests[2], 1u);
+  EXPECT_EQ(atlas.GetStats().glyph_hits, 1u);
+
+  for (GlyphID id = 3; id < 17; ++id) {
+    ASSERT_TRUE(Lookup(atlas, font, id).IsReady());
+  }
+  atlas.ClearExtraRes();
+  atlas.ClearExtraRes();
+  ASSERT_EQ(Lookup(atlas, font, 17).region.index_in_group, 0u);
+  ASSERT_EQ(atlas.GetStats().recycled_tiles, 1u);
+  const auto before = atlas.GetStats();
+  ASSERT_TRUE(Lookup(atlas, font, 0).IsReady());
+  ASSERT_TRUE(Lookup(atlas, font, 2).IsReady());
+  EXPECT_EQ(atlas.GetStats().glyph_misses - before.glyph_misses, 2u);
+  EXPECT_EQ(face->state->image_requests[0], 2u);
+  EXPECT_EQ(face->state->image_requests[2], 2u);
+}
+
+TEST(AtlasManagerTest, OneHotGlyphPerGroupStress_AndTooLargeDoesNotEvict) {
+  Atlas atlas(AtlasFormat::A8, nullptr, false, [] { return 0; });
+  Font font(TileFace(160), 20);
+  Fill(atlas, font, 80);
+  ASSERT_GT(atlas.CommittedGPUTextureBytes(), atlas.SoftLimitBytes());
+  auto invalid = std::make_shared<GlyphTestTypeface>(std::vector<TestGlyphSpec>{
+      {509, 8}, {0, 0}, {8, 8, false, GlyphFormat::RGBA32}});
+  Font rejected(invalid, 20);
+  auto check_rejected = [&] {
+    const auto before = atlas.GetStats();
+    EXPECT_EQ(Lookup(atlas, rejected, 0).status, AtlasGlyphStatus::kTooLarge);
+    EXPECT_EQ(Lookup(atlas, rejected, 1).status, AtlasGlyphStatus::kNoImage);
+    EXPECT_EQ(Lookup(atlas, rejected, 2).status,
+              AtlasGlyphStatus::kInvalidImage);
+    const auto after = atlas.GetStats();
+    EXPECT_EQ(after.no_image_or_too_large - before.no_image_or_too_large, 2u);
+    EXPECT_EQ(after.recycled_tiles, before.recycled_tiles);
+    EXPECT_EQ(after.glyph_misses, before.glyph_misses);
+    EXPECT_EQ(after.live_bitmap_count, before.live_bitmap_count);
+    EXPECT_EQ(after.committed_gpu_bytes, before.committed_gpu_bytes);
+  };
+  for (uint32_t frame = 1; frame <= 70; ++frame) {
+    SCOPED_TRACE(frame);
+    atlas.ClearExtraRes();
+    if (frame >= 2) {
+      check_rejected();
+      ASSERT_TRUE(Lookup(atlas, font, 80 + frame).IsReady());
+    }
+    const auto before = atlas.GetStats();
+    for (GlyphID hot : {0, 16, 32, 48, 64}) {
+      const auto hit = Lookup(atlas, font, hot);
+      ASSERT_TRUE(hit.IsReady());
+      EXPECT_EQ(hit.region.index_in_group, hot);
+    }
+    const auto after = atlas.GetStats();
+    EXPECT_EQ(after.glyph_hits - before.glyph_hits, 5u);
+    EXPECT_EQ(after.glyph_misses, before.glyph_misses);
+    EXPECT_EQ(after.live_bitmap_count, 80u);
+    EXPECT_EQ(after.live_group_count, 5u);
+    EXPECT_EQ(after.recycled_tiles, frame - 1);
+  }
+  // A single-frame spike can take us above the hard limit. Age the tiles so
+  // that an accidental eviction on the validation path would be observable.
+  Fill(atlas, font, 129);
+  atlas.ClearExtraRes();
+  atlas.ClearExtraRes();
+  ASSERT_GT(atlas.CommittedGPUTextureBytes(), atlas.HardLimitBytes());
+  check_rejected();
+}
+
+TEST(AtlasManagerTest,
+     MultiDrawInfiniteScroll_RecyclesUnpinnedColdTilesInPinnedGroups) {
+  constexpr uint32_t frames = 40;
+  constexpr uint32_t visible = 19;
+  constexpr uint32_t step = 2;
+  FakeGPUContext gpu;
+  ASSERT_TRUE(gpu.Init());
+  auto& device = *gpu.device();
+  auto& atlas = *gpu.GetAtlasManager()->GetAtlas(AtlasFormat::A8);
+  auto face = TileFace(visible + (frames - 1) * step);
+  Font font(face, 20);
+  auto surface = MakeSurface(gpu);
+  ASSERT_TRUE(surface);
+
+  uint32_t warm_textures = 0;
+  for (uint32_t frame = 0; frame < frames; ++frame) {
+    SCOPED_TRACE(frame);
+    const auto before = atlas.GetStats();
+    auto* canvas = surface->LockCanvas();
+    for (uint32_t i = 0; i < visible; ++i) {
+      Page(1, frame * step + i).Draw(*canvas, font);
+    }
+    EXPECT_EQ(atlas.GroupPinCount(0), 1u);
+    EXPECT_EQ(atlas.GroupPinCount(1), 1u);
+    Flush(*canvas, *surface);
+
+    const auto after = atlas.GetStats();
+    EXPECT_EQ(atlas.GroupPinCount(0), 0u);
+    EXPECT_EQ(atlas.GroupPinCount(1), 0u);
+    EXPECT_EQ(after.glyph_misses - before.glyph_misses, frame ? step : visible);
+    EXPECT_EQ(after.glyph_hits - before.glyph_hits,
+              frame ? visible - step : 0u);
+    EXPECT_EQ(after.live_bitmap_count, frame ? visible + step : visible);
+    EXPECT_EQ(after.live_group_count, 2u);
+    if (frame == 1) {
+      warm_textures = device.texture_count();
+      ASSERT_GT(warm_textures, 0u);
+    } else if (frame > 1) {
+      EXPECT_EQ(after.recycled_tiles - before.recycled_tiles, step);
+      EXPECT_EQ(device.texture_count(), warm_textures);
+      EXPECT_EQ(device.GetState().texture_destroys, 0u);
+      EXPECT_EQ(after.committed_gpu_bytes, before.committed_gpu_bytes);
+    }
+  }
+  for (auto requests : face->state->image_requests) {
+    EXPECT_EQ(requests, 1u);
+  }
+}
+
+TEST(AtlasManagerTest,
+     StickyHeaderPinnedTile_DoesNotBlockSiblingColdTileRecycling) {
+  constexpr uint32_t scroll_frames = 20;
+  constexpr uint32_t step = 2;
+  FakeGPUContext gpu;
+  ASSERT_TRUE(gpu.Init());
+  auto& device = *gpu.device();
+  auto& atlas = *gpu.GetAtlasManager()->GetAtlas(AtlasFormat::A8);
+  auto face = TileFace(31 + scroll_frames * step);
+  Font font(face, 20);
+  auto surface = MakeSurface(gpu);
+  ASSERT_TRUE(surface);
+
+  // Frame 0: sticky header occupies tile 0, initial feed fills tiles 1..15.
+  {
+    auto* canvas = surface->LockCanvas();
+    for (GlyphID id = 0; id < 16; ++id) {
+      Page(1, id).Draw(*canvas, font);
+    }
+    Flush(*canvas, *surface);
+  }
+  // Frame 1: sticky header stays on tile 0; feed moves into group 1 so tiles
+  // 1..15 reach age 2 on frame 2.
+  {
+    auto* canvas = surface->LockCanvas();
+    Page(1, 0).Draw(*canvas, font);
+    for (GlyphID id = 16; id < 31; ++id) {
+      Page(1, id).Draw(*canvas, font);
+    }
+    Flush(*canvas, *surface);
+  }
+  ASSERT_EQ(atlas.GetStats().live_bitmap_count, 31u);
+  ASSERT_EQ(atlas.GetStats().live_group_count, 2u);
+  const uint32_t warm_textures = device.texture_count();
+
+  for (uint32_t f = 0; f < scroll_frames; ++f) {
+    SCOPED_TRACE(f);
+    const auto before = atlas.GetStats();
+    auto* canvas = surface->LockCanvas();
+    // Sticky header pins tile 0 (and group 0) BEFORE any feed item draws.
+    Page(1, 0).Draw(*canvas, font);
+    ASSERT_EQ(atlas.GroupPinCount(0), 1u);
+    ASSERT_EQ(atlas.TilePinCount(0), 1u);
+    for (uint32_t i = 0; i < step; ++i) {
+      Page(1, 31 + f * step + i).Draw(*canvas, font);
+    }
+    Flush(*canvas, *surface);
+
+    const auto after = atlas.GetStats();
+    EXPECT_EQ(after.recycled_tiles - before.recycled_tiles, step);
+    EXPECT_EQ(after.live_bitmap_count, 31u);
+    EXPECT_EQ(after.live_group_count, 2u);
+    EXPECT_EQ(device.texture_count(), warm_textures);
+    EXPECT_EQ(device.GetState().texture_destroys, 0u);
+  }
+  // Sticky header remained cached on tile 0 across the entire scroll.
+  EXPECT_EQ(face->state->image_requests[0], 1u);
+  EXPECT_EQ(Lookup(atlas, font, 0).region.index_in_group, 0u);
+  EXPECT_EQ(face->state->image_requests[0], 1u);
+}
+
+TEST(
+    AtlasManagerTest,
+    TilePinProtectsSpecificTilesAcrossSurfacesWhileAllowingColdSiblingRecycle) {
+  FakeGPUContext gpu;
+  ASSERT_TRUE(gpu.Init());
+  auto& atlas = *gpu.GetAtlasManager()->GetAtlas(AtlasFormat::A8);
+  auto face = TileFace(150);
+  Font font(face, 20);
+  auto surface_a = MakeSurface(gpu);
+  auto surface_b = MakeSurface(gpu);
+  ASSERT_TRUE(surface_a && surface_b);
+
+  {
+    ArenaAllocator empty_arena;
+    EXPECT_FALSE(atlas.PinTile(0, empty_arena));
+    EXPECT_EQ(atlas.TilePinCount(0), 0u);
+    EXPECT_EQ(atlas.TilePinCount(std::numeric_limits<uint32_t>::max()), 0u);
+  }
+
+  // Surface A draws tiles 0 and 1 and stays unflushed.
+  auto* pending_a = surface_a->LockCanvas();
+  Page(2, 0).Draw(*pending_a, font);
+  EXPECT_EQ(atlas.GroupPinCount(0), 1u);
+  EXPECT_EQ(atlas.TilePinCount(0), 1u);
+  EXPECT_EQ(atlas.TilePinCount(1), 1u);
+  EXPECT_EQ(atlas.TilePinCount(2), 0u);
+
+  // Surface B fills tiles 2..15 in group 0 and ages all tiles to age >= 2.
+  {
+    auto* canvas_b = surface_b->LockCanvas();
+    Page(14, 2).Draw(*canvas_b, font);
+    Flush(*canvas_b, *surface_b);
+  }
+  {
+    auto* canvas_b = surface_b->LockCanvas();
+    Flush(*canvas_b, *surface_b);
+  }
+
+  // Group 0 cannot be purged while surface A holds tile pins, even with
+  // allow_purge_last_group = true.
+  atlas.PurgeIdleRes(1, true);
+  EXPECT_EQ(atlas.GetStats().live_group_count, 1u);
+  EXPECT_EQ(atlas.GroupPinCount(0), 1u);
+
+  // New glyphs in surface B may recycle cold unpinned siblings 2..15, but must
+  // never touch surface A's pinned tiles 0 and 1.
+  const auto before_recycle = atlas.GetStats();
+  for (GlyphID id = 16; id < 30; ++id) {
+    const auto res = Lookup(atlas, font, id);
+    ASSERT_TRUE(res.IsReady());
+    EXPECT_GE(res.region.index_in_group, 2u);
+    EXPECT_LT(res.region.index_in_group, 16u);
+  }
+  EXPECT_EQ(atlas.GetStats().recycled_tiles - before_recycle.recycled_tiles,
+            14u);
+
+  // Push to hard limit and age 1 frame: even under hard-limit age >= 1
+  // degradation, tiles 0 and 1 remain protected while unpinned siblings still
+  // recycle safely.
+  for (GlyphID id = 30; id < 142; ++id) {
+    ASSERT_TRUE(Lookup(atlas, font, id).IsReady());
+  }
+  ASSERT_GE(atlas.CommittedGPUTextureBytes(), atlas.HardLimitBytes());
+  {
+    auto* canvas_b = surface_b->LockCanvas();
+    Flush(*canvas_b, *surface_b);
+  }
+  const auto hard_res = Lookup(atlas, font, 142);
+  ASSERT_TRUE(hard_res.IsReady());
+  EXPECT_EQ(atlas.CommittedGPUTextureBytes(), atlas.HardLimitBytes());
+  EXPECT_EQ(hard_res.region.index_in_group, 2u);
+
+  // Surface A's tiles 0 and 1 remain exact cache hits with zero re-rasterize.
+  EXPECT_EQ(Lookup(atlas, font, 0).region.index_in_group, 0u);
+  EXPECT_EQ(Lookup(atlas, font, 1).region.index_in_group, 1u);
+  EXPECT_EQ(face->state->image_requests[0], 1u);
+  EXPECT_EQ(face->state->image_requests[1], 1u);
+
+  // Combined PinTile + PinGroup on one arena must keep GroupPinCount == 1 and
+  // unwind cleanly on reset.
+  {
+    ArenaAllocator combined;
+    ASSERT_TRUE(atlas.PinTile(0, combined));
+    ASSERT_TRUE(atlas.PinGroup(0, combined));
+    EXPECT_EQ(atlas.GroupPinCount(0), 2u);
+    EXPECT_EQ(atlas.TilePinCount(0), 3u);
+    EXPECT_EQ(atlas.TilePinCount(2), 1u);
+  }
+  EXPECT_EQ(atlas.GroupPinCount(0), 1u);
+  EXPECT_EQ(atlas.TilePinCount(0), 1u);
+  EXPECT_EQ(atlas.TilePinCount(2), 0u);
+
+  Flush(*pending_a, *surface_a);
+  EXPECT_EQ(atlas.GroupPinCount(0), 0u);
+  EXPECT_EQ(atlas.TilePinCount(0), 0u);
+  EXPECT_EQ(atlas.TilePinCount(1), 0u);
+
+  // Arena outliving Atlas with an active PinTile must not UAF.
+  ArenaAllocator survivor;
+  {
+    Atlas temp(AtlasFormat::A8, nullptr, false);
+    ASSERT_TRUE(Lookup(temp, font, 0).IsReady());
+    ASSERT_TRUE(temp.PinTile(0, survivor));
+    EXPECT_EQ(temp.GroupPinCount(0), 1u);
+    EXPECT_EQ(temp.TilePinCount(0), 1u);
+  }
 }
 
 }  // namespace
