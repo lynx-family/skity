@@ -47,7 +47,7 @@ void AppendSDFGlyphRuns(const GlyphRunInput& input, const Paint& paint,
   std::vector<const GlyphData*> metrics(input.count);
   input.font.LoadGlyphMetrics(input.glyphs, input.count, metrics.data(), paint);
   Atlas& atlas = *context.atlas_manager.GetAtlas(AtlasFormat::A8);
-  AtlasGlyphBatchBuilder batches(atlas);
+  AtlasGlyphBatchBuilder batches(atlas, &context.arena);
   const float fixed_size = input.font.GetFixedSize();
   for (uint32_t index = 0; index < input.count; ++index) {
     if (metrics[index] == nullptr) {

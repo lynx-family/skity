@@ -125,6 +125,7 @@ add_executable(skity_unit_test
     recorder/display_list_region_test.cc
     recorder/display_list_rtree_test.cc
     text/atlas_glyph_test.cc
+    text/atlas_manager_test.cc
     text/blurred_glyph_test.cc
     text/glyph_image_test.cc
     text/glyph_fallback_test.cc
@@ -208,6 +209,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND SKITY_GL_BACKEND)
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND SKITY_MTL_BACKEND)
+  target_sources(skity_unit_test PRIVATE render/hw/atlas_correctness_mtl_test.mm)
+  set_source_files_properties(render/hw/atlas_correctness_mtl_test.mm
+      PROPERTIES COMPILE_FLAGS "-fobjc-arc")
   target_sources(skity_unit_test PRIVATE render/hw/transformed_text_test.mm)
   target_sources(skity_unit_test PRIVATE render/hw/drawable_text_test.mm)
   set_source_files_properties(render/hw/drawable_text_test.mm

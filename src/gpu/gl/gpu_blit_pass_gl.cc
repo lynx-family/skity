@@ -14,12 +14,21 @@
 
 namespace skity {
 
-void GPUBlitPassGL::UploadTextureData(std::shared_ptr<GPUTexture> texture,
+bool GPUBlitPassGL::UploadTextureData(std::shared_ptr<GPUTexture> texture,
                                       uint32_t offset_x, uint32_t offset_y,
                                       uint32_t width, uint32_t height,
                                       void* data) {
-  auto gl_texture = static_cast<GPUTextureGL*>(texture.get());
+  if (!IsValidTextureUpload(texture.get(), offset_x, offset_y, width, height,
+                            data)) {
+    return false;
+  }
+  auto* gl_texture = GPUTextureGL::Cast(texture.get());
+  if (!gl_texture || gl_texture->GetGLTextureID() == 0 ||
+      !GLInterface::GlobalInterface()) {
+    return false;
+  }
   gl_texture->UploadData(offset_x, offset_y, width, height, data);
+  return true;
 }
 
 void GPUBlitPassGL::UploadBufferData(GPUBuffer* buffer, void* data,

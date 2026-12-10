@@ -5,7 +5,6 @@
 #include "src/render/text/atlas/atlas_texture.hpp"
 
 #include "src/gpu/gpu_device.hpp"
-#include "src/logging.hpp"
 
 namespace skity {
 
@@ -17,29 +16,31 @@ AtlasTexture::AtlasTexture(uint32_t width, uint32_t height, AtlasFormat format,
 
 AtlasTexture::~AtlasTexture() = default;
 
-void AtlasTexture::UploadAtlas(uint32_t x, uint32_t y, uint32_t width,
+bool AtlasTexture::UploadAtlas(uint32_t x, uint32_t y, uint32_t width,
                                uint32_t height, uint8_t* data) {
-  if (valid_texture_) {
-    auto cmd_buffer = gpu_device_->CreateCommandBuffer();
-    if (cmd_buffer == nullptr) {
-      LOGE("Failed to upload atlas: no GPU command buffer available");
-      return;
+  if (!valid_texture_) {
+    InitTexture();
+    if (!valid_texture_) {
+      return false;
     }
-    cmd_buffer->SetLabel("AtlasTexture Upload CommandBuffer");
-    auto blit_pass = cmd_buffer->BeginBlitPass();
-    blit_pass->UploadTextureData(texture_, x, y, width, height, data);
-    blit_pass->End();
-    cmd_buffer->Submit();
   }
+  auto cmd_buffer = gpu_device_->CreateCommandBuffer();
+  if (!cmd_buffer) {
+    return false;
+  }
+  cmd_buffer->SetLabel("AtlasTexture Upload CommandBuffer");
+  auto blit_pass = cmd_buffer->BeginBlitPass();
+  if (!blit_pass) {
+    return false;
+  }
+  const bool copied =
+      blit_pass->UploadTextureData(texture_, x, y, width, height, data);
+  blit_pass->End();
+  return copied && cmd_buffer->Submit();
 }
 
 std::shared_ptr<GPUTexture> AtlasTexture::GetTexture() const {
   return texture_;
-}
-
-std::shared_ptr<GPUSampler> AtlasTexture::GetSampler(
-    const GPUSamplerDescriptor& descriptor) const {
-  return gpu_device_->CreateSampler(descriptor);
 }
 
 void AtlasTexture::InitTexture() {
@@ -58,8 +59,8 @@ void AtlasTexture::InitTexture() {
       static_cast<GPUTextureUsageMask>(GPUTextureUsage::kTextureBinding) |
       static_cast<GPUTextureUsageMask>(GPUTextureUsage::kCopyDst);
   descriptor.storage_mode = GPUTextureStorageMode::kPrivate;
-  texture_ = gpu_device_->CreateTexture(descriptor);
-  valid_texture_ = true;
+  texture_ = gpu_device_ ? gpu_device_->CreateTexture(descriptor) : nullptr;
+  valid_texture_ = (texture_ != nullptr);
 }
 
 AtlasTextureArray::AtlasTextureArray(uint32_t width, uint32_t height,
@@ -85,37 +86,21 @@ AtlasTextureArray::GetTextures() const {
   return textures;
 }
 
-std::array<std::shared_ptr<GPUSampler>, AtlasConfig::MAX_NUM_TEXTURE_PER_ATLAS>
-AtlasTextureArray::GetSamplers(const GPUSamplerDescriptor& descriptor) const {
-  std::array<std::shared_ptr<GPUSampler>,
-             AtlasConfig::MAX_NUM_TEXTURE_PER_ATLAS>
-      samplers;
-  for (size_t index = 0; index < AtlasConfig::MAX_NUM_TEXTURE_PER_ATLAS;
-       index++) {
-    if (texture_array_[index]) {
-      samplers[index] = texture_array_[index]->GetSampler(descriptor);
-    }
-  }
-  return samplers;
-}
-
-std::shared_ptr<GPUSampler> AtlasTextureArray::GetSampler(
-    const GPUSamplerDescriptor& descriptor) const {
-  // one sampler for all textures in the same group
-  return texture_array_[0]->GetSampler(descriptor);
-}
-
-void AtlasTextureArray::UploadAtlas(uint32_t index, uint32_t x, uint32_t y,
+bool AtlasTextureArray::UploadAtlas(uint32_t index, uint32_t x, uint32_t y,
                                     uint32_t width, uint32_t height,
                                     uint8_t* data) {
   if (index >= AtlasConfig::MAX_NUM_TEXTURE_PER_ATLAS) {
-    return;
+    return false;
   }
   if (!texture_array_[index]) {
-    texture_array_[index] =
+    auto texture =
         std::make_unique<AtlasTexture>(width_, height_, format_, gpu_device_);
+    if (!texture->GetTexture()) {
+      return false;
+    }
+    texture_array_[index] = std::move(texture);
   }
-  texture_array_[index]->UploadAtlas(x, y, width, height, data);
+  return texture_array_[index]->UploadAtlas(x, y, width, height, data);
 }
 
 }  // namespace skity

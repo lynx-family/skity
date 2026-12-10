@@ -5,30 +5,49 @@
 #ifndef SRC_RENDER_TEXT_ATLAS_ATLAS_MANAGER_HPP
 #define SRC_RENDER_TEXT_ATLAS_ATLAS_MANAGER_HPP
 
+#include <array>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <skity/graphic/paint.hpp>
 #include <skity/text/font.hpp>
-#include <skity/text/typeface.hpp>
+#include <unordered_map>
 #include <vector>
 
 #include "src/gpu/gpu_sampler.hpp"
-#include "src/gpu/gpu_texture.hpp"
 #include "src/render/text/atlas/atlas_bitmap.hpp"
-#include "src/render/text/atlas/atlas_glyph.hpp"
 #include "src/render/text/atlas/atlas_texture.hpp"
 
 namespace skity {
 
+class ArenaAllocator;
 class GPUContextImpl;
+struct AtlasPinState;
+
+struct AtlasStats {
+  uint64_t glyph_hits = 0;
+  uint64_t glyph_misses = 0;
+  uint64_t no_image_or_too_large = 0;
+  size_t live_bitmap_count = 0;
+  size_t live_group_count = 0;
+  size_t committed_gpu_bytes = 0;
+  size_t allocated_gpu_bytes = 0;
+  size_t cpu_backing_bytes = 0;
+  uint64_t upload_calls = 0;
+  uint64_t upload_failures = 0;
+  uint64_t reclaimed_groups = 0;
+};
 
 class Atlas {
  public:
-  Atlas(AtlasFormat format, GPUDevice* gpu_device, bool enable_larger_atlas);
+  using ClockFn = std::function<uint64_t()>;
 
-  AtlasFormat GetFormat() { return format_; }
+  Atlas(AtlasFormat format, GPUDevice* gpu_device, bool enable_larger_atlas,
+        ClockFn clock = {});
 
-  const AtlasConfig& GetConfig() { return atlas_config_; }
+  AtlasFormat GetFormat() const { return format_; }
+  const AtlasConfig& GetConfig() const { return atlas_config_; }
 
   AtlasGlyphResult GetGlyphRegion(const Font& font,
                                   PackedGlyphID packed_glyph_id,
@@ -36,59 +55,107 @@ class Atlas {
                                   float context_scale, const Matrix& transform,
                                   Vec2 blur_radius = {});
 
-  // upload atlas from memory storage to gpu texture
-  void UploadAtlas(uint32_t group_index);
-
+  bool UploadAtlas(uint32_t group_index);
   Vec2 CalculateUV(uint32_t bitmap_index, uint32_t x, uint32_t y);
-
   std::array<std::shared_ptr<GPUTexture>,
              AtlasConfig::MAX_NUM_TEXTURE_PER_ATLAS>
-  GetGPUTexture(uint32_t index);
-
+  GetGPUTexture(uint32_t group_index) const;
+  std::shared_ptr<GPUSampler> GetGPUSampler(
+      uint32_t group_index,
+      GPUFilterMode filter_mode = GPUFilterMode::kNearest);
   std::array<std::shared_ptr<GPUSampler>,
              AtlasConfig::MAX_NUM_TEXTURE_PER_ATLAS>
-  GetGPUSamplers(uint32_t index,
+  GetGPUSamplers(uint32_t group_index,
                  GPUFilterMode filter_mode = GPUFilterMode::kNearest);
 
-  std::shared_ptr<GPUSampler> GetGPUSampler(
-      uint32_t index, GPUFilterMode filter_mode = GPUFilterMode::kNearest);
-
+  bool PinGroup(uint32_t group_index, ArenaAllocator& arena);
   void ClearExtraRes();
+  void PurgeIdleRes(uint64_t min_idle_frames = 1,
+                    bool allow_purge_last_group = false);
+
+  AtlasStats GetStats() const;
+  uint32_t GroupPinCount(uint32_t group_index) const;
+  size_t CommittedGPUTextureBytes() const { return stats_.committed_gpu_bytes; }
+  size_t SoftLimitBytes() const { return soft_limit_bytes_; }
+  size_t HardLimitBytes() const { return hard_limit_bytes_; }
 
  private:
-  // add one glyph to memory atlas
-  AtlasGlyphResult GenerateGlyphRegion(const Font& font, GlyphKey const& key,
-                                       const Paint& paint, bool load_sdf);
+  friend class AtlasManager;
+  static constexpr uint32_t kInvalidTileIndex =
+      std::numeric_limits<uint32_t>::max();
 
+  struct CachedGlyphRef {
+    uint32_t tile_index;
+    uint32_t entry_index;
+  };
+  struct Group {
+    Group(const AtlasConfig& config, AtlasFormat format, GPUDevice* device)
+        : textures(config.max_texture_size, config.max_texture_size, format,
+                   device) {}
+    AtlasTextureArray textures;
+    uint32_t tile_count = 0;
+    uint64_t last_used_frame = 0;
+    uint64_t last_used_ms = 0;
+  };
+  struct IdleGroup {
+    Atlas* atlas;
+    uint32_t index;
+    uint64_t idle_frames;
+    uint64_t idle_ms;
+
+    static bool OlderFirst(const IdleGroup& a, const IdleGroup& b);
+  };
+
+  AtlasGlyphResult GenerateGlyphRegion(const Font& font, const GlyphKey& key,
+                                       const Paint& paint, bool load_sdf);
   AtlasGlyphResult GenerateGlyphRegionInternal(
       const GlyphKey& key, const GlyphBitmapData& glyph_bitmap);
-
   AtlasGlyphResult GenerateBlurredGlyphRegion(const GlyphKey& key,
                                               const GlyphBitmapData& source);
+  AtlasGlyphResult MakeGlyphResult(uint32_t tile_index, GlyphRegion region,
+                                   float sdf_scale);
+  uint32_t NextTileIndex() const;
+  void CollectIdleGroups(std::vector<IdleGroup>& candidates, uint64_t now,
+                         uint64_t min_frames, std::optional<uint64_t> min_ms);
+  void ReclaimAtFrameEnd(uint64_t now);
+  void ReleaseGroup(uint32_t group_index);
 
   AtlasFormat format_;
   GPUDevice* gpu_device_;
   const AtlasConfig atlas_config_;
-
-  uint32_t bytes_per_pixel_;
+  const uint32_t bytes_per_pixel_;
+  const size_t single_texture_bytes_;
+  const size_t soft_limit_bytes_;
+  const size_t hard_limit_bytes_;
+  ClockFn clock_;
+  uint64_t current_frame_ = 0;
+  AtlasStats stats_;
   std::vector<std::unique_ptr<AtlasBitmap>> atlas_bitmap_;
-  uint32_t current_bitmap_index_ = 0;
-  std::vector<std::unique_ptr<AtlasTextureArray>> atlas_texture_array_;
-  uint32_t least_used_index_ = 0;
+  std::vector<std::unique_ptr<Group>> groups_;
+  uint32_t current_bitmap_index_ = kInvalidTileIndex;
+  std::unordered_map<GlyphKey, CachedGlyphRef, GlyphKey::Hash, GlyphKey::Equal>
+      glyph_cache_;
+  std::array<std::shared_ptr<GPUSampler>, 2> samplers_{};
+  std::shared_ptr<AtlasPinState> pin_state_;
 };
 
 class AtlasManager {
  public:
-  AtlasManager(GPUDevice* gpu_device, GPUContextImpl* gpu_context);
-
+  AtlasManager(GPUDevice* gpu_device, GPUContextImpl* gpu_context,
+               Atlas::ClockFn clock = {});
   Atlas* GetAtlas(AtlasFormat format);
-
   void ClearExtraRes();
+  void PurgeIdleRes(uint64_t min_idle_frames = 1,
+                    bool allow_purge_last_group = false);
+  size_t SoftLimitBytes() const;
 
  private:
-  std::unique_ptr<Atlas> atlas_[2]{nullptr, nullptr};
+  void ReclaimOverCombinedLimit(const std::array<uint64_t, 2>& now);
+
+  std::unique_ptr<Atlas> atlas_[2];
   GPUDevice* gpu_device_;
   GPUContextImpl* gpu_context_;
+  Atlas::ClockFn clock_;
 };
 
 }  // namespace skity

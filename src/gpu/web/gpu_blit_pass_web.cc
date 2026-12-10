@@ -5,7 +5,9 @@
 #include "src/gpu/web/gpu_blit_pass_web.hpp"
 
 #include <cstring>
-#include <vector>
+#include <limits>
+#include <memory>
+#include <new>
 
 #include "src/gpu/web/gpu_buffer_web.hpp"
 #include "src/gpu/web/gpu_command_buffer_web.hpp"
@@ -28,25 +30,28 @@ GPUBlitPassWEB::~GPUBlitPassWEB() {
   wgpuQueueRelease(queue_);
 }
 
-void GPUBlitPassWEB::UploadTextureData(std::shared_ptr<GPUTexture> texture,
+bool GPUBlitPassWEB::UploadTextureData(std::shared_ptr<GPUTexture> texture,
                                        uint32_t offset_x, uint32_t offset_y,
                                        uint32_t width, uint32_t height,
                                        void* data) {
   auto texture_web = dynamic_cast<GPUTextureWEB*>(texture.get());
-  if (!texture_web) {
-    // check texture is valid
-    return;
+  if (!IsValidTextureUpload(texture.get(), offset_x, offset_y, width, height,
+                            data) ||
+      !texture_web || !texture_web->GetTexture() || !queue_ || !encoder_ ||
+      !command_buffer_) {
+    return false;
   }
-
-  uint32_t buffer_width = width;
-  if (buffer_width % 256 != 0) {
-    // webgpu require buffer width must be multiple of 256
-    buffer_width = (width + 255) & ~255;
+  const size_t row_bytes = size_t(width) * GetTextureFormatBytesPerPixel(
+                                               texture->GetDescriptor().format);
+  // CopyBufferToTexture requires a 256-byte row pitch.
+  if (row_bytes > std::numeric_limits<uint32_t>::max() - 255u) {
+    return false;
   }
-
-  auto bytes_per_pixel =
-      GetTextureFormatBytesPerPixel(texture->GetDescriptor().format);
-  auto size = buffer_width * height * bytes_per_pixel;
+  const uint32_t pitch = (static_cast<uint32_t>(row_bytes) + 255u) & ~255u;
+  if (pitch > std::numeric_limits<size_t>::max() / height) {
+    return false;
+  }
+  const size_t size = size_t(pitch) * height;
 
   // Build the (possibly padded) staging data in linear memory and upload it
   // with a queue write.
@@ -56,20 +61,17 @@ void GPUBlitPassWEB::UploadTextureData(std::shared_ptr<GPUTexture> texture,
   // bounds in emwgpuBufferGetMappedRange (HEAPU8.fill(0, data, byteLength)
   // treats the length as an absolute end address), which corrupts the wasm
   // heap whenever the mapping is larger than the allocated address.
-  std::vector<uint8_t> staging(size, 0);
-
-  if (buffer_width != width) {
-    auto buffer_ptr = staging.data();
-    auto data_ptr = static_cast<const uint8_t*>(data);
-
-    for (uint32_t y = 0; y < height; y++) {
-      std::memcpy(buffer_ptr, data_ptr, width * bytes_per_pixel);
-      buffer_ptr += buffer_width * bytes_per_pixel;
-      data_ptr += width * bytes_per_pixel;
+  std::unique_ptr<uint8_t[]> staging;
+  if (pitch != row_bytes) {
+    staging.reset(new (std::nothrow) uint8_t[size]());
+    if (!staging) {
+      return false;
     }
-
-  } else {
-    std::memcpy(staging.data(), data, size);
+    for (uint32_t y = 0; y < height; ++y) {
+      std::memcpy(staging.get() + size_t(y) * pitch,
+                  static_cast<const uint8_t*>(data) + y * row_bytes, row_bytes);
+    }
+    data = staging.get();
   }
 
   // create a stage buffer
@@ -83,16 +85,15 @@ void GPUBlitPassWEB::UploadTextureData(std::shared_ptr<GPUTexture> texture,
   WGPUBuffer stage_buffer = wgpuDeviceCreateBuffer(device_, &desc);
 
   if (!stage_buffer) {
-    // check stage buffer is valid
-    return;
+    return false;
   }
 
-  wgpuQueueWriteBuffer(queue_, stage_buffer, 0, staging.data(), size);
+  wgpuQueueWriteBuffer(queue_, stage_buffer, 0, data, size);
 
   WGPUTexelCopyBufferInfo src_info{};
   src_info.buffer = stage_buffer;
   src_info.layout.offset = 0;
-  src_info.layout.bytesPerRow = buffer_width * bytes_per_pixel;
+  src_info.layout.bytesPerRow = pitch;
   src_info.layout.rowsPerImage = height;
 
   WGPUTexelCopyTextureInfo dst_info{};
@@ -109,6 +110,7 @@ void GPUBlitPassWEB::UploadTextureData(std::shared_ptr<GPUTexture> texture,
                                         &copy_size);
 
   command_buffer_->RecordStageBuffer(stage_buffer);
+  return true;
 }
 
 void GPUBlitPassWEB::UploadBufferData(GPUBuffer* buffer, void* data,

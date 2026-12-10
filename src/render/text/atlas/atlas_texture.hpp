@@ -5,15 +5,10 @@
 #ifndef SRC_RENDER_TEXT_ATLAS_ATLAS_TEXTURE_HPP
 #define SRC_RENDER_TEXT_ATLAS_ATLAS_TEXTURE_HPP
 
+#include <array>
 #include <memory>
-#include <optional>
-#include <skity/graphic/paint.hpp>
-#include <skity/text/typeface.hpp>
-#include <vector>
 
-#include "src/gpu/gpu_sampler.hpp"
 #include "src/gpu/gpu_texture.hpp"
-#include "src/render/text/atlas/atlas_allocator.hpp"
 #include "src/render/text/atlas/atlas_glyph.hpp"
 
 namespace skity {
@@ -27,13 +22,10 @@ class AtlasTexture {
 
   ~AtlasTexture();
 
-  void UploadAtlas(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+  bool UploadAtlas(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
                    uint8_t* data);
 
   std::shared_ptr<GPUTexture> GetTexture() const;
-
-  std::shared_ptr<GPUSampler> GetSampler(
-      const GPUSamplerDescriptor& descriptor) const;
 
   uint32_t GetWidth() const { return width_; }
 
@@ -60,18 +52,11 @@ class AtlasTextureArray {
              AtlasConfig::MAX_NUM_TEXTURE_PER_ATLAS>
   GetTextures() const;
 
-  std::array<std::shared_ptr<GPUSampler>,
-             AtlasConfig::MAX_NUM_TEXTURE_PER_ATLAS>
-  GetSamplers(const GPUSamplerDescriptor& descriptor) const;
-
-  std::shared_ptr<GPUSampler> GetSampler(
-      const GPUSamplerDescriptor& descriptor) const;
-
   uint32_t GetWidth() const { return width_; }
 
   uint32_t GetHeight() const { return height_; }
 
-  void UploadAtlas(uint32_t index, uint32_t x, uint32_t y, uint32_t width,
+  bool UploadAtlas(uint32_t index, uint32_t x, uint32_t y, uint32_t width,
                    uint32_t height, uint8_t* data);
 
  private:

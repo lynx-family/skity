@@ -391,7 +391,7 @@ void AppendGlyphRuns(const GlyphRunInput& input, const Paint& paint,
     while (end < input.count && prepared[end].scale == scale) {
       ++end;
     }
-    AtlasGlyphBatchBuilder batches(atlas);
+    AtlasGlyphBatchBuilder batches(atlas, &context.arena);
     for (uint32_t index = begin; index < end; ++index) {
       const auto& region = prepared[index].region;
       batches.Append(

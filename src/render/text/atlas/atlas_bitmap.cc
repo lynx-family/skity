@@ -18,33 +18,27 @@ AtlasBitmap::AtlasBitmap(uint32_t width, uint32_t height,
       height_(height),
       bytes_per_pixel_(bytes_per_pixel),
       allocator_(std::make_unique<AtlasAllocator>(width, height)) {
-  mem_data_ = reinterpret_cast<uint8_t*>(
-      std::malloc(width * height * bytes_per_pixel * sizeof(uint8_t)));
-  if (mem_data_) {
-    std::memset(mem_data_, 0,
-                width * height * bytes_per_pixel * sizeof(uint8_t));
+  if (height && bytes_per_pixel &&
+      width <= std::numeric_limits<size_t>::max() / bytes_per_pixel / height) {
+    mem_data_ = static_cast<uint8_t*>(
+        std::calloc(size_t(width) * height, bytes_per_pixel));
   }
 }
 
-AtlasBitmap::~AtlasBitmap() {
-  if (mem_data_) {
-    std::free(mem_data_);
-  }
-}
+AtlasBitmap::~AtlasBitmap() { std::free(mem_data_); }
 
 GlyphRegion AtlasBitmap::GetGlyphRegion(const GlyphKey& key) {
-  auto it = glyph_regions_.find(key);
-  if (it != glyph_regions_.end()) {
-    return it->second;
+  for (const auto& entry : entries_) {
+    if (GlyphKey::Equal{}(entry.first, key)) {
+      return entry.second;
+    }
   }
   return {0, INVALID_LOC, 1.f};
 }
 
-AtlasGlyphResult AtlasBitmap::GenerateGlyphRegion(
-    GlyphKey const& key, const GlyphBitmapData& bitmap) {
-  if (!mem_data_) {
-    return {AtlasGlyphStatus::kInvalidImage};
-  }
+AtlasGlyphResult AtlasBitmap::ValidateImage(const GlyphBitmapData& bitmap,
+                                            uint32_t width, uint32_t height,
+                                            uint32_t bytes_per_pixel) {
   auto valid_dimension = [](float value) {
     return std::isfinite(value) && value >= 0.f && std::floor(value) == value &&
            static_cast<double>(value) <= std::numeric_limits<int32_t>::max();
@@ -75,18 +69,32 @@ AtlasGlyphResult AtlasBitmap::GenerateGlyphRegion(
   const uint32_t image_bpp = format == GlyphFormat::A8 ? 1 : 4;
   const size_t data_row_size = static_cast<size_t>(glyph_width) * image_bpp;
   const size_t source_row_size = bitmap.RowBytes();
-  if (!bitmap.buffer || image_bpp != bytes_per_pixel_ ||
+  if (!bitmap.buffer || image_bpp != bytes_per_pixel ||
       source_row_size < data_row_size ||
       source_row_size > std::numeric_limits<size_t>::max() / glyph_height) {
     return {AtlasGlyphStatus::kInvalidImage};
   }
-  if (width_ <= Atlas_Padding + 2 || height_ <= Atlas_Padding + 2 ||
-      glyph_width > width_ - Atlas_Padding - 2 ||
-      glyph_height > height_ - Atlas_Padding - 2) {
-    GlyphRegion rejected;
-    rejected.format = format;
-    return {AtlasGlyphStatus::kTooLarge, rejected, glyph_width, glyph_height};
+  const bool too_large = width <= Atlas_Padding + 2 ||
+                         height <= Atlas_Padding + 2 ||
+                         glyph_width > width - Atlas_Padding - 2 ||
+                         glyph_height > height - Atlas_Padding - 2;
+  GlyphRegion region;
+  region.format = format;
+  return {too_large ? AtlasGlyphStatus::kTooLarge : AtlasGlyphStatus::kReady,
+          region, glyph_width, glyph_height};
+}
+
+AtlasGlyphResult AtlasBitmap::GenerateGlyphRegion(
+    GlyphKey const& key, const GlyphBitmapData& bitmap) {
+  if (!IsValid()) {
+    return {AtlasGlyphStatus::kInvalidImage};
   }
+  auto image = ValidateImage(bitmap, width_, height_, bytes_per_pixel_);
+  if (!image.IsReady()) {
+    return image;
+  }
+  const auto glyph_width = image.width;
+  const auto glyph_height = image.height;
   glm::ivec4 region = allocator_->AllocateRegion(glyph_width + Atlas_Padding,
                                                  glyph_height + Atlas_Padding);
   if (region == INVALID_LOC) {
@@ -102,12 +110,14 @@ AtlasGlyphResult AtlasBitmap::GenerateGlyphRegion(
   region.y += Atlas_Padding / 2;
   region.z -= Atlas_Padding;
   region.w -= Atlas_Padding;
-  GlyphRegion glyph_region{0,     region, 1.f, bitmap.origin_x, bitmap.origin_y,
-                           format};
-  glyph_regions_.insert(std::make_pair(key, glyph_region));
+  GlyphRegion glyph_region{
+      0, region, 1.f, bitmap.origin_x, bitmap.origin_y, image.region.format};
+  entries_.emplace_back(key, glyph_region);
 
   // Copy bitmap to memory storage
   size_t self_row_size = static_cast<size_t>(this->width_) * bytes_per_pixel_;
+  const size_t data_row_size = size_t(glyph_width) * bytes_per_pixel_;
+  const size_t source_row_size = bitmap.RowBytes();
 
   for (uint32_t i = 0; i < glyph_height; i++) {
     uint8_t* src = bitmap.buffer + source_row_size * i;

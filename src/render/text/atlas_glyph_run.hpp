@@ -22,13 +22,15 @@ struct AtlasGlyphBatch {
   GlyphFormat format;
   std::vector<GlyphRect> quads;
   Rect bounds = Rect::MakeEmpty();
+  uint8_t used_texture_mask = 0;
 };
 
 // Only adjacent glyphs with compatible bindings may share a batch. A repeated
 // group later in the input starts a new batch, preserving compositing order.
 class AtlasGlyphBatchBuilder {
  public:
-  explicit AtlasGlyphBatchBuilder(Atlas& atlas) : atlas_(atlas) {}
+  explicit AtlasGlyphBatchBuilder(Atlas& atlas, ArenaAllocator* arena = nullptr)
+      : atlas_(atlas), arena_(arena) {}
 
   void Append(const GlyphRegion& region, GlyphFormat format,
               const Rect& bounds);
@@ -37,6 +39,7 @@ class AtlasGlyphBatchBuilder {
 
  private:
   Atlas& atlas_;
+  ArenaAllocator* arena_;
   std::vector<AtlasGlyphBatch> batches_;
 };
 

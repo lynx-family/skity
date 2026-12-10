@@ -9,6 +9,7 @@
 #include <optional>
 #include <skity/graphic/paint.hpp>
 #include <skity/text/typeface.hpp>
+#include <utility>
 #include <vector>
 
 #include "src/render/text/atlas/atlas_allocator.hpp"
@@ -31,19 +32,26 @@ class AtlasBitmap {
 
   std::optional<glm::ivec4> DirtyRect() const { return dirty_rect_; }
 
-  void SetAllDirty() { dirty_rect_ = {0, 0, width_, height_}; }
-
   void SetAllClean() { dirty_rect_ = std::nullopt; }
 
   uint8_t* MemData() const { return mem_data_; }
+  bool IsValid() const { return mem_data_ != nullptr; }
+
+  void Touch(uint64_t frame) { last_used_frame_ = frame; }
+  uint64_t LastUsedFrame() const { return last_used_frame_; }
+  const auto& Entries() const { return entries_; }
+
+  static AtlasGlyphResult ValidateImage(const GlyphBitmapData& bitmap,
+                                        uint32_t width, uint32_t height,
+                                        uint32_t bytes_per_pixel);
 
  private:
   uint32_t width_;
-  [[maybe_unused]] uint32_t height_;
+  uint32_t height_;
   uint32_t bytes_per_pixel_;
   std::unique_ptr<AtlasAllocator> allocator_;
-  std::unordered_map<GlyphKey, GlyphRegion, GlyphKey::Hash, GlyphKey::Equal>
-      glyph_regions_ = {};
+  std::vector<std::pair<GlyphKey, GlyphRegion>> entries_;
+  uint64_t last_used_frame_ = 0;
   uint8_t* mem_data_ = nullptr;
   std::optional<glm::ivec4> dirty_rect_ = std::nullopt;
 };

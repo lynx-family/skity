@@ -102,7 +102,7 @@ void AppendPreparedDirectGlyphRuns(const GlyphRunInput& input,
                                    const GlyphRunBuildContext& context,
                                    GlyphSubRunList& runs) {
   Atlas& atlas = *context.atlas_manager.GetAtlas(format);
-  AtlasGlyphBatchBuilder batches(atlas);
+  AtlasGlyphBatchBuilder batches(atlas, &context.arena);
   for (uint32_t index = 0; index < input.count; ++index) {
     const auto& glyph = glyphs[index];
     if (glyph.atlas.IsReady()) {

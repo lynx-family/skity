@@ -18,6 +18,19 @@
 
 namespace skity::test {
 
+struct FakeGPUState {
+  uint32_t upload_calls = 0;
+  uint32_t last_upload_x = 0;
+  uint32_t submit_calls = 0;
+  uint32_t texture_destroys = 0;
+  // One-based absolute copy number. Zero disables the fault.
+  uint32_t fail_upload_call = 0;
+  bool fail_submit = false;
+  bool fail_command_buffer = false;
+  bool fail_blit_pass = false;
+  bool fail_sampler = false;
+};
+
 class FakeSampler : public GPUSampler {
  public:
   explicit FakeSampler(const GPUSamplerDescriptor& desc) : GPUSampler(desc) {}
@@ -27,10 +40,15 @@ class FakeSampler : public GPUSampler {
 
 class FakeGPUTexture : public GPUTexture {
  public:
-  explicit FakeGPUTexture(const GPUTextureDescriptor& desc)
-      : GPUTexture(desc) {}
+  explicit FakeGPUTexture(const GPUTextureDescriptor& desc,
+                          std::shared_ptr<FakeGPUState> state = {})
+      : GPUTexture(desc), state_(std::move(state)) {}
 
-  ~FakeGPUTexture() override = default;
+  ~FakeGPUTexture() override {
+    if (state_) {
+      ++state_->texture_destroys;
+    }
+  }
 
   size_t GetBytes() const override {
     return desc_.width * desc_.height *
@@ -38,6 +56,9 @@ class FakeGPUTexture : public GPUTexture {
   }
 
   void UploadData(uint32_t, uint32_t, uint32_t, uint32_t, void*) override {}
+
+ private:
+  std::shared_ptr<FakeGPUState> state_;
 };
 
 class FakeRenderPass : public GPURenderPass {
@@ -69,6 +90,7 @@ class FakeGPUDevice : public GPUDevice {
   using GPUDevice::InitCaps;
 
   FakeGPUDevice();
+  FakeGPUState& GetState() { return *state_; }
 
   std::unique_ptr<GPUBuffer> CreateBuffer(
       const GPUBufferDescriptor& desc) override;
@@ -151,6 +173,7 @@ class FakeGPUDevice : public GPUDevice {
 
  private:
   class FakeCommandBuffer;
+  std::shared_ptr<FakeGPUState> state_ = std::make_shared<FakeGPUState>();
 
   uint32_t shader_function_count_ = 0;
   uint32_t render_pipeline_count_ = 0;
