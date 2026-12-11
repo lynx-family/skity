@@ -7,6 +7,7 @@
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <memory>
+#include <skity/graphic/sampling_options.hpp>
 #include <string>
 #include <utility>
 #include <vector>
@@ -25,6 +26,7 @@ struct HWFilterOutput {
   std::shared_ptr<GPUTexture> texture;
   Rect layer_bounds;
   Matrix matrix = Matrix{};
+  FilterMode restore_filter = FilterMode::kNearest;
 };
 
 struct HWFilterContext {

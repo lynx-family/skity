@@ -375,7 +375,7 @@ Rect HWLayer::CalculateLayerSpaceBounds(const Rect& local_rect,
 
 std::shared_ptr<Shader> HWLayer::CreateDrawLayerShader(
     GPUContext* gpu_context, std::shared_ptr<GPUTexture> gpu_texture,
-    const Rect& bounds) const {
+    const Rect& bounds, const SamplingOptions& sampling) const {
   (void)gpu_context;
   if (!gpu_texture) {
     LOGE(
@@ -387,11 +387,12 @@ std::shared_ptr<Shader> HWLayer::CreateDrawLayerShader(
       gpu_texture, AlphaType::kPremul_AlphaType);
 
   auto image = Image::MakeHWImage(texture, GetColorSpace());
-  return CreateDrawLayerShader(image, bounds);
+  return CreateDrawLayerShader(image, bounds, sampling);
 }
 
 std::shared_ptr<Shader> HWLayer::CreateDrawLayerShader(
-    std::shared_ptr<Image> image, const Rect& bounds) const {
+    std::shared_ptr<Image> image, const Rect& bounds,
+    const SamplingOptions& sampling) const {
   Matrix local_matrix;
   if (rt_origin_ == LayerRTOrigin::kBottomLeft) {
     local_matrix =
@@ -404,8 +405,8 @@ std::shared_ptr<Shader> HWLayer::CreateDrawLayerShader(
                                  bounds.Height() / image->Height());
   }
 
-  return Shader::MakeShader(image, SamplingOptions{}, TileMode::kDecal,
-                            TileMode::kDecal, local_matrix);
+  return Shader::MakeShader(image, sampling, TileMode::kDecal, TileMode::kDecal,
+                            local_matrix);
 }
 
 EmulatedLoadInfo HWLayer::CreateEmulatedLoadInfo() {

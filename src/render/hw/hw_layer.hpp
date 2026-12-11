@@ -147,10 +147,11 @@ class HWLayer : public HWDraw {
 
   std::shared_ptr<Shader> CreateDrawLayerShader(
       GPUContext* gpu_context, std::shared_ptr<GPUTexture> texture,
-      const Rect& bounds) const;
+      const Rect& bounds, const SamplingOptions& sampling = {}) const;
 
-  std::shared_ptr<Shader> CreateDrawLayerShader(std::shared_ptr<Image> image,
-                                                const Rect& bounds) const;
+  std::shared_ptr<Shader> CreateDrawLayerShader(
+      std::shared_ptr<Image> image, const Rect& bounds,
+      const SamplingOptions& sampling = {}) const;
 
   /**
    * Generates a draw call that emulates load action for an MSAA target by

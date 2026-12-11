@@ -42,15 +42,15 @@ int scale_blur_radius(float radius, float scalar) {
  *
  */
 float calculate_blur_scale(float sigma) {
-  static constexpr float kMaxBlurSigma = 16.f;
+  static constexpr float kMaxBlurSigma = 8.f;
   if (sigma <= kMaxBlurSigma) {
     return 1.0;
   }
   float raw_result = kMaxBlurSigma / sigma;
   // Round to the nearest 1/(2^n) to get the best quality down scaling.
   float exponent = round(log2f(raw_result));
-  // Don't scale down below 1/16th to preserve signal.
-  exponent = std::max(-4.0f, exponent);
+  // Above the threshold, keep the scale between 1/16 and 1/2.
+  exponent = std::clamp(exponent, -4.f, -1.f);
   float rounded = powf(2.0f, exponent);
   float result = rounded;
   // Extend the range of the 1/8th downsample based on the effective kernel size

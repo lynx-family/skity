@@ -17,7 +17,8 @@ void HWSubLayer::SetContentBounds(const Rect& bounds) {
   AddRectClip(bounds, Matrix{});
 }
 
-HWDrawState HWSubLayer::OnPrepare(HWDrawContext* context) {
+HWDrawState HWSubLayer::PrepareLayer(HWDrawContext* context,
+                                     const SamplingOptions& sampling) {
   InitTexture(context->gpuContext, context->pool);
 
   // If either the color attachment or the layer back texture cannot be created
@@ -42,8 +43,9 @@ HWDrawState HWSubLayer::OnPrepare(HWDrawContext* context) {
     paint.SetBlendMode(GetBlendPlan().blend_mode);
     paint.SetAlphaF(alpha_);
     paint.SetStyle(Paint::kFill_Style);
-    paint.SetShader(CreateDrawLayerShader(
-        context->gpuContext, layer_back_draw_texture_, texture_bounds));
+    paint.SetShader(CreateDrawLayerShader(context->gpuContext,
+                                          layer_back_draw_texture_,
+                                          texture_bounds, sampling));
 
     layer_back_draw_ = context->arena_allocator->Make<HWDynamicPathDraw>(
         GetTransform(), std::move(path), std::move(paint), false, false);

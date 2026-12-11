@@ -61,7 +61,12 @@ class HWSubLayer : public HWLayer {
     return color_texture_;
   }
 
-  HWDrawState OnPrepare(HWDrawContext* context) override;
+  HWDrawState OnPrepare(HWDrawContext* context) override {
+    return PrepareLayer(context, {});
+  }
+
+  HWDrawState PrepareLayer(HWDrawContext* context,
+                           const SamplingOptions& sampling);
 
   void OnGenerateCommand(HWDrawContext* context, HWDrawState state) override;
 

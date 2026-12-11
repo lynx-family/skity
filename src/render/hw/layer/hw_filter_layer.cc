@@ -41,8 +41,8 @@ HWDrawState HWFilterLayer::OnPrepare(HWDrawContext* context) {
   filter_result = filter_->Prepare(filter_context);
   filted_bounds_ = filter_result.layer_bounds;
   SetTextures(input_texture, filter_result.texture);
-  auto state = HWSubLayer::OnPrepare(context);
-  return state;
+  return PrepareLayer(context,
+                      {filter_result.restore_filter, MipmapMode::kNone});
 }
 
 void HWFilterLayer::OnGenerateCommand(HWDrawContext* context,

@@ -46,10 +46,9 @@ HWFilterOutput HWBlurFilter::Prepare(const HWFilterContext &context) {
                      child_output.layer_bounds.Right() + expand.x,
                      child_output.layer_bounds.Bottom() + expand.y);
 
-  return HWFilterOutput{
-      output_texture,
-      layer_bounds,
-  };
+  HWFilterOutput output{output_texture, layer_bounds};
+  output.restore_filter = child_output.restore_filter;
+  return output;
 }
 
 void HWBlurFilter::PrepareWGXCMD(
