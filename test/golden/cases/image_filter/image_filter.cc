@@ -10,6 +10,7 @@
 #include <skity/recorder/picture_recorder.hpp>
 
 #include "common/golden_test_check.hpp"
+#include "common/golden_test_env.hpp"
 
 constexpr const char* kGoldenTestDir = CASE_DIR;
 constexpr const char* kGoldenTestCoverageAADir = CASE_DIR "coverage_aa_images/";
@@ -59,6 +60,31 @@ TEST(ImageFilterGolden, BlurFilter_10_5) {
   auto dl = recorder.FinishRecording();
   EXPECT_TRUE(skity::testing::CompareGoldenTexture(dl.get(), 200, 200,
                                                    context.ToPathList()));
+}
+
+TEST(ImageFilterGolden, ColorFilterAfterDownsampledBlur) {
+  using namespace skity;
+  auto* env = skity::testing::GoldenTestEnv::GetInstance();
+  Paint paint;
+  paint.SetAntiAlias(true);
+  paint.SetImageFilter(ImageFilters::Blur(10, 5));
+  auto render = [&] {
+    auto texture = env->RenderToTexture(200, 200, [&](Canvas* canvas) {
+      canvas->DrawRect(Rect::MakeXYWH(50, 50, 100, 100), paint);
+    });
+    return texture ? texture->ReadPixels() : nullptr;
+  };
+
+  paint.SetColor(Color_RED);
+  auto plain = render();
+  paint.SetColor(Color_BLUE);
+  paint.SetColorFilter(ColorFilters::Blend(Color_RED, BlendMode::kSrcIn));
+  auto tinted = render();
+
+  ASSERT_TRUE(plain);
+  ASSERT_TRUE(tinted);
+  auto diff = skity::testing::ComparePixelsExact(plain, tinted);
+  EXPECT_TRUE(diff.passed) << diff.diff_pixel_count << " pixels differ";
 }
 
 TEST(ImageFilterGolden, BlurFilter_10_5_Perspective) {

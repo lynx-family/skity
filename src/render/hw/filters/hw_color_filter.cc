@@ -32,10 +32,9 @@ HWFilterOutput HWColorFilter::Prepare(const HWFilterContext &context) {
 
   AddCommand(cmd);
 
-  return HWFilterOutput{
-      output_texture,
-      child_output.layer_bounds,
-  };
+  HWFilterOutput output{output_texture, child_output.layer_bounds};
+  output.restore_filter = child_output.restore_filter;
+  return output;
 }
 
 void HWColorFilter::PrepareCMD(
