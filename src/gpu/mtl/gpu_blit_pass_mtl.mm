@@ -17,28 +17,31 @@ namespace skity {
 GPUBlitPassMTL::GPUBlitPassMTL(id<MTLDevice> mtl_device, id<MTLBlitCommandEncoder> blit_encoder)
     : mtl_device_(mtl_device), blit_encoder_(blit_encoder) {}
 
-void GPUBlitPassMTL::UploadTextureData(std::shared_ptr<GPUTexture> texture, uint32_t offset_x,
+bool GPUBlitPassMTL::UploadTextureData(std::shared_ptr<GPUTexture> texture, uint32_t offset_x,
                                        uint32_t offset_y, uint32_t width, uint32_t height,
                                        void* data) {
-  id<MTLBuffer> upload_buffer =
-      [mtl_device_ newBufferWithBytes:data
-                               length:width * height *
-                                      GetTextureFormatBytesPerPixel(texture->GetDescriptor().format)
-                              options:MTLResourceStorageModeShared];
-  if (!upload_buffer) return;
-
+  if (!blit_encoder_ ||
+      !IsValidTextureUpload(texture.get(), offset_x, offset_y, width, height, data)) {
+    return false;
+  }
   id<MTLTexture> mtl_texture = static_cast<GPUTextureMTL*>(texture.get())->GetMTLTexture();
-  [blit_encoder_
-           copyFromBuffer:upload_buffer
-             sourceOffset:0
-        sourceBytesPerRow:width * GetTextureFormatBytesPerPixel(texture->GetDescriptor().format)
-      sourceBytesPerImage:width * height *
-                          GetTextureFormatBytesPerPixel(texture->GetDescriptor().format)
-               sourceSize:MTLSizeMake(width, height, 1)
-                toTexture:mtl_texture
-         destinationSlice:0
-         destinationLevel:0
-        destinationOrigin:MTLOriginMake(offset_x, offset_y, 0)];
+  if (!mtl_texture) return false;
+  const size_t row_bytes =
+      size_t(width) * GetTextureFormatBytesPerPixel(texture->GetDescriptor().format);
+  id<MTLBuffer> upload_buffer = [mtl_device_ newBufferWithBytes:data
+                                                         length:row_bytes * height
+                                                        options:MTLResourceStorageModeShared];
+  if (!upload_buffer) return false;
+  [blit_encoder_ copyFromBuffer:upload_buffer
+                   sourceOffset:0
+              sourceBytesPerRow:row_bytes
+            sourceBytesPerImage:row_bytes * height
+                     sourceSize:MTLSizeMake(width, height, 1)
+                      toTexture:mtl_texture
+               destinationSlice:0
+               destinationLevel:0
+              destinationOrigin:MTLOriginMake(offset_x, offset_y, 0)];
+  return true;
 }
 
 void GPUBlitPassMTL::UploadBufferData(GPUBuffer* buffer, void* data, size_t size) {

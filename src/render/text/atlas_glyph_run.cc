@@ -20,8 +20,19 @@ void AtlasGlyphBatchBuilder::Append(const GlyphRegion& region,
   const uint32_t group_size = atlas_.GetConfig().max_num_bitmap_per_atlas;
   const uint32_t group_index = region.index_in_group / group_size;
   const uint32_t bitmap_index = region.index_in_group % group_size;
-  if (batches_.empty() || batches_.back().group_index != group_index ||
-      batches_.back().format != format) {
+  const bool same_group =
+      !batches_.empty() && batches_.back().group_index == group_index;
+  if (arena_) {
+    const uint64_t tile_bit = uint64_t{1} << bitmap_index;
+    if (!same_group || (last_batch_pinned_tiles_ & tile_bit) == 0) {
+      if (!atlas_.PinTile(region.index_in_group, *arena_)) {
+        return;
+      }
+      last_batch_pinned_tiles_ =
+          same_group ? (last_batch_pinned_tiles_ | tile_bit) : tile_bit;
+    }
+  }
+  if (!same_group || batches_.back().format != format) {
     batches_.push_back({group_index, format, {}});
   }
 
@@ -30,6 +41,8 @@ void AtlasGlyphBatchBuilder::Append(const GlyphRegion& region,
   const Vec2 uv_rb = atlas_.CalculateUV(
       bitmap_index, region.loc.x + region.loc.z, region.loc.y + region.loc.w);
   auto& batch = batches_.back();
+  batch.used_texture_mask |=
+      1u << (bitmap_index / atlas_.GetConfig().max_num_bitmap_per_texture);
   batch.quads.emplace_back(
       Vec4{bounds.Left(), bounds.Top(), bounds.Right(), bounds.Bottom()}, uv_lt,
       uv_rb);
@@ -52,15 +65,28 @@ void AtlasGlyphRun::Record(const GlyphDrawContext& context,
     return;
   }
 
+  if (!atlas_.UploadAtlas(batch_.group_index)) {
+    return;
+  }
+  auto textures = atlas_.GetGPUTexture(batch_.group_index);
+  if (!textures[0]) {
+    return;
+  }
+  for (size_t i = 0; i < textures.size(); ++i) {
+    if ((batch_.used_texture_mask & (1u << i)) && !textures[i]) {
+      return;
+    }
+  }
+  auto sampler = atlas_.GetGPUSampler(batch_.group_index, params->filter);
+  if (!sampler) {
+    return;
+  }
+
   ArrayList<GlyphRect, 16> quads;
   quads.SetArenaAllocator(&context.arena);
   for (const auto& quad : batch_.quads) {
     quads.push_back(quad);
   }
-
-  atlas_.UploadAtlas(batch_.group_index);
-  auto textures = atlas_.GetGPUTexture(batch_.group_index);
-  auto sampler = atlas_.GetGPUSampler(batch_.group_index, params->filter);
 
   Paint draw_paint = paint_;
   if (effect_ != TextAtlasEffect::kSDFCoverage) {

@@ -5,6 +5,7 @@
 #ifndef SRC_RENDER_TEXT_ATLAS_GLYPH_RUN_HPP
 #define SRC_RENDER_TEXT_ATLAS_GLYPH_RUN_HPP
 
+#include <cstdint>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -22,22 +23,29 @@ struct AtlasGlyphBatch {
   GlyphFormat format;
   std::vector<GlyphRect> quads;
   Rect bounds = Rect::MakeEmpty();
+  uint8_t used_texture_mask = 0;
 };
 
 // Only adjacent glyphs with compatible bindings may share a batch. A repeated
 // group later in the input starts a new batch, preserving compositing order.
 class AtlasGlyphBatchBuilder {
  public:
-  explicit AtlasGlyphBatchBuilder(Atlas& atlas) : atlas_(atlas) {}
+  explicit AtlasGlyphBatchBuilder(Atlas& atlas, ArenaAllocator* arena = nullptr)
+      : atlas_(atlas), arena_(arena) {}
 
   void Append(const GlyphRegion& region, GlyphFormat format,
               const Rect& bounds);
 
-  std::vector<AtlasGlyphBatch> TakeBatches() { return std::move(batches_); }
+  std::vector<AtlasGlyphBatch> TakeBatches() {
+    last_batch_pinned_tiles_ = 0;
+    return std::move(batches_);
+  }
 
  private:
   Atlas& atlas_;
+  ArenaAllocator* arena_;
   std::vector<AtlasGlyphBatch> batches_;
+  uint64_t last_batch_pinned_tiles_ = 0;
 };
 
 // CPU quad mapping and GPU vertex mapping are separate: mapping a quad to an
