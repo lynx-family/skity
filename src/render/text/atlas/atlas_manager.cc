@@ -215,7 +215,7 @@ AtlasGlyphResult Atlas::GetGlyphRegion(const Font& font,
                                        const Paint& paint, bool load_sdf,
                                        float context_scale,
                                        const Matrix& transform,
-                                       Vec2 blur_radius) {
+                                       Vec2 blur_sigma) {
   float font_size = font.GetSize();
   float sdf_scale = 1.0f;
   // TODO(jingle) consider transform for sdf text
@@ -241,7 +241,7 @@ AtlasGlyphResult Atlas::GetGlyphRegion(const Font& font,
   if (load_sdf) {
     raster_paint.SetStyle(Paint::kFill_Style);
     raster_paint.SetColor(Color_TRANSPARENT);
-  } else if (blur_radius.x > 0.f) {
+  } else if (blur_sigma.x > 0.f || blur_sigma.y > 0.f) {
     // Use an opaque foreground for color layers. MakeTransformed drops it
     // from the descriptor for non-Windows monochrome fonts.
     raster_paint.SetColor(Color_WHITE);
@@ -264,7 +264,7 @@ AtlasGlyphResult Atlas::GetGlyphRegion(const Font& font,
   }
   GlyphKey key(
       load_sdf ? PackedGlyphID(packed_glyph_id.GetGlyphID()) : packed_glyph_id,
-      scaler_context_desc, blur_radius);
+      scaler_context_desc, blur_sigma);
 
   const auto hit = glyph_cache_.find(key);
   if (hit != glyph_cache_.end()) {
@@ -336,7 +336,7 @@ AtlasGlyphResult Atlas::GenerateGlyphRegion(const Font& font,
   }
   auto bitmap_info = glyph_image.Image();
 
-  if (key.blur_radius.x > 0.f) {
+  if (key.blur_sigma.x > 0.f || key.blur_sigma.y > 0.f) {
     return GenerateBlurredGlyphRegion(key, bitmap_info);
   }
   if (fill_paint.GetStyle() == Paint::kStroke_Style &&

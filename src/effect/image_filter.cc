@@ -87,8 +87,8 @@ DropShadowImageFilter::DropShadowImageFilter(
     : ImageFilterBase({input.get()}),
       dx_(dx),
       dy_(dy),
-      radius_x_(ConvertSigmaToRadius(sigma_x)),
-      radius_y_(ConvertSigmaToRadius(sigma_y)),
+      sigma_x_(sigma_x),
+      sigma_y_(sigma_y),
       color_(color),
       color_space_(std::move(color_space)),
       crop_rect_(crop_rect) {}
@@ -145,12 +145,11 @@ std::shared_ptr<ImageFilter> ImageFilters::LocalMatrix(
       if (local_matrix.OnlyScaleAndTranslate()) {
         BlurImageFilter* blur_image_filter =
             static_cast<BlurImageFilter*>(image_filter_base);
-        float radius_x = std::abs(local_matrix.GetScaleX()) *
-                         blur_image_filter->GetRadiusX();
-        float radius_y = std::abs(local_matrix.GetScaleY()) *
-                         blur_image_filter->GetRadiusY();
-        return ImageFilters::Blur(ConvertRadiusToSigma(radius_x),
-                                  ConvertRadiusToSigma(radius_y));
+        float sigma_x =
+            std::abs(local_matrix.GetScaleX()) * blur_image_filter->GetSigmaX();
+        float sigma_y =
+            std::abs(local_matrix.GetScaleY()) * blur_image_filter->GetSigmaY();
+        return ImageFilters::Blur(sigma_x, sigma_y);
       }
       return nullptr;
     }
@@ -162,14 +161,13 @@ std::shared_ptr<ImageFilter> ImageFilters::LocalMatrix(
         float scale_y = local_matrix.GetScaleY();
         float dx = scale_x * drop_shadow_image_filter->GetOffsetX();
         float dy = scale_y * drop_shadow_image_filter->GetOffsetY();
-        float radius_x =
-            std::abs(scale_x) * drop_shadow_image_filter->GetRadiusX();
-        float radius_y =
-            std::abs(scale_y) * drop_shadow_image_filter->GetRadiusY();
+        float sigma_x =
+            std::abs(scale_x) * drop_shadow_image_filter->GetSigmaX();
+        float sigma_y =
+            std::abs(scale_y) * drop_shadow_image_filter->GetSigmaY();
         return ImageFilters::DropShadow(
-            dx, dy, ConvertRadiusToSigma(radius_x),
-            ConvertRadiusToSigma(radius_y),
-            drop_shadow_image_filter->GetColor4f(), nullptr,
+            dx, dy, sigma_x, sigma_y, drop_shadow_image_filter->GetColor4f(),
+            nullptr,
             DropShadowOptions{drop_shadow_image_filter->GetColorSpace()});
       }
       return nullptr;
@@ -303,8 +301,9 @@ void ComposeImageFilter::OnFilter(Canvas* canvas, Bitmap& bitmap,
 void BlurImageFilter::OnFilter(Canvas* canvas, Bitmap& bitmap,
                                const Rect& filter_bounds,
                                const Paint& paint) const {
-  BlurBitmapToCanvas(canvas, bitmap, filter_bounds, paint, radius_x_,
-                     radius_y_);
+  BlurBitmapToCanvas(canvas, bitmap, filter_bounds, paint,
+                     ConvertSigmaToStackBlurRadius(sigma_x_),
+                     ConvertSigmaToStackBlurRadius(sigma_y_));
 }
 
 std::string_view BlurImageFilter::ProcName() const {
@@ -314,8 +313,8 @@ std::string_view BlurImageFilter::ProcName() const {
 void BlurImageFilter::FlattenToBuffer(WriteBuffer& buffer) const {
   ImageFilterBase::FlattenToBuffer(buffer);
 
-  buffer.WriteFloat(ConvertRadiusToSigma(radius_x_));
-  buffer.WriteFloat(ConvertRadiusToSigma(radius_y_));
+  buffer.WriteFloat(sigma_x_);
+  buffer.WriteFloat(sigma_y_);
 
   // pass default value
   buffer.WriteInt32(static_cast<int32_t>(TileMode::kDecal));
@@ -325,9 +324,9 @@ void DropShadowImageFilter::OnFilter(Canvas* canvas, Bitmap& bitmap,
                                      const Rect& filter_bounds,
                                      const Paint& paint) const {
   Bitmap filtered_bitmap(bitmap.Width(), bitmap.Height());
-  SWStackBlur(&bitmap, &filtered_bitmap,
-              std::round(std::max(radius_x_, radius_y_)))
-      .Blur();
+  const float radius =
+      ConvertSigmaToStackBlurRadius(std::max(sigma_x_, sigma_y_));
+  SWStackBlur(&bitmap, &filtered_bitmap, std::round(radius)).Blur();
 
   const auto& target = bitmap.GetPixmap()->GetColorSpace();
   filtered_bitmap.GetPixmap()->SetColorInfo(kUnpremul_AlphaType,
@@ -359,8 +358,7 @@ std::string_view DropShadowImageFilter::ProcName() const {
 }
 
 void DropShadowImageFilter::FlattenToBuffer(WriteBuffer& buffer) const {
-  BlurImageFilter blur(ConvertRadiusToSigma(radius_x_),
-                       ConvertRadiusToSigma(radius_y_));
+  BlurImageFilter blur(sigma_x_, sigma_y_);
 
   // The declared space rides the blend filter's own serialization: the
   // color is written as sRGB-converted extended-range floats there, so a

@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <skity/effect/mask_filter.hpp>
 #include <skity/effect/shader.hpp>
 #include <skity/graphic/image.hpp>
 #include <skity/io/pixmap.hpp>
@@ -25,6 +26,36 @@
 #include "test/ut/text/recording_glyph_draw_target.hpp"
 
 namespace skity::test {
+
+TEST(HWTextDrawTest, RepeatedScaledGlyphShadowUsesOnePass) {
+  auto face = Typeface::MakeFromFile(SKITY_FONT_DIR
+                                     "fonts/resources/Roboto-Regular.ttf");
+  ASSERT_TRUE(face);
+  const auto glyph = face->UnicharToGlyph('O');
+  ASSERT_NE(glyph, 0);
+  TextBlob blob({TextRun(Font(face, 18), {glyph, glyph}, {0, 0}, {0, 0})});
+  FakeGPUContext context;
+  ASSERT_TRUE(context.Init());
+  GPUSurfaceDescriptor desc{};
+  desc.width = desc.height = 256;
+  desc.content_scale = 2.f;
+  desc.sample_count = 1;
+  auto surface = context.CreateSurface(&desc);
+  ASSERT_TRUE(surface);
+  for (float radius : {4.f, 7.f}) {
+    Paint paint;
+    paint.SetMaskFilter(MaskFilter::MakeBlur(BlurStyle::kNormal, radius));
+    for (int frame = 0; frame < 2; ++frame) {
+      auto* canvas = surface->LockCanvas(true);
+      canvas->DrawTextBlob(&blob, 50, 50, paint);
+      canvas->Flush();
+      surface->Flush();
+    }
+    EXPECT_EQ(context.device()->last_render_pass_count(), 1u) << radius;
+    EXPECT_EQ(context.device()->last_instance_counts(),
+              (std::vector<uint32_t>{2u}));
+  }
+}
 
 TEST(HWTextDrawTest, GeometryBorrowsResources) {
   static_assert(

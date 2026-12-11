@@ -14,24 +14,24 @@ namespace skity {
 
 class HWBlurFilter : public HWFilter {
  public:
-  HWBlurFilter(float radius, Vec2 direction, std::shared_ptr<HWFilter> inputs,
-               float downsample_scale = 1.f)
+  HWBlurFilter(float sigma, Vec2 direction, std::shared_ptr<HWFilter> inputs)
       : HWFilter({inputs}, "HWBlurFilter"),
-        radius_(radius),
-        direction_(direction),
-        downsample_scale_(downsample_scale) {}
+        sigma_(sigma),
+        direction_(direction) {}
 
-  float radius_;
+  float sigma_;
   Vec2 direction_;
-  float downsample_scale_;
 
-  HWFilterOutput Prepare(const HWFilterContext &context) override;
+  static float SigmaForTexture(float sigma, uint32_t texels, float layer_length,
+                               uint32_t max_texture_size);
+
+  HWFilterOutput Prepare(const HWFilterContext& context) override;
 
  private:
-  void PrepareWGXCMD(Command *cmd, HWDrawContext *context,
-                     const std::shared_ptr<GPUTexture> &texture,
-                     const std::shared_ptr<GPUTexture> &output_texture,
-                     const Vec2 &dir, float radius, Vec2 uv_scale,
+  void PrepareWGXCMD(Command* cmd, HWDrawContext* context,
+                     const std::shared_ptr<GPUTexture>& texture,
+                     const std::shared_ptr<GPUTexture>& output_texture,
+                     const Vec2& dir, float sigma, Vec2 uv_scale,
                      Vec2 uv_offset);
 };
 

@@ -55,7 +55,7 @@ class Atlas {
                                   PackedGlyphID packed_glyph_id,
                                   const Paint& paint, bool load_sdf,
                                   float context_scale, const Matrix& transform,
-                                  Vec2 blur_radius = {});
+                                  Vec2 blur_sigma = {});
 
   bool UploadAtlas(uint32_t group_index);
   Vec2 CalculateUV(uint32_t bitmap_index, uint32_t x, uint32_t y);

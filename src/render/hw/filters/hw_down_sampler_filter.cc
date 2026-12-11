@@ -4,46 +4,104 @@
 
 #include "src/render/hw/filters/hw_down_sampler_filter.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 
+#include "src/effect/image_filter_base.hpp"
 #include "src/render/hw/draw/fragment/wgsl_image_filter.hpp"
 #include "src/render/hw/draw/geometry/wgsl_filter_geometry.hpp"
 #include "src/render/hw/draw/step/color_step.hpp"
+#include "src/render/hw/filters/hw_blur_filter.hpp"
 
 namespace skity {
 
+/** This value was adapted from Skia, see:
+ * https://github.com/google/skia/blob/d29cc3fe182f6e8a8539004a6a4ee8251677a6fd/src/gpu/ganesh/GrBlurUtils.cpp#L2561-L2576
+ * https://github.com/google/skia/blob/d29cc3fe182f6e8a8539004a6a4ee8251677a6fd/src/gpu/BlurUtils.h#L57
+ *
+ * With 3-sigma support and bilinear tap merging (R + 1 samples per pixel),
+ * capping the blur-pass sigma at 8.f keeps the 1D sample count <= 25 while
+ * keeping downsampled effective sigma in (4.f, 8.f] down to the 1/16th floor.
+ */
+float CalculateBlurDownsampleScale(double sigma) {
+  static constexpr float kMaxBlurSigma = 8.f;
+  if (sigma <= kMaxBlurSigma) {
+    return 1.0f;
+  }
+  const double raw_result = kMaxBlurSigma / sigma;
+  // Step down by powers of two so the effective blur sigma stays <= 8.f down
+  // to the 1/16th scale floor.
+  const double exponent = std::max(-4.0, std::floor(std::log2(raw_result)));
+  return std::pow(2.0f, static_cast<float>(exponent));
+}
+
 HWDownSamplerFilter::HWDownSamplerFilter(std::shared_ptr<HWFilter> input,
-                                         float scale)
-    : HWFilter({input}, "HWDownSamplerFilter"), scale_(scale) {}
+                                         Vec2 sigma, float min_scale)
+    : HWFilter({std::move(input)}, "HWDownSamplerFilter"),
+      sigma_(sigma),
+      min_scale_(min_scale) {}
 
-HWFilterOutput HWDownSamplerFilter::Prepare(const HWFilterContext &context) {
+HWFilterOutput HWDownSamplerFilter::Prepare(const HWFilterContext& context) {
   auto draw_context = context.draw_context;
-
   auto child_output = GetChildOutput(0, context);
-
-  Vec2 input_texture_size = Vec2{child_output.texture->GetDescriptor().width,
-                                 child_output.texture->GetDescriptor().height};
   std::shared_ptr<GPUTexture> input_texture = child_output.texture;
-
-  auto output_texture_size = input_texture_size * scale_;
-
-  uint32_t width = glm::ceil(std::abs(output_texture_size.x));
-  uint32_t height = glm::ceil(std::abs(output_texture_size.y));
-
-  if (width == 0 || height == 0) {
-    // skip downsampler filter if output size is zero
+  if (!input_texture) {
     return child_output;
   }
 
+  const uint32_t cur_w = input_texture->GetDescriptor().width;
+  const uint32_t cur_h = input_texture->GetDescriptor().height;
+  if (cur_w == 0 || cur_h == 0) {
+    return child_output;
+  }
+
+  const uint32_t limit = context.device->GetMaxTextureSize();
+  auto next_length = [limit, min_scale = min_scale_](float sigma,
+                                                     uint32_t texels,
+                                                     float layer_length) {
+    if (!(layer_length > 0.f)) {
+      return texels;
+    }
+    const double scale = std::max<double>(
+        CalculateBlurDownsampleScale(static_cast<double>(sigma) * texels /
+                                     layer_length),
+        min_scale);
+    if (scale >= 1.0) {
+      return texels;
+    }
+    const auto target = static_cast<uint32_t>(std::ceil(texels * scale));
+    if (target >= texels) {
+      return texels;
+    }
+    // Keep the original resolution if the following blur would be skipped.
+    if (HWBlurFilter::SigmaForTexture(sigma, target, layer_length, limit) <=
+        0.f) {
+      return texels;
+    }
+    return std::max(target, (texels + 1u) / 2u);
+  };
+
+  const uint32_t next_w =
+      next_length(sigma_.x, cur_w, child_output.layer_bounds.Width());
+  const uint32_t next_h =
+      next_length(sigma_.y, cur_h, child_output.layer_bounds.Height());
+  if (next_w >= cur_w && next_h >= cur_h) {
+    return child_output;
+  }
+
+  const Vec2 output_size{static_cast<float>(next_w),
+                         static_cast<float>(next_h)};
   auto output_texture = CreateOutputTexture(
-      input_texture->GetDescriptor().format, output_texture_size, context);
+      input_texture->GetDescriptor().format, output_size, context);
+  if (!output_texture) {
+    return child_output;
+  }
 
   SetOutputTexture(output_texture);
 
-  auto cmd = context.draw_context->arena_allocator->Make<Command>();
-
-  PrepareCMDWGX(draw_context, cmd, input_texture, output_texture_size);
-
+  auto cmd = draw_context->arena_allocator->Make<Command>();
+  PrepareCMDWGX(draw_context, cmd, input_texture, output_size);
   AddCommand(cmd);
 
   HWFilterOutput output{output_texture, child_output.layer_bounds};
@@ -52,8 +110,8 @@ HWFilterOutput HWDownSamplerFilter::Prepare(const HWFilterContext &context) {
 }
 
 void HWDownSamplerFilter::PrepareCMDWGX(
-    HWDrawContext *context, Command *cmd,
-    const std::shared_ptr<GPUTexture> &input_texture, const Vec2 &output_size) {
+    HWDrawContext* context, Command* cmd,
+    const std::shared_ptr<GPUTexture>& input_texture, const Vec2& output_size) {
   auto geometry =
       context->arena_allocator->Make<WGSLFilterGeometry>(1.0f, 1.0f);
   auto fragment =
