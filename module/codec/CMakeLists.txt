@@ -129,6 +129,16 @@ set(SKITY_LIBJPEG_ARGS
   -DCMAKE_MESSAGE_LOG_LEVEL=ERROR
 )
 
+# libjpeg-turbo defaults to the static CRT (WITH_CRT_DLL=0), which linked a
+# /MT jpeg-static.lib into the /MD skity-codec.dll - two run-times in one
+# binary (LNK4098). Make it follow the outer runtime library: CMake's default
+# and any "...DLL" value select the DLL runtime, an explicitly static outer
+# setting keeps libjpeg static as well. MSVC only; the option is MSVC-only in
+# libjpeg-turbo too.
+if(MSVC AND ((NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY) OR (CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "DLL")))
+  list(APPEND SKITY_LIBJPEG_ARGS -DWITH_CRT_DLL=1)
+endif()
+
 if (ANDROID)
   list(APPEND SKITY_LIBJPEG_ARGS
     -DANDROID_ABI=${ANDROID_ABI}
