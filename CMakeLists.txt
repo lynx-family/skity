@@ -109,6 +109,7 @@ else()
 endif()
 
 # public header include
+target_compile_definitions(skity PRIVATE SKITY_IMPLEMENTATION=1)
 target_include_directories(skity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(skity PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 set_property(TARGET skity PROPERTY CXX_STANDARD 17)

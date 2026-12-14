@@ -489,7 +489,7 @@ SKITY_API Matrix operator*(const Matrix& a, const Matrix& b) {
   return FromGLM(ToGLM(a) * ToGLM(b));
 }
 
-Vec4 operator*(const Matrix& m, const Vec4& v) {
+SKITY_API Vec4 operator*(const Matrix& m, const Vec4& v) {
   glm::vec4 r = ToGLM(m) * ToGLM(v);
   return Vec4{r.x, r.y, r.z, r.w};
 }

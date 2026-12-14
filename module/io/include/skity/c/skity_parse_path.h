@@ -13,6 +13,22 @@
 extern "C" {
 #endif
 
+#ifndef SKITY_IO_C_API
+#if defined(_WIN32) || defined(_WIN64) || defined(_MSC_VER)
+#if defined(SKITY_IO_DLL)
+#if defined(SKITY_IO_IMPLEMENTATION)
+#define SKITY_IO_C_API __declspec(dllexport)
+#else
+#define SKITY_IO_C_API __declspec(dllimport)
+#endif
+#else
+#define SKITY_IO_C_API
+#endif
+#else
+#define SKITY_IO_C_API __attribute__((visibility("default")))
+#endif
+#endif
+
 /**
  * @brief Parse an SVG path data string into a new path.
  *
@@ -23,7 +39,7 @@ extern "C" {
  * @return      a new owning path handle, or NULL when the string does not
  *              parse as a valid path
  */
-SKITY_C_API skity_path skity_parse_path_create_from_svg(const char* data);
+SKITY_IO_C_API skity_path skity_parse_path_create_from_svg(const char* data);
 
 /**
  * @brief Serialize @p path as an SVG path data string (two-pass idiom).
@@ -38,8 +54,9 @@ SKITY_C_API skity_path skity_parse_path_create_from_svg(const char* data);
  * @return          string length in bytes including the NUL terminator, or 0
  *                  on an invalid path handle
  */
-SKITY_C_API size_t skity_parse_path_to_svg(skity_path path, uint32_t relative,
-                                           char* out, size_t out_size);
+SKITY_IO_C_API size_t skity_parse_path_to_svg(skity_path path,
+                                              uint32_t relative, char* out,
+                                              size_t out_size);
 
 #ifdef __cplusplus
 }  // extern "C"

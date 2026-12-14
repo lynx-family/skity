@@ -13,6 +13,24 @@
 #include <utility>
 #include <vector>
 
+#if defined(SKITY_HIDE_CXX_API)
+#define SKITY_CODEC_API
+#elif defined(SKITY_DLL)
+#if defined(SKITY_WIN) || defined(_MSC_VER)
+#if defined(SKITY_CODEC_IMPLEMENTATION)
+#define SKITY_CODEC_API __declspec(dllexport)
+#else
+#define SKITY_CODEC_API __declspec(dllimport)
+#endif
+#else
+#define SKITY_CODEC_API __attribute__((visibility("default")))
+#endif
+#else
+#define SKITY_CODEC_API
+#endif
+
+#define SKITY_CODEC_EXPERIMENTAL_API SKITY_CODEC_API SKITY_EXPERIMENTAL
+
 namespace skity {
 
 class Data;
@@ -23,7 +41,7 @@ class Pixmap;
  *
  * The rectangle is defined as {left, top, right, bottom}.
  */
-struct SKITY_API CodecRect {
+struct SKITY_CODEC_API CodecRect {
   int32_t left = 0;
   int32_t top = 0;
   int32_t right = 0;
@@ -184,7 +202,7 @@ struct CodecFrameInfo {
 /**
  * A frame in a multi-frame image.
  */
-class SKITY_API CodecFrame {
+class SKITY_CODEC_API CodecFrame {
  public:
   CodecFrame(int32_t id, CodecFrameInfo info)
       : id_(id), info_(std::move(info)) {}
@@ -271,7 +289,7 @@ class SKITY_API CodecFrame {
  * @note The is a experimental API. The API is unstable and may change in the
  * future.
  */
-class SKITY_EXPERIMENTAL_API MultiFrameDecoder {
+class SKITY_CODEC_EXPERIMENTAL_API MultiFrameDecoder {
  public:
   virtual ~MultiFrameDecoder() = default;
 
@@ -355,7 +373,7 @@ struct DecodeOptions {
  *
  * @note This is experimental the API is unstable.
  */
-class SKITY_EXPERIMENTAL_API Codec {
+class SKITY_CODEC_EXPERIMENTAL_API Codec {
  public:
   Codec() = default;
   virtual ~Codec() = default;

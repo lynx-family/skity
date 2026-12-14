@@ -13,7 +13,7 @@
 
 namespace skity {
 
-class SKITY_API UnPreMultiply {
+class UnPreMultiply {
  public:
   typedef uint32_t Scale;
 

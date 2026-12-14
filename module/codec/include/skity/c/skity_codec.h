@@ -18,6 +18,16 @@
 extern "C" {
 #endif
 
+#if defined(_WIN32) || defined(_WIN64) || defined(_MSC_VER)
+#if defined(SKITY_CODEC_IMPLEMENTATION)
+#define SKITY_CODEC_C_API __declspec(dllexport)
+#else
+#define SKITY_CODEC_C_API __declspec(dllimport)
+#endif
+#else
+#define SKITY_CODEC_C_API __attribute__((visibility("default")))
+#endif
+
 /** Recognized image container types. */
 typedef enum {
   SKITY_CODEC_TYPE_UNKNOWN = 0,
@@ -37,9 +47,8 @@ typedef enum {
  * @param out_type  receives the recognized type
  * @return SKITY_SUCCESS, or SKITY_ERROR_INVALID_ARGUMENT
  */
-SKITY_C_API skity_result skity_codec_recognize(const uint8_t* header,
-                                               size_t size,
-                                               skity_codec_type* out_type);
+SKITY_CODEC_C_API skity_result skity_codec_recognize(
+    const uint8_t* header, size_t size, skity_codec_type* out_type);
 
 /**
  * @brief Decode an encoded image (PNG / JPEG / GIF first frame / WebP /
@@ -54,9 +63,9 @@ SKITY_C_API skity_result skity_codec_recognize(const uint8_t* header,
  * @return an owning skity_pixmap handle, or NULL when the container is
  *         unsupported or decoding failed
  */
-SKITY_C_API skity_pixmap skity_codec_decode(const void* data, size_t size,
-                                            int32_t target_width,
-                                            int32_t target_height);
+SKITY_CODEC_C_API skity_pixmap skity_codec_decode(const void* data, size_t size,
+                                                  int32_t target_width,
+                                                  int32_t target_height);
 
 /**
  * @brief Encode a pixmap's pixels into an encoded image.
@@ -70,8 +79,8 @@ SKITY_C_API skity_pixmap skity_codec_decode(const void* data, size_t size,
  * @return        an owning skity_data handle with the encoded bytes, or
  *                NULL on an unsupported type or encoding failure
  */
-SKITY_C_API skity_data skity_codec_encode(skity_pixmap pixmap,
-                                          skity_codec_type type);
+SKITY_CODEC_C_API skity_data skity_codec_encode(skity_pixmap pixmap,
+                                                skity_codec_type type);
 
 /** @brief Opaque multi-frame image decoder (skity::MultiFrameDecoder). */
 SKITY_C_DEFINE_HANDLE(skity_multi_frame_decoder);
@@ -121,23 +130,23 @@ typedef struct skity_codec_frame_info {
  * @param size  byte length of @p data
  * @return new decoder handle, or NULL for single-frame / unsupported input
  */
-SKITY_C_API skity_multi_frame_decoder
+SKITY_CODEC_C_API skity_multi_frame_decoder
 skity_codec_decode_multi_frame(const void* data, size_t size);
 
 /** @brief Release the decoder handle. Safe on NULL. */
-SKITY_C_API void skity_multi_frame_decoder_destroy(
+SKITY_CODEC_C_API void skity_multi_frame_decoder_destroy(
     skity_multi_frame_decoder decoder);
 
 /** @brief Pixel width of the decoded frames. */
-SKITY_C_API int32_t
+SKITY_CODEC_C_API int32_t
 skity_multi_frame_decoder_get_width(skity_multi_frame_decoder decoder);
 
 /** @brief Pixel height of the decoded frames. */
-SKITY_C_API int32_t
+SKITY_CODEC_C_API int32_t
 skity_multi_frame_decoder_get_height(skity_multi_frame_decoder decoder);
 
 /** @brief Number of frames in the image sequence. */
-SKITY_C_API int32_t
+SKITY_CODEC_C_API int32_t
 skity_multi_frame_decoder_get_frame_count(skity_multi_frame_decoder decoder);
 
 /**
@@ -148,7 +157,7 @@ skity_multi_frame_decoder_get_frame_count(skity_multi_frame_decoder decoder);
  * @param out      receives the frame info snapshot
  * @return         1 on success, 0 on an invalid handle / out-of-range index
  */
-SKITY_C_API uint32_t skity_multi_frame_decoder_get_frame_info(
+SKITY_CODEC_C_API uint32_t skity_multi_frame_decoder_get_frame_info(
     skity_multi_frame_decoder decoder, int32_t index,
     skity_codec_frame_info* out);
 
@@ -163,7 +172,7 @@ SKITY_C_API uint32_t skity_multi_frame_decoder_get_frame_info(
  * @return an owning skity_pixmap handle with the composited frame, or NULL
  *         when decoding failed
  */
-SKITY_C_API skity_pixmap skity_multi_frame_decoder_decode_frame(
+SKITY_CODEC_C_API skity_pixmap skity_multi_frame_decoder_decode_frame(
     skity_multi_frame_decoder decoder, int32_t index, skity_pixmap prev);
 
 #ifdef __cplusplus

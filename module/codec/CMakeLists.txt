@@ -9,6 +9,7 @@ set(CMAKE_CXX_EXTENSIONS ON)
 
 add_library(skity-codec SHARED)
 add_library(skity::codec ALIAS skity-codec)
+target_compile_definitions(skity-codec PRIVATE SKITY_CODEC_IMPLEMENTATION=1)
 
 target_include_directories(skity-codec PRIVATE ${CMAKE_CURRENT_LIST_DIR}/include)
 target_include_directories(skity-codec PRIVATE ${CMAKE_CURRENT_LIST_DIR})

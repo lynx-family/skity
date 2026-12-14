@@ -31,8 +31,8 @@ using Alpha = uint8_t;
  * @param b amount of blue, from no blue (0) to full blue (255)
  * @return  color and alpha, unpremultiplied
  */
-SKITY_API constexpr inline Color ColorSetARGB(uint8_t a, uint8_t r, uint8_t g,
-                                              uint8_t b) {
+constexpr inline Color ColorSetARGB(uint8_t a, uint8_t r, uint8_t g,
+                                    uint8_t b) {
   return (a << 24) | (r << 16) | (g << 8) | (b << 0);
 }
 
@@ -66,14 +66,14 @@ SKITY_API constexpr inline Color ColorSetARGB(uint8_t a, uint8_t r, uint8_t g,
  * Returns unpremultiplied color with red, blue, and green set from c; and alpha
  * set from a. Alpha component of c is ignored and is replaced by a in result.
  */
-SKITY_API constexpr inline Color ColorSetA(Color c, uint8_t a) {
+constexpr inline Color ColorSetA(Color c, uint8_t a) {
   return (c & 0x00FFFFFF) | (a << 24);
 }
 
 /**
  * Swizzle red and blue component of color.
  */
-SKITY_API constexpr inline Color ColorSwizzleRB(Color c) {
+constexpr inline Color ColorSwizzleRB(Color c) {
   return ColorSetARGB(ColorGetA(c), ColorGetB(c), ColorGetG(c), ColorGetR(c));
 }
 

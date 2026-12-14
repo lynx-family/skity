@@ -68,6 +68,7 @@ if (${SKITY_UNIFIED_LIB})
   # ---- unified shape: the C ABI lives inside libskity itself ----
 
   target_sources(skity PRIVATE ${SKITY_CAPI_SOURCES})
+  target_compile_definitions(skity PRIVATE SKITY_C_IMPLEMENTATION=1)
 
   # the C ABI sources reach the handle protocol (common/handle.hpp) the same
   # way the standalone skity-capi does
@@ -113,6 +114,7 @@ else()
 
   add_library(skity-capi SHARED)
   add_library(skity::capi ALIAS skity-capi)
+  target_compile_definitions(skity-capi PRIVATE SKITY_C_IMPLEMENTATION=1)
 
   target_include_directories(skity-capi
     PUBLIC
