@@ -49,10 +49,12 @@
 #define SKITY_API
 #elif defined(SKITY_DLL)
 
-#if defined(SKITY_WIN)
+#if defined(SKITY_WIN) || defined(_MSC_VER)
+#if defined(SKITY_IMPLEMENTATION)
 #define SKITY_API __declspec(dllexport)
-#elif defined(_MSC_VER)
-#define SKITY_API __declspec(dllexport)
+#else
+#define SKITY_API __declspec(dllimport)
+#endif
 #else
 #define SKITY_API __attribute__((visibility("default")))
 #endif

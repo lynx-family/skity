@@ -18,7 +18,7 @@
 
 namespace skity {
 
-class SKITY_API WriteStream {
+class WriteStream {
  public:
   WriteStream() = default;
 
@@ -49,7 +49,7 @@ class SKITY_API WriteStream {
   static std::unique_ptr<WriteStream> CreateFileStream(const std::string& path);
 };
 
-class SKITY_API ReadStream {
+class ReadStream {
  public:
   ReadStream() = default;
   virtual ~ReadStream() = default;

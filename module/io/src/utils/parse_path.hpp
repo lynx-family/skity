@@ -23,7 +23,7 @@
 
 namespace skity {
 
-class SKITY_API ParsePath {
+class ParsePath {
  public:
   static std::optional<Path> FromSVGString(const char str[]);
 

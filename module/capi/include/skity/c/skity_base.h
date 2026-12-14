@@ -15,10 +15,12 @@ extern "C" {
  * This mirrors the SKITY_API macro used by the C++ headers, but is defined here
  * independently so that the C headers do not depend on any C++ header.
  */
-#if defined(_WIN32) || defined(_WIN64)
+#if defined(_WIN32) || defined(_WIN64) || defined(_MSC_VER)
+#if defined(SKITY_C_IMPLEMENTATION)
 #define SKITY_C_API __declspec(dllexport)
-#elif defined(_MSC_VER)
-#define SKITY_C_API __declspec(dllexport)
+#else
+#define SKITY_C_API __declspec(dllimport)
+#endif
 #else
 #define SKITY_C_API __attribute__((visibility("default")))
 #endif

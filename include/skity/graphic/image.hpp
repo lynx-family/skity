@@ -24,7 +24,7 @@ using GetPromiseTexture = std::shared_ptr<Texture> (*)(PromiseTextureContext);
 using GetPromiseTexture2 = std::shared_ptr<Texture> (*)(PromiseTextureContext,
                                                         GPUContext*);
 
-enum class SKITY_API ImageType {
+enum class ImageType {
   kUnknown,
   kCustom,
   kPixmap,
