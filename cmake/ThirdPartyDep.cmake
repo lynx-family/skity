@@ -91,6 +91,22 @@ endif()
 if (NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND NOT ANDROID AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT CMAKE_SYSTEM_NAME STREQUAL "OHOS" AND NOT SKITY_USE_SELF_LIBCXX AND NOT EMSCRIPTEN)
   include(ExternalProject)
 
+  # zlib and libpng are plain C libraries consumed as static archives. Under
+  # the ClangCL toolset their nested builds use the generator's default
+  # (MSVC) toolset instead: ClangCL prepends clang's resource headers to
+  # IncludePath, MSBuild exports that as INCLUDE, and rc.exe cannot parse
+  # them - zlib1.rc dies with RC1012 in __stddef_ptrdiff_t.h. The archives
+  # are ABI-compatible with the clang-cl built skity (same CRT, /MD).
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_GENERATOR MATCHES "^Visual Studio")
+    set(SKITY_TP_GENERATOR
+        CMAKE_GENERATOR "${CMAKE_GENERATOR}"
+        CMAKE_GENERATOR_PLATFORM "${CMAKE_GENERATOR_PLATFORM}"
+        CMAKE_GENERATOR_TOOLSET ""
+        CMAKE_GENERATOR_INSTANCE "${CMAKE_GENERATOR_INSTANCE}")
+  else()
+    set(SKITY_TP_GENERATOR)
+  endif()
+
   set(SKITY_ZLIB_C_FLAGS "")
 
   # check if build on linux
@@ -101,6 +117,7 @@ if (NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND NOT ANDROID AND NOT CMAKE_SYSTEM
   ExternalProject_Add(zlib
     SOURCE_DIR ${CMAKE_SOURCE_DIR}/third_party/zlib
     PREFIX ${CMAKE_BINARY_DIR}/third_party/zlib_build
+    ${SKITY_TP_GENERATOR}
     CMAKE_ARGS
     -DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}/third_party/zlib
     -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
@@ -113,12 +130,13 @@ if (NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND NOT ANDROID AND NOT CMAKE_SYSTEM
   set(SKITY_ZLIB_NAME "z")
 
   if (WIN32)
-    # FIXME: zlib in msvc output a different name
-    if (NOT CMAKE_BUILD_TYPE OR CMAKE_BUILD_TYPE STREQUAL "Debug")
-      set(SKITY_ZLIB_NAME zlibstaticd)
-    else()
-      set(SKITY_ZLIB_NAME zlibstatic)
-    endif()
+    # zlib's static library carries a "d" postfix in Debug configurations
+    # (MSVC, and the Debug CRT that comes with it). Pick the name per
+    # configuration rather than from CMAKE_BUILD_TYPE: the multi-config VS
+    # generators leave CMAKE_BUILD_TYPE empty even for Release builds, which
+    # pinned the Debug libraries into the Release binaries - and left a fresh
+    # tree unable to link Release at all until a Debug build had been made.
+    set(SKITY_ZLIB_NAME "$<IF:$<CONFIG:Debug>,zlibstaticd,zlibstatic>")
   endif()
 
   set(USE_THIRD_PARTY_ZLIB ON)
@@ -167,6 +185,7 @@ if (NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "OHOS" AND NOT ${SKITY_CT_
   ExternalProject_Add(libpng
     SOURCE_DIR ${SKITY_ROOT}/third_party/libpng
     PREFIX ${CMAKE_CURRENT_BINARY_DIR}/third_party/libpng_build
+    ${SKITY_TP_GENERATOR}
     CMAKE_ARGS
     ${PNG_CONFIG_ARGS}
   )
@@ -178,11 +197,9 @@ if (NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "OHOS" AND NOT ${SKITY_CT_
   set(SKITY_LIBPNG_NAME "png")
 
   if (WIN32)
-    if (NOT CMAKE_BUILD_TYPE OR CMAKE_BUILD_TYPE STREQUAL "Debug")
-      set(SKITY_LIBPNG_NAME libpng16_staticd)
-    else()
-      set(SKITY_LIBPNG_NAME libpng16_static)
-    endif()
+    # Same "d" postfix logic as SKITY_ZLIB_NAME above.
+    set(SKITY_LIBPNG_NAME
+        "$<IF:$<CONFIG:Debug>,libpng16_staticd,libpng16_static>")
   endif()
 
 endif()
