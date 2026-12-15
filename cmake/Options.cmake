@@ -10,8 +10,9 @@ option(SKITY_GL_BACKEND "option for opengl backend" ON)
 
 # Highway-backed SIMD accelerator for the software renderer. Size-sensitive
 # builds turn this off and fall back to the scalar path; requires the
-# third_party/highway habitat dependency to be synced.
-# See docs/CPU_RENDERER_RESEARCH.md (decisions 2 and 7).
+# third_party/highway habitat dependency to be synced. Note:
+# platform/android/build.gradle passes -DSKITY_SW_ACCEL=OFF because the NDK
+# r21 toolchain (Clang 9/11) cannot compile Highway 1.4.0's hwy/status.h.
 cmake_dependent_option(
   SKITY_SW_ACCEL "option for the Highway-backed SW accelerator"
   ON

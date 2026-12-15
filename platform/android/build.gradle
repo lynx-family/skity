@@ -35,7 +35,11 @@ android {
                             "-DSKITY_CAPI_MODULE=ON",
                             "-DWGX_GLSL_BACKEND=ON",
                             "-DWGX_MSL_BACKEND=OFF",
-                            "-DSKITY_BUILD_INSTALL=OFF"
+                            "-DSKITY_BUILD_INSTALL=OFF",
+                            // NDK r21 (Clang 9/11) cannot compile Highway
+                            // 1.4.0's hwy/status.h; enable again once the
+                            // toolchain moves to NDK 24 (Clang 14) or newer.
+                            "-DSKITY_SW_ACCEL=OFF"
             }
         }
     }
