@@ -1905,6 +1905,22 @@ TEST(Path, GetBounds_IgnoreLastMoveTo) {
   EXPECT_FALSE(path.IsFinite());
 }
 
+TEST(Path, NonFiniteInteriorPointMakesPathNonFinite) {
+  for (float value : {std::numeric_limits<float>::quiet_NaN(),
+                      std::numeric_limits<float>::infinity(),
+                      -std::numeric_limits<float>::infinity()}) {
+    SCOPED_TRACE(value);
+    skity::Path path;
+    path.MoveTo(10, 10).LineTo(value, 50).LineTo(60, 60).Close();
+    EXPECT_FALSE(path.IsFinite());
+    EXPECT_TRUE(path.GetBounds().IsEmpty());
+    // Iteration stops at once on a non-finite path.
+    skity::Path::RawIter iter(path);
+    skity::Point pts[4];
+    EXPECT_EQ(iter.Next(pts), skity::Path::Verb::kDone);
+  }
+}
+
 TEST(Path, GetType) {
   skity::Path path;
   EXPECT_EQ(path.GetIsAType(), skity::Path::IsAType::kGeneral);

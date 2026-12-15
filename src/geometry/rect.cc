@@ -15,19 +15,25 @@ bool Rect::SetBoundsCheck(const Point* pts, int count) {
     return true;
   }
 
+  // 0 times a finite value is 0, and 0 times NaN or an infinity is NaN, which
+  // stays NaN. So accum is still 0 after every point exactly when all points
+  // are finite.
   Vec2 min, max;
+  Vec2 accum{0.f, 0.f};
   if (count & 1) {
     min = max = {pts->x, pts->y};
+    accum *= min;
     pts += 1;
     count -= 1;
   } else {
+    accum *= Vec2{pts[0]};
+    accum *= Vec2{pts[1]};
     min = Vec2{Vec4::Min(pts[0], pts[1])};
     max = Vec2{Vec4::Max(pts[0], pts[1])};
     pts += 2;
     count -= 2;
   }
 
-  Vec2 accum = min * 0.f;
   while (count) {
     Vec2 x = Vec2{pts[0]};
     Vec2 y = Vec2{pts[1]};
@@ -39,8 +45,7 @@ bool Rect::SetBoundsCheck(const Point* pts, int count) {
     count -= 2;
   }
 
-  accum *= 0.f;
-  bool all_finite = !glm::isinf(accum.x) && !glm::isinf(accum.y);
+  bool all_finite = accum.x == 0.f && accum.y == 0.f;
   if (all_finite) {
     this->SetLTRB(min.x, min.y, max.x, max.y);
   } else {
