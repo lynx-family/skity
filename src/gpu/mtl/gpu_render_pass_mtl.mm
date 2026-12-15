@@ -183,7 +183,8 @@ void GPURenderPassMTL::EncodeCommands(std::optional<GPUViewport> viewport,
                                             .height = command_scissor.height}];
     SetStencilReference(command->stencil_reference);
     SetPipeline(cache, command->pipeline);
-    SetUniformBindings(cache, command->uniform_bindings);
+    SetBufferBindings(cache, command->uniform_bindings);
+    SetBufferBindings(cache, command->storage_bindings);
 
     // handle texture and sampler bindings separately
     SetTextureBindings(cache, command->texture_bindings);
@@ -218,16 +219,16 @@ void GPURenderPassMTL::EncodeCommands(std::optional<GPUViewport> viewport,
   [encoder_ endEncoding];
 }
 
-void GPURenderPassMTL::SetUniformBindings(BindingsCache& cache,
-                                          const ArrayList<UniformBinding, 4>& uniform_bindings) {
-  for (auto& binding : uniform_bindings) {
+template <typename T, size_t N>
+void GPURenderPassMTL::SetBufferBindings(BindingsCache& cache, const ArrayList<T, N>& bindings) {
+  for (const auto& binding : bindings) {
+    const auto& view = binding.buffer;
+    id<MTLBuffer> buffer = static_cast<GPUBufferMTL*>(view.buffer)->GetMTLBuffer();
     if (binding.stages & static_cast<GPUShaderStageMask>(GPUShaderStage::kVertex)) {
-      cache.SetBuffer(GPUShaderStage::kVertex, binding.index, binding.buffer.offset,
-                      static_cast<GPUBufferMTL*>(binding.buffer.buffer)->GetMTLBuffer());
+      cache.SetBuffer(GPUShaderStage::kVertex, binding.index, view.offset, buffer);
     }
     if (binding.stages & static_cast<GPUShaderStageMask>(GPUShaderStage::kFragment)) {
-      cache.SetBuffer(GPUShaderStage::kFragment, binding.index, binding.buffer.offset,
-                      static_cast<GPUBufferMTL*>(binding.buffer.buffer)->GetMTLBuffer());
+      cache.SetBuffer(GPUShaderStage::kFragment, binding.index, view.offset, buffer);
     }
   }
 }

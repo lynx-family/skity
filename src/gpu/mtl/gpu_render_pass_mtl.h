@@ -68,8 +68,8 @@ class GPURenderPassMTL : public GPURenderPass {
 
   void SetPipeline(BindingsCache& cache, GPURenderPipeline* pipeline);
 
-  void SetUniformBindings(BindingsCache& cache,
-                          const ArrayList<UniformBinding, 4>& uniform_bindings);
+  template <typename T, size_t N>
+  void SetBufferBindings(BindingsCache& cache, const ArrayList<T, N>& bindings);
 
   void SetTextureBindings(BindingsCache& cache,
                           const ArrayList<TextureBinding, 4>& bindings);

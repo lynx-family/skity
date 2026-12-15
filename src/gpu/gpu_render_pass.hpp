@@ -126,6 +126,15 @@ struct UniformBinding {
   GPUBufferView buffer;
 };
 
+struct StorageBinding {
+  // Stages with different slots use separate bindings to the same view.
+  GPUShaderStageMask stages;
+  uint32_t index;
+  uint32_t group;
+  uint32_t binding;
+  GPUBufferView buffer;
+};
+
 /**
  * Represent the `sampler2D` in GLSL shader. which is a combination of texture
  * and sampler.
@@ -230,6 +239,7 @@ struct Command {
   GPUBufferView vertex_buffer;
   GPUBufferView instance_buffer;
   ArrayList<UniformBinding, 4> uniform_bindings;
+  ArrayList<StorageBinding, 1> storage_bindings;
   ArrayList<TextureBinding, 4> texture_bindings;
   ArrayList<SamplerBinding, 4> sampler_bindings;
   uint32_t stencil_reference = 0u;
@@ -265,6 +275,12 @@ struct Command {
 
     for (const auto& uniform : uniform_bindings) {
       if (uniform.buffer.buffer == nullptr) {
+        return false;
+      }
+    }
+
+    for (const auto& storage : storage_bindings) {
+      if (storage.buffer.buffer == nullptr) {
         return false;
       }
     }
