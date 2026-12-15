@@ -6,7 +6,10 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <skity/gpu/gpu_context_vk.hpp>
@@ -1132,6 +1135,185 @@ TEST_F(VulkanSharedContextTest, EncodeDrawCommandWithUniformBinding) {
   GetState()->CollectPendingSubmissions(true);
 }
 
+TEST_F(VulkanSharedContextTest, ReportsStorageBufferLimits) {
+  ASSERT_NE(GetContext(), nullptr);
+  auto* device = GetDevice();
+  ASSERT_NE(device, nullptr);
+  const auto& caps = device->GetCaps();
+  VkPhysicalDeviceProperties properties = {};
+  GetState()->InstanceFns().vkGetPhysicalDeviceProperties(
+      GetState()->GetPhysicalDevice(), &properties);
+  // Vulkan 1.1 guarantees at least 1 GiB per allocation.
+  EXPECT_GE(caps.max_buffer_size, 1u << 30);
+  EXPECT_EQ(caps.max_storage_buffer_binding_size,
+            properties.limits.maxStorageBufferRange);
+  EXPECT_EQ(caps.min_storage_buffer_offset_alignment,
+            properties.limits.minStorageBufferOffsetAlignment);
+  EXPECT_EQ(device->GetBufferAlignment(),
+            properties.limits.minUniformBufferOffsetAlignment);
+}
+
+void CheckStorageBufferDraw(skity::GPUContextVK* context) {
+  constexpr char kShader[] = R"(
+struct VertexInput {
+  @location(0) position: vec2<f32>,
+  @location(1) transform_index: u32,
+};
+@group(0) @binding(0) var<uniform> tint: vec4<f32>;
+@group(1) @binding(0) var<storage, read> transforms: array<mat4x4<f32>>;
+@group(1) @binding(2) var<storage, read> colors: array<vec4<f32>>;
+@vertex fn vs_main(input: VertexInput) -> @builtin(position) vec4<f32> {
+  return transforms[input.transform_index] * vec4<f32>(input.position, 0.0, 1.0);
+}
+@fragment fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+  return colors[u32(position.x) / u32(32)] * tint;
+}
+)";
+  auto* device = context->GetGPUDevice();
+  ASSERT_NE(device, nullptr);
+  const auto& caps = device->GetCaps();
+  ASSERT_TRUE(caps.supports_vertex_storage_buffer);
+  ASSERT_TRUE(caps.supports_fragment_storage_buffer);
+
+  struct Vertex {
+    float x;
+    float y;
+    uint32_t transform_index;
+  };
+  std::vector<skity::GPUVertexBufferLayout> layout = {
+      {sizeof(Vertex),
+       skity::GPUVertexStepMode::kVertex,
+       {{skity::GPUVertexFormat::kFloat32x2, 0, 0},
+        {skity::GPUVertexFormat::kUint32, offsetof(Vertex, transform_index),
+         1}}}};
+  skity::GPURenderPipelineDescriptor pipeline_desc = {};
+  pipeline_desc.vertex_function = CreateWGXShaderFunction(
+      device, kShader, "storage_vs", "vs_main", skity::GPUShaderStage::kVertex);
+  pipeline_desc.fragment_function =
+      CreateWGXShaderFunction(device, kShader, "storage_fs", "fs_main",
+                              skity::GPUShaderStage::kFragment);
+  ASSERT_NE(pipeline_desc.vertex_function, nullptr);
+  ASSERT_NE(pipeline_desc.fragment_function, nullptr);
+  pipeline_desc.buffers = &layout;
+  pipeline_desc.target.format = skity::GPUTextureFormat::kRGBA8Unorm;
+  pipeline_desc.depth_stencil.format = skity::GPUTextureFormat::kInvalid;
+  auto pipeline = device->CreateRenderPipeline(pipeline_desc);
+  ASSERT_NE(pipeline, nullptr);
+  ASSERT_TRUE(pipeline->IsValid());
+
+  // Two identical triangles in one draw, translated by different matrices.
+  Vertex vertices[] = {{-0.25f, -0.25f, 0}, {0.25f, -0.25f, 0},
+                       {0.f, 0.25f, 0},     {-0.25f, -0.25f, 1},
+                       {0.25f, -0.25f, 1},  {0.f, 0.25f, 1}};
+  uint32_t indices[] = {0, 1, 2, 3, 4, 5};
+  float tint[] = {1.f, 1.f, 0.f, 1.f};
+  const float transforms[][16] = {
+      {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -0.5f, 0, 0, 1},
+      {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.5f, 0, 0, 1}};
+  const float colors[][4] = {{1, 0, 1, 1}, {0, 1, 1, 1}};
+  // Use two non-zero, independently aligned views of the same allocation.
+  const uint32_t alignment =
+      std::max(16u, caps.min_storage_buffer_offset_alignment);
+  const uint32_t transform_offset = alignment;
+  const uint32_t color_offset =
+      transform_offset +
+      (sizeof(transforms) + alignment - 1) / alignment * alignment;
+  std::vector<uint8_t> bytes(color_offset + sizeof(colors));
+  std::memcpy(bytes.data() + transform_offset, transforms, sizeof(transforms));
+  std::memcpy(bytes.data() + color_offset, colors, sizeof(colors));
+
+  auto command_buffer = device->CreateCommandBuffer();
+  ASSERT_NE(command_buffer, nullptr);
+  auto blit = command_buffer->BeginBlitPass();
+  ASSERT_NE(blit, nullptr);
+  auto vertex =
+      CreateBlitDestination(device, skity::GPUBufferUsage::kVertexBuffer);
+  auto index =
+      CreateBlitDestination(device, skity::GPUBufferUsage::kIndexBuffer);
+  auto uniform =
+      CreateBlitDestination(device, skity::GPUBufferUsage::kUniformBuffer);
+  std::shared_ptr<skity::GPUBuffer> storage =
+      CreateBlitDestination(device, skity::GPUBufferUsage::kStorageBuffer);
+  ASSERT_NE(vertex, nullptr);
+  ASSERT_NE(index, nullptr);
+  ASSERT_NE(uniform, nullptr);
+  ASSERT_NE(storage, nullptr);
+  blit->UploadBufferData(vertex.get(), vertices, sizeof(vertices));
+  blit->UploadBufferData(index.get(), indices, sizeof(indices));
+  blit->UploadBufferData(uniform.get(), tint, sizeof(tint));
+  blit->UploadBufferData(storage.get(), bytes.data(), bytes.size());
+  blit->End();
+
+  constexpr uint32_t kSize = 64;
+  skity::GPUTextureDescriptor desc = {};
+  desc.width = kSize;
+  desc.height = kSize;
+  desc.format = skity::GPUTextureFormat::kRGBA8Unorm;
+  desc.usage =
+      static_cast<skity::GPUTextureUsageMask>(
+          skity::GPUTextureUsage::kRenderAttachment) |
+      static_cast<skity::GPUTextureUsageMask>(skity::GPUTextureUsage::kCopySrc);
+  desc.storage_mode = skity::GPUTextureStorageMode::kPrivate;
+  auto texture = device->CreateTexture(desc);
+  ASSERT_NE(texture, nullptr);
+  skity::GPURenderPassDescriptor pass_desc = {};
+  pass_desc.color_attachment.texture = texture;
+  pass_desc.color_attachment.load_op = skity::GPULoadOp::kClear;
+  pass_desc.color_attachment.store_op = skity::GPUStoreOp::kStore;
+  pass_desc.color_attachment.clear_value = {0, 0, 0, 1};
+  auto pass = command_buffer->BeginRenderPass(pass_desc);
+  ASSERT_NE(pass, nullptr);
+
+  constexpr auto kVertex =
+      static_cast<skity::GPUShaderStageMask>(skity::GPUShaderStage::kVertex);
+  constexpr auto kFragment =
+      static_cast<skity::GPUShaderStageMask>(skity::GPUShaderStage::kFragment);
+  skity::Command command = {};
+  command.pipeline = pipeline.get();
+  command.vertex_buffer = {vertex.get(), 0, sizeof(vertices)};
+  command.index_buffer = {index.get(), 0, sizeof(indices)};
+  command.index_count = std::size(indices);
+  command.scissor_rect = {0, 0, kSize, kSize};
+  command.uniform_bindings.push_back(
+      {kFragment, 0, 0, 0, "tint", {uniform.get(), 0, sizeof(tint)}});
+  const skity::GPUBufferView transform_view{storage.get(), transform_offset,
+                                            sizeof(transforms)};
+  const skity::GPUBufferView color_view{storage.get(), color_offset,
+                                        sizeof(colors)};
+  command.storage_bindings.push_back({kVertex, 0, 1, 0, transform_view});
+  command.storage_bindings.push_back({kFragment, 1, 1, 2, color_view});
+  pass->AddCommand(&command);
+  pass->EncodeCommands();
+  command_buffer->HoldResource(std::move(storage));
+  ASSERT_TRUE(command_buffer->Submit());
+
+  auto data = context->ReadPixels(texture);
+  ASSERT_NE(data, nullptr);
+  ASSERT_GE(data->Size(), kSize * kSize * 4u);
+  const auto* pixels = static_cast<const uint8_t*>(data->RawData());
+  auto pixel_at = [pixels](uint32_t x) {
+    const uint8_t* pixel = pixels + (kSize * (kSize / 2) + x) * 4;
+    return std::array<uint8_t, 4>{pixel[0], pixel[1], pixel[2], pixel[3]};
+  };
+  EXPECT_EQ(pixel_at(16), (std::array<uint8_t, 4>{255, 0, 0, 255}));
+  EXPECT_EQ(pixel_at(32), (std::array<uint8_t, 4>{0, 0, 0, 255}));
+  EXPECT_EQ(pixel_at(48), (std::array<uint8_t, 4>{0, 255, 0, 255}));
+}
+
+TEST_F(VulkanSharedContextTest, ReadsStorageBufferViewsInBothStages) {
+  ASSERT_NE(GetContext(), nullptr);
+  auto validation = CheckValidationErrors();
+  CheckStorageBufferDraw(GetVKContext());
+}
+
+TEST(VulkanProcLoaderTest, LegacyReadsStorageBufferViewsInBothStages) {
+  auto bundle = CreateLegacyGPUContextForTest();
+  ASSERT_NE(bundle.context, nullptr);
+  auto* context = static_cast<skity::GPUContextVK*>(bundle.context.get());
+  ASSERT_FALSE(context->GetState()->IsDynamicRenderingEnabled());
+  CheckStorageBufferDraw(context);
+}
+
 TEST(VulkanProcLoaderTest, ExternalDeviceDefaultsDualSourceDisabled) {
   auto bundle = CreateLegacyGPUContextForTest();
   ASSERT_NE(bundle.context, nullptr);
@@ -1343,7 +1525,8 @@ TEST_F(VulkanSharedContextTest, CreateAndUploadBufferData) {
 
   auto buffer =
       CreateBlitDestination(device, skity::GPUBufferUsage::kVertexBuffer |
-                                        skity::GPUBufferUsage::kUniformBuffer);
+                                        skity::GPUBufferUsage::kUniformBuffer |
+                                        skity::GPUBufferUsage::kStorageBuffer);
   ASSERT_NE(buffer, nullptr);
 
   auto* vk_buffer = static_cast<skity::GPUBufferVK*>(buffer.get());

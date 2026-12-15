@@ -47,11 +47,12 @@ VkDescriptorType ToVkDescriptorType(wgx::BindingType type) {
   switch (type) {
     case wgx::BindingType::kUniformBuffer:
       return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    case wgx::BindingType::kStorageBuffer:
+      return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     case wgx::BindingType::kTexture:
       return VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
     case wgx::BindingType::kSampler:
       return VK_DESCRIPTOR_TYPE_SAMPLER;
-    case wgx::BindingType::kStorageBuffer:
     case wgx::BindingType::kUndefined:
       break;
   }
@@ -536,23 +537,56 @@ GPUDeviceVK::GPUDeviceVK(std::shared_ptr<const VulkanContextState> state)
       state_ && state_->IsAdvancedBlendCoherent();
   gpu_caps->supports_dual_source_blending =
       state_ && state_->IsDualSourceBlendingEnabled();
-  InitCaps(std::move(gpu_caps));
 
-  if (state_ == nullptr || state_->GetPhysicalDevice() == VK_NULL_HANDLE ||
-      state_->InstanceFns().vkGetPhysicalDeviceProperties == nullptr) {
+  InitDeviceProperties(*gpu_caps);
+  InitCaps(std::move(gpu_caps));
+}
+
+void GPUDeviceVK::InitDeviceProperties(GPUCaps& gpu_caps) {
+  if (state_ == nullptr || state_->GetPhysicalDevice() == VK_NULL_HANDLE) {
     return;
   }
 
-  VkPhysicalDeviceProperties properties = {};
-  state_->InstanceFns().vkGetPhysicalDeviceProperties(
+  VkPhysicalDeviceMaintenance3Properties maintenance3 = {};
+  maintenance3.sType =
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+  VkPhysicalDeviceMaintenance4Properties maintenance4 = {};
+  if (state_->GetApiVersion() >= VK_API_VERSION_1_3 ||
+      state_->HasAvailableDeviceExtension(
+          VK_KHR_MAINTENANCE_4_EXTENSION_NAME)) {
+    maintenance4.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES;
+    maintenance3.pNext = &maintenance4;
+  }
+  VkPhysicalDeviceProperties2 properties = {};
+  properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+  properties.pNext = &maintenance3;
+  state_->InstanceFns().vkGetPhysicalDeviceProperties2(
       state_->GetPhysicalDevice(), &properties);
+  const auto& limits = properties.properties.limits;
+
+  // Before maintenance4 only the allocation limit is available. Skity binds
+  // a single allocation per buffer and uses 32-bit offsets and ranges.
+  VkDeviceSize max_size = maintenance3.maxMemoryAllocationSize;
+  if (maintenance4.maxBufferSize != 0) {
+    max_size = std::min(max_size, maintenance4.maxBufferSize);
+  }
+  gpu_caps.max_buffer_size =
+      static_cast<uint32_t>(std::min<VkDeviceSize>(max_size, UINT32_MAX));
+  gpu_caps.max_storage_buffer_binding_size = limits.maxStorageBufferRange;
+  gpu_caps.min_storage_buffer_offset_alignment =
+      static_cast<uint32_t>(limits.minStorageBufferOffsetAlignment);
+  // Read-only storage buffers are core in both graphics stages.
+  gpu_caps.supports_vertex_storage_buffer = true;
+  gpu_caps.supports_fragment_storage_buffer = true;
+
   buffer_alignment_ =
-      static_cast<uint32_t>(properties.limits.minUniformBufferOffsetAlignment);
+      static_cast<uint32_t>(limits.minUniformBufferOffsetAlignment);
   if (buffer_alignment_ == 0) {
     buffer_alignment_ = 256;
   }
 
-  max_texture_size_ = properties.limits.maxImageDimension2D;
+  max_texture_size_ = limits.maxImageDimension2D;
 }
 
 std::unique_ptr<GPUBuffer> GPUDeviceVK::CreateBuffer(

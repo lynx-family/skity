@@ -292,6 +292,7 @@ VkImageLayout GetSampledImageLayout(const GPUTextureVK& texture) {
 struct DescriptorPoolRequirements {
   uint32_t max_sets = 0;
   uint32_t uniform_buffer_count = 0;
+  uint32_t storage_buffer_count = 0;
   uint32_t sampled_image_count = 0;
   uint32_t sampler_count = 0;
 };
@@ -307,6 +308,8 @@ void AccumulateDescriptorPoolRequirements(const Command& command,
       static_cast<uint32_t>(pipeline.GetDescriptorSetLayouts().size());
   req->uniform_buffer_count +=
       static_cast<uint32_t>(command.uniform_bindings.size());
+  req->storage_buffer_count +=
+      static_cast<uint32_t>(command.storage_bindings.size());
   req->sampled_image_count +=
       static_cast<uint32_t>(command.texture_bindings.size());
   req->sampler_count += static_cast<uint32_t>(command.sampler_bindings.size());
@@ -341,6 +344,10 @@ VkDescriptorPool CreateDescriptorPoolForPass(
   if (requirements.uniform_buffer_count > 0) {
     pool_sizes.push_back(
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, requirements.uniform_buffer_count});
+  }
+  if (requirements.storage_buffer_count > 0) {
+    pool_sizes.push_back(
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, requirements.storage_buffer_count});
   }
   if (requirements.sampled_image_count > 0) {
     pool_sizes.push_back(
@@ -425,6 +432,35 @@ void RecordBoundResourceCleanup(GPUCommandBufferVK& command_buffer,
       [textures = std::move(textures), samplers = std::move(samplers)]() {});
 }
 
+bool WriteBufferDescriptor(const std::vector<VkDescriptorSet>& descriptor_sets,
+                           uint32_t group, uint32_t binding,
+                           const GPUBufferView& view, VkDescriptorType type,
+                           std::vector<VkDescriptorBufferInfo>& buffer_infos,
+                           std::vector<VkWriteDescriptorSet>& writes) {
+  if (group >= descriptor_sets.size()) {
+    LOGE("Invalid Vulkan buffer binding group {}", group);
+    return false;
+  }
+
+  auto* buffer = static_cast<GPUBufferVK*>(view.buffer);
+  if (buffer == nullptr || !buffer->IsValid()) {
+    LOGE("Invalid Vulkan buffer binding");
+    return false;
+  }
+
+  buffer_infos.push_back({buffer->GetBuffer(), view.offset, view.range});
+
+  VkWriteDescriptorSet write = {};
+  write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  write.dstSet = descriptor_sets[group];
+  write.dstBinding = binding;
+  write.descriptorCount = 1;
+  write.descriptorType = type;
+  write.pBufferInfo = &buffer_infos.back();
+  writes.push_back(write);
+  return true;
+}
+
 bool SetupDescriptorSets(const VulkanContextState& state,
                          VkCommandBuffer command_buffer,
                          VkDescriptorPool descriptor_pool,
@@ -456,43 +492,31 @@ bool SetupDescriptorSets(const VulkanContextState& state,
     return false;
   }
 
-  const size_t total_write_count = command.uniform_bindings.size() +
-                                   command.texture_bindings.size() +
-                                   command.sampler_bindings.size();
+  const size_t buffer_count =
+      command.uniform_bindings.size() + command.storage_bindings.size();
+  const size_t image_count =
+      command.texture_bindings.size() + command.sampler_bindings.size();
   std::vector<VkWriteDescriptorSet> writes;
-  writes.reserve(total_write_count);
+  writes.reserve(buffer_count + image_count);
+  // Keep pointers in writes valid until vkUpdateDescriptorSets.
   std::vector<VkDescriptorBufferInfo> buffer_infos;
-  buffer_infos.reserve(command.uniform_bindings.size());
+  buffer_infos.reserve(buffer_count);
   std::vector<VkDescriptorImageInfo> image_infos;
-  image_infos.reserve(command.texture_bindings.size() +
-                      command.sampler_bindings.size());
+  image_infos.reserve(image_count);
 
   for (const auto& binding : command.uniform_bindings) {
-    if (binding.group >= descriptor_sets.size()) {
-      LOGE("Invalid Vulkan uniform binding group {}", binding.group);
+    if (!WriteBufferDescriptor(
+            descriptor_sets, binding.group, binding.binding, binding.buffer,
+            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, buffer_infos, writes)) {
       return false;
     }
-
-    auto* buffer = static_cast<GPUBufferVK*>(binding.buffer.buffer);
-    if (buffer == nullptr || !buffer->IsValid()) {
-      LOGE("Invalid Vulkan uniform buffer binding");
+  }
+  for (const auto& binding : command.storage_bindings) {
+    if (!WriteBufferDescriptor(
+            descriptor_sets, binding.group, binding.binding, binding.buffer,
+            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, buffer_infos, writes)) {
       return false;
     }
-
-    buffer_infos.push_back(VkDescriptorBufferInfo{
-        buffer->GetBuffer(),
-        binding.buffer.offset,
-        binding.buffer.range,
-    });
-
-    VkWriteDescriptorSet write = {};
-    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    write.dstSet = descriptor_sets[binding.group];
-    write.dstBinding = binding.binding;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    write.pBufferInfo = &buffer_infos.back();
-    writes.push_back(write);
   }
 
   for (const auto& binding : command.texture_bindings) {

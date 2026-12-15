@@ -26,6 +26,10 @@ VkBufferUsageFlags ConvertGPUBufferUsageMask(GPUBufferUsageMask usage) {
     flags |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
   }
 
+  if ((usage & GPUBufferUsage::kStorageBuffer) != 0) {
+    flags |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+  }
+
   if ((usage & GPUBufferUsage::kCopySrc) != 0) {
     flags |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
   }
