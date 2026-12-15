@@ -22,6 +22,7 @@ class GPUBlitPass {
                                  uint32_t width, uint32_t height,
                                  void* data) = 0;
 
+  // The destination buffer must have GPUBufferUsage::kCopyDst.
   virtual void UploadBufferData(GPUBuffer* buffer, void* data, size_t size) = 0;
 
   virtual void GenerateMipmaps(const std::shared_ptr<GPUTexture>& texture) = 0;

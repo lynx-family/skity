@@ -26,17 +26,22 @@ VkBufferUsageFlags ConvertGPUBufferUsageMask(GPUBufferUsageMask usage) {
     flags |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
   }
 
+  if ((usage & GPUBufferUsage::kCopySrc) != 0) {
+    flags |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+  }
+
+  if ((usage & GPUBufferUsage::kCopyDst) != 0) {
+    flags |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  }
+
   return flags;
 }
 
 }  // namespace
 
 GPUBufferVK::GPUBufferVK(const GPUBufferDescriptor& desc,
-                         std::shared_ptr<const VulkanContextState> state,
-                         GPUBufferVKMemoryType memory_type)
-    : GPUBuffer(desc),
-      GPUObjectVK(std::move(state)),
-      memory_type_(memory_type) {}
+                         std::shared_ptr<const VulkanContextState> state)
+    : GPUBuffer(desc), GPUObjectVK(std::move(state)) {}
 
 GPUBufferVK::~GPUBufferVK() { DestroyBuffer(); }
 
@@ -69,7 +74,7 @@ bool GPUBufferVK::UploadData(const void* data, size_t size) {
     return false;
   }
 
-  if (memory_type_ != GPUBufferVKMemoryType::kHostVisible) {
+  if (GetStorageMode() != GPUBufferStorageMode::kHostVisible) {
     LOGE(
         "Failed to upload Vulkan buffer data: destination buffer is not "
         "host visible");
@@ -113,22 +118,19 @@ bool GPUBufferVK::CreateBuffer(VkDeviceSize size) {
   buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
   buffer_info.size = size;
   buffer_info.usage = ConvertGPUBufferUsageMask(GetUsage());
-  if (memory_type_ == GPUBufferVKMemoryType::kHostVisible) {
-    buffer_info.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-  } else {
-    buffer_info.usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-  }
   buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
   VmaAllocationCreateInfo allocation_info = {};
-  if (memory_type_ == GPUBufferVKMemoryType::kHostVisible) {
+  if (GetStorageMode() == GPUBufferStorageMode::kHostVisible) {
     allocation_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
-    allocation_info.flags =
-        VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
-        VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    allocation_info.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    // Prefer write-combined memory for staging buffers used only for uploads.
+    allocation_info.flags |=
+        GetUsage() == GPUBufferUsage::kCopySrc
+            ? VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT
+            : VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
   } else {
     allocation_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    allocation_info.flags = 0;
   }
 
   VmaAllocationInfo vma_info = {};
