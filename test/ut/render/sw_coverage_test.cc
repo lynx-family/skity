@@ -49,10 +49,9 @@ TEST(SWCoverageRowBuffer, ClampsCoverageAndMergesEqualRuns) {
   buffer.AddAlphas(10, 4, std::vector<uint8_t>{100, 100, 100, 100}.data(), 4);
 
   std::vector<Span> spans = buffer.TakeSpans();
-  ExpectSpanListsEqual(
-      Spans({Span{6, 4, 1, 200}, Span{7, 4, 1, 255}, Span{8, 4, 1, 200},
-             Span{10, 4, 4, 100}}),
-      spans);
+  ExpectSpanListsEqual(Spans({Span{6, 4, 1, 200}, Span{7, 4, 1, 255},
+                              Span{8, 4, 1, 200}, Span{10, 4, 4, 100}}),
+                       spans);
 }
 
 TEST(SWCoverageRowBuffer, FlushesRowsInOrderAndClearsDirtyExtent) {
@@ -63,8 +62,7 @@ TEST(SWCoverageRowBuffer, FlushesRowsInOrderAndClearsDirtyExtent) {
   buffer.AddRun(7, 6, 1, 90);
 
   std::vector<Span> spans = buffer.TakeSpans();
-  ExpectSpanListsEqual(Spans({Span{6, 5, 4, 255}, Span{7, 6, 1, 90}}),
-                       spans);
+  ExpectSpanListsEqual(Spans({Span{6, 5, 4, 255}, Span{7, 6, 1, 90}}), spans);
 }
 
 TEST(SWCoverageRowBuffer, ClipsOutOfRangePixels) {
@@ -95,10 +93,9 @@ TEST(SWCoverageRowBuffer, MergesDirectRunsWithDenseCoverage) {
   buffer.AddDirectRun(22, 5, 3, 255);
 
   std::vector<Span> spans = buffer.TakeSpans();
-  ExpectSpanListsEqual(
-      Spans({Span{6, 5, 2, 64}, Span{8, 5, 4, 255}, Span{12, 5, 2, 128},
-             Span{20, 5, 5, 255}}),
-      spans);
+  ExpectSpanListsEqual(Spans({Span{6, 5, 2, 64}, Span{8, 5, 4, 255},
+                              Span{12, 5, 2, 128}, Span{20, 5, 5, 255}}),
+                       spans);
 }
 
 TEST(SWCoverageRowBuffer, EmptyTakeSpans) {

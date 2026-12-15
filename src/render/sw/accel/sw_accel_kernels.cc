@@ -5,10 +5,9 @@
 // Kernel body for the SW accelerator. Re-included once per SIMD target by
 // sw_accel.cpp through hwy/foreach_target.h; must not be compiled directly.
 
+#include <hwy/highway.h>
 #include <stddef.h>
 #include <stdint.h>
-
-#include <hwy/highway.h>
 
 HWY_BEFORE_NAMESPACE();
 

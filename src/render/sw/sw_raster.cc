@@ -242,10 +242,9 @@ static void compute_alpha_below_line(Alpha* alphas, SWFixed l, SWFixed r,
   }
 }
 
-static void blit_aaa_trapezoid_row(CoverageRowBuffer* buffer, int y,
-                                   SWFixed ul, SWFixed ur, SWFixed ll,
-                                   SWFixed lr, SWFixed lDY, SWFixed rDY,
-                                   Alpha fullAlpha) {
+static void blit_aaa_trapezoid_row(CoverageRowBuffer* buffer, int y, SWFixed ul,
+                                   SWFixed ur, SWFixed ll, SWFixed lr,
+                                   SWFixed lDY, SWFixed rDY, Alpha fullAlpha) {
   int L = SWFixedFloorToInt(ul), R = SWFixedCeilToInt(lr);
   int len = R - L;
   if (len == 1) {
@@ -400,8 +399,8 @@ static void blit_trapezoid_row(CoverageRowBuffer* buffer, int y, SWFixed ul,
         Alpha a2 = partial_triangle_to_alpha(second, rDY);
         blit_two_alphas(buffer, y, joinRite >> 16, a1, a2, fullAlpha);
       } else {
-        blit_aaa_trapezoid_row(buffer, y, joinRite, ur, joinRite, lr,
-                               SW_MaxS32, rDY, fullAlpha);
+        blit_aaa_trapezoid_row(buffer, y, joinRite, ur, joinRite, lr, SW_MaxS32,
+                               rDY, fullAlpha);
       }
     }
   } else {
@@ -635,8 +634,8 @@ void SWRaster::RastePath(Path const& path, Matrix const& transform,
   left_bound = static_cast<uint32_t>(scan_bounds.Left()) << 16;
   right_bound = static_cast<uint32_t>(scan_bounds.Right()) << 16;
 
-  WalkEdges(&head, &tail, path.GetFillType(), &coverage_buffer, start_y,
-            stop_y, left_bound, right_bound);
+  WalkEdges(&head, &tail, path.GetFillType(), &coverage_buffer, start_y, stop_y,
+            left_bound, right_bound);
   spans_ = coverage_buffer.TakeSpans();
 }
 
