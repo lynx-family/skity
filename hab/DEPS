@@ -88,6 +88,13 @@ deps = {
         "ignore_in_git": True,
         "commit": "0af55ccecd98d4e5a8d1fad7de25ba429d60e863",
     },
+    "third_party/highway": {
+        "type": "git",
+        "url": "https://github.com/google/highway.git",
+        # Highway master snapshot 2026-11-08; contains the 1.4.0 release.
+        "ignore_in_git": True,
+        "commit": "b62552a3ba63a927836f61940f60d1ec8a98f061",
+    },
     "third_party/pugixml": {
         "type": "git",
         "url": "https://github.com/zeux/pugixml.git",
