@@ -5,6 +5,13 @@
 set(BENCHMARK_ENABLE_INSTALL OFF CACHE BOOL "disable BENCHMARK_ENABLE_INSTALL")
 set(BENCHMARK_INSTALL_DOCS OFF CACHE BOOL "disable BENCHMARK_INSTALL_DOCS")
 add_subdirectory(${CMAKE_SOURCE_DIR}/third_party/google_benchmark third_party/google_benchmark)
+# Clang 23 reports the __COUNTER__ use in benchmark.h as a C2y extension, and
+# google benchmark compiles itself with -pedantic-errors, which makes it an
+# error. The warning group only exists on Clang >= 23.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
+   CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 23)
+  target_compile_options(benchmark PRIVATE -Wno-c2y-extensions)
+endif()
 add_subdirectory(micro)
 
 if (NOT APPLE)
