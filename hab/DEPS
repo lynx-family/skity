@@ -91,9 +91,9 @@ deps = {
     "third_party/highway": {
         "type": "git",
         "url": "https://github.com/google/highway.git",
-        # Highway 1.4.0.
+        # Highway master snapshot 2026-11-08; contains the 1.4.0 release.
         "ignore_in_git": True,
-        "commit": "ab219f9ecac8bc7e97d4c2b3b8197e52b48a5b52",
+        "commit": "b62552a3ba63a927836f61940f60d1ec8a98f061",
     },
     "third_party/pugixml": {
         "type": "git",
