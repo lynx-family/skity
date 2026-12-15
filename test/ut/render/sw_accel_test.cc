@@ -66,8 +66,9 @@ uint32_t ReferenceBlend(BlendMode mode, uint32_t src_pm, uint32_t dst_mem,
 constexpr int32_t kWidth = 64;
 constexpr int32_t kHeight = 5;
 
-void FillReference(std::vector<uint32_t>& bitmap, const std::vector<Span>& spans,
-                   BlendMode mode, uint32_t src_pm) {
+void FillReference(std::vector<uint32_t>& bitmap,
+                   const std::vector<Span>& spans, BlendMode mode,
+                   uint32_t src_pm) {
   for (const Span& span : spans) {
     int32_t x = span.x;
     int32_t y = span.y;
@@ -82,13 +83,11 @@ void FillReference(std::vector<uint32_t>& bitmap, const std::vector<Span>& spans
     if (x + len > kWidth) {
       len = kWidth - x;
     }
-    int32_t cover = span.cover < 0     ? 0
-                    : span.cover > 255 ? 255
-                                       : span.cover;
+    int32_t cover = span.cover < 0 ? 0 : span.cover > 255 ? 255 : span.cover;
     for (int32_t i = 0; i < len; i++) {
       size_t idx = static_cast<size_t>(y) * kWidth + x + i;
-      bitmap[idx] =
-          ReferenceBlend(mode, src_pm, bitmap[idx], static_cast<uint8_t>(cover));
+      bitmap[idx] = ReferenceBlend(mode, src_pm, bitmap[idx],
+                                   static_cast<uint8_t>(cover));
     }
   }
 }
@@ -99,7 +98,8 @@ std::vector<Span> RandomSpans(uint32_t& state) {
     int32_t x = static_cast<int32_t>(NextRandom(state) % 20) - 4;
     while (x < kWidth) {
       int32_t len = static_cast<int32_t>(NextRandom(state) % 30) + 1;
-      spans.push_back(Span{x, y, len, static_cast<int32_t>(NextRandom(state) % 256)});
+      spans.push_back(
+          Span{x, y, len, static_cast<int32_t>(NextRandom(state) % 256)});
       x += len + static_cast<int32_t>(NextRandom(state) % 4) - 1;
     }
   }
@@ -129,12 +129,11 @@ TEST(SWAccel, SolidSpansMatchScalarReference) {
       actual = expect;
 
       std::vector<Span> spans = RandomSpans(state);
-      uint32_t src_pm = round % 3 == 0
-                            ? edge_colors[round % 3]
-                            : RandomColor(state);
+      uint32_t src_pm =
+          round % 3 == 0 ? edge_colors[round % 3] : RandomColor(state);
       ASSERT_TRUE(FillSolidSpans(
-          mode, src_pm, reinterpret_cast<uint8_t*>(actual.data()),
-          kWidth * 4, kWidth, kHeight, spans.data(), spans.size()));
+          mode, src_pm, reinterpret_cast<uint8_t*>(actual.data()), kWidth * 4,
+          kWidth, kHeight, spans.data(), spans.size()));
       FillReference(expect, spans, mode, src_pm);
       ASSERT_EQ(expect, actual) << "round " << round;
     }
@@ -146,7 +145,9 @@ TEST(SWAccel, SolidSpansClampOutOfBounds) {
   std::vector<uint32_t> expect = actual;
   // Out of bounds on every side; only the in-bounds slice may change.
   std::vector<Span> spans = {
-      Span{-10, 2, 30, 255}, Span{60, 2, 100, 255}, Span{0, -3, 10, 255},
+      Span{-10, 2, 30, 255},
+      Span{60, 2, 100, 255},
+      Span{0, -3, 10, 255},
       Span{0, kHeight + 2, 10, 255},
   };
   ASSERT_TRUE(FillSolidSpans(BlendMode::kSrcOver, 0xffffffffu,

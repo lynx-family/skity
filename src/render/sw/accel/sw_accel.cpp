@@ -8,13 +8,14 @@
 
 #undef HWY_TARGET_INCLUDE
 #define HWY_TARGET_INCLUDE "src/render/sw/accel/sw_accel_kernels.cc"
+#include "src/render/sw/accel/sw_accel.hpp"
+
 #include <hwy/foreach_target.h>
 
 #include <atomic>
 #include <mutex>
 
 #include "src/graphic/color_priv.hpp"
-#include "src/render/sw/accel/sw_accel.hpp"
 #include "src/render/sw/accel/sw_accel_kernels.cc"
 
 namespace skity {
@@ -91,8 +92,7 @@ void ValidateOnce() {
   for (uint32_t src_pm : srcs) {
     for (int cover_int = 0; cover_int < 256; cover_int += 5) {
       const uint8_t cover = static_cast<uint8_t>(cover_int);
-      const uint32_t scaled =
-          cover == 255 ? src_pm : AlphaMulQ(src_pm, cover);
+      const uint32_t scaled = cover == 255 ? src_pm : AlphaMulQ(src_pm, cover);
       src(reinterpret_cast<uint8_t*>(out), 71, scaled);
       if (out[0] != ReferenceBlend(BlendMode::kSrc, src_pm, dst[0], cover)) {
         return;
@@ -102,8 +102,8 @@ void ValidateOnce() {
       }
       src_over(reinterpret_cast<uint8_t*>(out), 71, scaled);
       for (size_t i = 0; i < 71; i++) {
-        if (out[i] != ReferenceBlend(BlendMode::kSrcOver, src_pm, dst[i],
-                                     cover)) {
+        if (out[i] !=
+            ReferenceBlend(BlendMode::kSrcOver, src_pm, dst[i], cover)) {
           return;
         }
         out[i] = dst[i];

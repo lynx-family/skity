@@ -75,8 +75,8 @@ static bool TryAccelerateSolidFill(std::vector<Span> const& spans,
                          : paint.GetFillColor(bitmap_space);
   uint32_t src_pm = ColorToPMColor(Color4fToColor(color));
   return sw_accel::FillSolidSpans(
-      paint.GetBlendMode(), src_pm, bitmap->GetPixelAddr(),
-      bitmap->RowBytes(), static_cast<int32_t>(bitmap->Width()),
+      paint.GetBlendMode(), src_pm, bitmap->GetPixelAddr(), bitmap->RowBytes(),
+      static_cast<int32_t>(bitmap->Width()),
       static_cast<int32_t>(bitmap->Height()), spans.data(), spans.size());
 }
 #endif

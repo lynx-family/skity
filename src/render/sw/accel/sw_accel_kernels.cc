@@ -84,14 +84,13 @@ void SolidRunSrcOverKernel(uint8_t* HWY_RESTRICT dst, size_t count,
     const auto d_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v));
     const auto r_lo = hn::Add(s_lo, hn::ShiftRight<8>(hn::Mul(d_lo, v_scale)));
     const auto r_hi = hn::Add(s_hi, hn::ShiftRight<8>(hn::Mul(d_hi, v_scale)));
-    hn::StoreU(hn::Combine(d8, hn::TruncateTo(d8h, r_hi),
-                           hn::TruncateTo(d8h, r_lo)),
-               d8, dst + px * 4);
+    hn::StoreU(
+        hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo)),
+        d8, dst + px * 4);
   }
   for (; px < count; px++) {
     // Memory words are 0xAABBGGRR; blend in the PMColor convention.
-    dst32[px] =
-        PMColorSwapRB(PMSrcOver(src_pm, PMColorSwapRB(dst32[px])));
+    dst32[px] = PMColorSwapRB(PMSrcOver(src_pm, PMColorSwapRB(dst32[px])));
   }
 }
 
