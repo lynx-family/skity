@@ -6,6 +6,8 @@
 #define SRC_RENDER_HW_DRAW_HW_DYNAMIC_TEXT_DRAW_HPP
 
 #include <optional>
+#include <skity/graphic/paint.hpp>
+#include <vector>
 
 #include "src/render/hw/draw/geometry/wgsl_text_geometry.hpp"
 #include "src/render/hw/draw/hw_dynamic_draw.hpp"
@@ -15,7 +17,8 @@ namespace skity {
 class HWDynamicTextDraw : public HWDynamicDraw {
  public:
   HWDynamicTextDraw(Matrix draw_transform, const Matrix& glyph_transform,
-                    ArrayList<GlyphRect, 16> glyph_rects, Paint paint,
+                    const std::vector<GlyphRect>& glyph_rects,
+                    const Paint& paint,
                     TextGeometryData::BatchedTexture textures,
                     std::shared_ptr<GPUSampler> sampler, TextAtlasEffect effect,
                     bool is_stroke,
@@ -38,6 +41,7 @@ class HWDynamicTextDraw : public HWDynamicDraw {
 
  private:
   TextGeometryData geometry_data_;
+  Paint first_paint_;
   // Paint copies share a mutable Shader; preserve its matrix at draw recording.
   Matrix shader_local_matrix_;
   bool is_stroke_;

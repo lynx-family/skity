@@ -18,6 +18,7 @@
 #include "src/gpu/gpu_sampler.hpp"
 #include "src/render/text/atlas/atlas_bitmap.hpp"
 #include "src/render/text/atlas/atlas_texture.hpp"
+#include "src/render/text/prepared_text_cache.hpp"
 
 namespace skity {
 
@@ -72,6 +73,9 @@ class Atlas {
 
   bool PinGroup(uint32_t group_index, ArenaAllocator& arena);
   bool PinTile(uint32_t tile_index, ArenaAllocator& arena);
+  uint64_t Generation() const { return generation_; }
+  bool UsePreparedTiles(uint32_t group_index, uint64_t tile_mask,
+                        ArenaAllocator& arena);
   void ClearExtraRes();
   void PurgeIdleRes(uint64_t min_idle_frames = 1,
                     bool allow_purge_last_group = false);
@@ -142,6 +146,7 @@ class Atlas {
   const size_t hard_limit_bytes_;
   ClockFn clock_;
   uint64_t current_frame_ = 0;
+  uint64_t generation_ = 0;
   AtlasStats stats_;
   std::vector<std::unique_ptr<AtlasBitmap>> atlas_bitmap_;
   std::vector<std::unique_ptr<Group>> groups_;
@@ -157,6 +162,7 @@ class AtlasManager {
   AtlasManager(GPUDevice* gpu_device, GPUContextImpl* gpu_context,
                Atlas::ClockFn clock = {});
   Atlas* GetAtlas(AtlasFormat format);
+  PreparedTextCache& GetPreparedTextCache() { return prepared_text_; }
   void ClearExtraRes();
   void PurgeIdleRes(uint64_t min_idle_frames = 1,
                     bool allow_purge_last_group = false);
@@ -169,6 +175,7 @@ class AtlasManager {
   GPUDevice* gpu_device_;
   GPUContextImpl* gpu_context_;
   Atlas::ClockFn clock_;
+  PreparedTextCache prepared_text_;
 };
 
 }  // namespace skity

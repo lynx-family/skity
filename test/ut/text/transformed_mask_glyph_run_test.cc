@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <limits>
+#include <vector>
 
 #include "src/render/hw/draw/hw_dynamic_text_draw.hpp"
 #include "src/render/text/atlas/atlas_manager.hpp"
@@ -20,8 +21,8 @@ namespace transformed_mask {
 
 namespace {
 
-ArrayList<GlyphRect, 16> MakeGlyphRects() {
-  ArrayList<GlyphRect, 16> result;
+std::vector<GlyphRect> MakeGlyphRects() {
+  std::vector<GlyphRect> result;
   result.emplace_back(Vec4{0.f, 0.f, 10.f, 10.f}, Vec2{0.f, 0.f},
                       Vec2{10.f, 10.f});
   return result;

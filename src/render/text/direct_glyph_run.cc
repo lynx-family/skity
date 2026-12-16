@@ -48,6 +48,17 @@ class DirectGlyphRun final : public AtlasGlyphRun {
 
 }  // namespace
 
+bool ReplayDirectA8(Atlas& atlas, AtlasGlyphBatch& batch, const Paint& paint,
+                    const GlyphDrawContext& context, GlyphDrawTarget& target) {
+  // Root-layer blob positions already include the call's x and y.
+  DirectGlyphRun run(atlas, std::move(batch), paint, false,
+                     TextAtlasEffect::kA8Coverage, context.local_to_layer,
+                     Point{0, 0, 0, 1});
+  const bool submitted = run.RecordChecked(context, target);
+  batch = std::move(run).TakeBatch();
+  return submitted;
+}
+
 std::vector<PreparedDirectGlyph> PrepareDirectGlyphs(
     const GlyphRunInput& input, const Paint& paint, AtlasFormat format,
     const GlyphRunBuildContext& context, Vec2 blur_radius) {
@@ -111,11 +122,21 @@ void AppendPreparedDirectGlyphRuns(const GlyphRunInput& input,
     }
   }
 
-  for (auto& batch : batches.TakeBatches()) {
+  const auto tiles = batches.LastBatchTiles();
+  auto list = batches.TakeBatches();
+  for (auto& batch : list) {
     const auto effect = MaskAtlasEffect(batch.format);
-    runs.push_back(context.arena.Make<DirectGlyphRun>(
+    auto* run = context.arena.Make<DirectGlyphRun>(
         atlas, std::move(batch), paint, is_stroke, effect,
-        context.local_to_raster, input.origin));
+        context.local_to_raster, input.origin);
+    runs.push_back(run);
+    auto* capture = context.capture;
+    if (capture && !is_stroke && format == AtlasFormat::A8 &&
+        effect == TextAtlasEffect::kA8Coverage && list.size() == 1 && tiles &&
+        input.count == capture->count) {
+      capture->run = run;
+      capture->tiles = tiles;
+    }
   }
 }
 

@@ -295,8 +295,8 @@ void PrecompileTextStep(HWDrawStepContext* ctx, const Paint& paint, bool sdf,
   auto* data = arena->Make<TextGeometryData>();
   data->glyph_rects = {{
       GlyphRect{Vec4{0.f, 0.f, 16.f, 16.f}, Vec2{0.f, 0.f}, Vec2{1.f, 1.f}},
-      paint,
-      Matrix{},
+      paint.GetColor4f(),
+      paint.GetColorSpace(),
   }};
   data->effect = effect;
   if (paint.GetShader() != nullptr && !emoji) {

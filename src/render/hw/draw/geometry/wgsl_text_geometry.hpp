@@ -8,14 +8,14 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <skity/graphic/color.hpp>
+#include <skity/graphic/color_space.hpp>
 #include <vector>
 
 #include "src/gpu/gpu_sampler.hpp"
 #include "src/gpu/gpu_texture.hpp"
 #include "src/render/hw/draw/hw_wgsl_geometry.hpp"
 #include "src/render/hw/hw_pipeline_key.hpp"
-#include "src/utils/array_list.hpp"
-#include "src/utils/batch_group.hpp"
 
 namespace skity {
 
@@ -45,7 +45,13 @@ enum class TextAtlasEffect {
 struct TextGeometryData {
   using BatchedTexture = std::array<std::shared_ptr<GPUTexture>, 4>;
 
-  std::vector<BatchGroup<GlyphRect>> glyph_rects;
+  struct Glyph {
+    GlyphRect item;
+    Color4f color;
+    std::shared_ptr<const ColorSpace> space;
+  };
+
+  std::vector<Glyph> glyph_rects;
   BatchedTexture textures;
   std::shared_ptr<GPUSampler> sampler;
   TextAtlasEffect effect = TextAtlasEffect::kA8Coverage;

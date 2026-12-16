@@ -133,6 +133,7 @@ add_executable(skity_unit_test
     text/glyph_fallback_test.cc
     text/glyph_run_test.cc
     text/drawable_glyph_run_test.cc
+    text/prepared_text_cache_test.cc
     text/scaler_context_cache_test.cc
     text/text_blob_test.cc
     text/text_run_test.cc

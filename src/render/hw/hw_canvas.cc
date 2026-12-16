@@ -449,6 +449,37 @@ void HWCanvas::OnDrawRect(Rect const& rect, Paint const& paint) {
   DrawRectShape(rect, paint);
 }
 
+void HWCanvas::OnDrawBlob(const std::shared_ptr<TextBlob>& blob, float x,
+                          float y, const Paint& paint) {
+  if (!CurrentLayer()) {
+    return;
+  }
+  auto* gpu = surface_->GetGPUContext();
+  auto& manager = *gpu->GetAtlasManager();
+  auto& cache = manager.GetPreparedTextCache();
+  if (cache.Enabled() && CurrentLayer() == root_layer_ &&
+      !NeesOffScreenLayer(paint)) {
+    GlyphRunBuildContext build{manager, *arena_allocator_, ctx_scale_,
+                               CurrentMatrix()};
+    const GlyphDrawContext draw{*arena_allocator_, Matrix{},
+                                build.local_to_raster,
+                                gpu->IsEnableTextLinearFilter()};
+    PreparedTextCapture capture;
+    if (cache.TryRecord(blob, x, y, paint, build, draw, *this, capture)) {
+      return;
+    }
+    if (capture.count) {
+      AutoCanvasRestore restore(this, false);
+      VisitBlobRuns(*blob, x, y, paint, [&](const GlyphRunInput& input) {
+        cache.BuildAndRecord(input, paint, build, draw, *this, capture);
+        return true;
+      });
+      return;
+    }
+  }
+  OnDrawBlob(blob.get(), x, y, paint);
+}
+
 void HWCanvas::OnDrawBlob(const TextBlob* blob, float x, float y,
                           Paint const& paint) {
   SKITY_TRACE_EVENT(HWCanvas_OnDrawBlob);
