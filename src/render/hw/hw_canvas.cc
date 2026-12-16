@@ -34,6 +34,7 @@
 #include "src/render/hw/layer/hw_filter_layer.hpp"
 #include "src/render/paint_order.hpp"
 #include "src/render/shape.hpp"
+#include "src/render/text/atlas_glyph_run.hpp"
 #include "src/render/text/direct_glyph_run.hpp"
 #include "src/render/text/glyph_run.hpp"
 #include "src/text/glyph_drawable.hpp"
@@ -644,6 +645,19 @@ void HWCanvas::DrawGlyphsInternal(const GlyphRunInput& input,
   for (const auto* run : glyph_runs) {
     run->Record(draw_context, *this);
   }
+}
+
+bool HWCanvas::TryAppendDirect(const DirectGlyphDraw& draw) {
+  auto* layer = CurrentLayer();
+  if (!layer || layer != root_layer_) {
+    return false;
+  }
+  const auto& caps = surface_->GetGPUContext()->GetGPUDevice()->GetCaps();
+  auto plan = ResolveHWBlendPlan(BlendMode::kSrcOver, true,
+                                 IsPaintSourceOpaque(draw.paint), caps,
+                                 layer->SupportsTextureCopyDstRead());
+  return plan && plan->dst_read_strategy == DstReadStrategy::kNonRequired &&
+         layer->TryAppendDirect(draw, *plan, GetCanvasSampleCount());
 }
 
 void HWCanvas::SubmitAtlas(const GlyphAtlasDraw& operation) {

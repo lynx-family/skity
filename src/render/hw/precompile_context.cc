@@ -293,11 +293,6 @@ void PrecompileTextStep(HWDrawStepContext* ctx, const Paint& paint, bool sdf,
   const auto blend_plan = ResolvePrecompileBlendPlan(
       ctx->context, paint.GetBlendMode(), has_fragment_mask, source_is_opaque);
   auto* data = arena->Make<TextGeometryData>();
-  data->glyph_rects = {{
-      GlyphRect{Vec4{0.f, 0.f, 16.f, 16.f}, Vec2{0.f, 0.f}, Vec2{1.f, 1.f}},
-      paint.GetColor4f(),
-      paint.GetColorSpace(),
-  }};
   data->effect = effect;
   if (paint.GetShader() != nullptr && !emoji) {
     data->layer_to_local = Matrix{};

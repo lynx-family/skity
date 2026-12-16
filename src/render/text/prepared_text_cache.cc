@@ -42,8 +42,7 @@ bool Eligible(const TextBlob& blob, float x, float y, const Paint& paint,
   if (blob.GetTextRun().size() != 1 || !build.options.direct ||
       !std::isfinite(x) || !std::isfinite(y) || !matrix.OnlyTranslate() ||
       !matrix.IsFinite() || !std::isfinite(build.device_scale) ||
-      build.device_scale <= 0 || !paint.IsAntiAlias() ||
-      paint.GetStyle() != Paint::kFill_Style ||
+      build.device_scale <= 0 || paint.GetStyle() != Paint::kFill_Style ||
       paint.GetBlendMode() != BlendMode::kSrcOver || paint.GetPathEffect() ||
       paint.GetShader() || paint.GetMaskFilter() || paint.GetColorFilter() ||
       paint.GetImageFilter()) {
@@ -188,6 +187,7 @@ bool PreparedTextCache::TryRecord(const std::shared_ptr<TextBlob>& blob,
   const size_t base =
       (Hash32(&address, sizeof(address)) % bucket_count_) * kWays;
   Slot* victim = nullptr;
+  bool victim_expired = false;
   for (size_t i = base; i < base + kWays; ++i) {
     auto& slot = slots_[i];
     if (!slot.owner.owner_before(blob) && !blob.owner_before(slot.owner) &&
@@ -225,8 +225,14 @@ bool PreparedTextCache::TryRecord(const std::shared_ptr<TextBlob>& blob,
       capture.count = static_cast<uint32_t>(run.GetGlyphInfo().size());
       return false;
     }
-    if (slot.owner.expired() ||
-        (frame_ - slot.last > 1 && (!victim || slot.last < victim->last))) {
+    if (slot.owner.expired()) {
+      // Reusing a dead entry also returns its bytes to the cache budget.
+      if (!victim_expired || !victim->entry) {
+        victim = &slot;
+        victim_expired = true;
+      }
+    } else if (!victim_expired && frame_ - slot.last > 1 &&
+               (!victim || slot.last < victim->last)) {
       victim = &slot;
     }
   }

@@ -19,6 +19,7 @@ class AtlasManager;
 class HWDraw;
 class GlyphDrawable;
 struct PreparedTextCapture;
+struct DirectGlyphDraw;
 
 // Borrowed input, used only during Build(). Subruns own their prepared data.
 struct GlyphRunInput {
@@ -83,6 +84,8 @@ struct GlyphAtlasDraw {
 class GlyphDrawTarget {
  public:
   virtual ~GlyphDrawTarget() = default;
+  // False leaves the incoming batch untouched for normal submission.
+  virtual bool TryAppendDirect(const DirectGlyphDraw&) { return false; }
   virtual void SubmitAtlas(const GlyphAtlasDraw& operation) = 0;
   virtual void SubmitPath(const Path& path, const Paint& paint,
                           const Matrix& local_to_layer) = 0;

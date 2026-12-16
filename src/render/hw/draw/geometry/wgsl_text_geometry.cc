@@ -4,7 +4,10 @@
 
 #include "src/render/hw/draw/geometry/wgsl_text_geometry.hpp"
 
+#include <type_traits>
+
 #include "src/graphic/color_transform.hpp"
+#include "src/logging.hpp"
 #include "src/render/hw/draw/wgx_utils.hpp"
 #include "src/render/hw/hw_draw.hpp"
 #include "src/render/hw/hw_stage_buffer.hpp"
@@ -21,6 +24,8 @@ struct Instance {
   Vec4 color;
 };
 
+static_assert(std::is_trivially_copyable_v<GlyphRect>);
+static_assert(sizeof(GlyphRect) == 32);
 static_assert(sizeof(Instance) == 48);
 
 }  // namespace
@@ -240,19 +245,32 @@ void WGSLTextGeometry::PrepareCMD(Command* cmd, HWDrawContext* context,
   cmd->index_buffer = context->static_buffer->GetUnitQuadIndexBufferView();
   cmd->index_count = cmd->index_buffer.range / sizeof(uint32_t);
 
-  context->stageBuffer->BeginWritingInstance(
-      data_.glyph_rects.size() * sizeof(Instance), alignof(Instance));
-  for (auto& glyph_rect : data_.glyph_rects) {
-    const auto color =
-        ColorTransformSteps::Resolve(glyph_rect.space, context->target_space)
-            .Apply(glyph_rect.color);
-    context->stageBuffer->AppendInstance<Instance>(
-        glyph_rect.item.vertex_coord,
-        Vec4{glyph_rect.item.texture_coord_tl,
-             glyph_rect.item.texture_coord_br},
-        color);
+  auto* stage_buffer = context->stageBuffer;
+  stage_buffer->BeginWritingInstance(data_.quads.size() * sizeof(Instance),
+                                     alignof(Instance));
+  size_t index = 0;
+  auto write_span = [&](const TextGeometryData::ColorSpan& span) {
+    // The target space is only known at submission.
+    auto color = span.color;
+    if (span.space != context->target_space) {
+      color = ColorTransformSteps::Resolve(span.space, context->target_space)
+                  .Apply(color);
+    }
+    const size_t end = index + span.count;
+    DEBUG_CHECK(end <= data_.quads.size());
+    for (; index < end; ++index) {
+      const auto& quad = data_.quads[index];
+      stage_buffer->AppendInstance<Instance>(
+          quad.vertex_coord, Vec4{quad.texture_coord_tl, quad.texture_coord_br},
+          color);
+    }
+  };
+  write_span(data_.first_span);
+  for (const auto& span : data_.additional_spans) {
+    write_span(span);
   }
-  auto instance_buffer_view = context->stageBuffer->EndWritingInstance();
+  DEBUG_CHECK(index == data_.quads.size());
+  auto instance_buffer_view = stage_buffer->EndWritingInstance();
   cmd->instance_count = instance_buffer_view.range / sizeof(Instance);
   cmd->instance_buffer = instance_buffer_view;
 

@@ -6,6 +6,7 @@
 #define SRC_RENDER_HW_DRAW_GEOMETRY_WGSL_TEXT_GEOMETRY_HPP
 
 #include <array>
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <skity/graphic/color.hpp>
@@ -45,18 +46,23 @@ enum class TextAtlasEffect {
 struct TextGeometryData {
   using BatchedTexture = std::array<std::shared_ptr<GPUTexture>, 4>;
 
-  struct Glyph {
-    GlyphRect item;
+  struct ColorSpan {
+    size_t count = 0;
     Color4f color;
     std::shared_ptr<const ColorSpace> space;
   };
 
-  std::vector<Glyph> glyph_rects;
   BatchedTexture textures;
   std::shared_ptr<GPUSampler> sampler;
   TextAtlasEffect effect = TextAtlasEffect::kA8Coverage;
   // Maps layer-space positions back to the paint shader's draw-local space.
   std::optional<Matrix> layer_to_local;
+
+  std::vector<GlyphRect> quads{};
+  // Spans cover quads in draw order. Keep the first inline so a single
+  // source color needs no extra allocation.
+  ColorSpan first_span{};
+  std::vector<ColorSpan> additional_spans{};
 };
 
 class WGSLTextGeometry : public HWWGSLGeometry {

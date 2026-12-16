@@ -147,29 +147,24 @@ class HWDraw {
     requires_non_overlapping_draws_ = requires_non_overlapping_draws;
   }
 
+  bool CanMerge(HWDrawType type, const HWDraw* clip, const Rect& scissor,
+                const HWBlendPlan& plan, bool non_overlapping,
+                const Rect& bounds) const {
+    return type != HWDrawType::kUnknow && GetDrawType() == type &&
+           GetClipDraw() == clip && GetScissorBox() == scissor &&
+           blend_plan_ == plan &&
+           requires_non_overlapping_draws_ == non_overlapping &&
+           (!non_overlapping || !Rect::Intersect(layer_space_bounds_, bounds));
+  }
+
   // The incoming draw has not been merged or added to the pass.
   bool MergeIfPossible(HWDraw* draw) {
-    if (GetDrawType() != draw->GetDrawType() ||
-        GetDrawType() == HWDrawType::kUnknow) {
+    if (!CanMerge(draw->GetDrawType(), draw->GetClipDraw(),
+                  draw->GetScissorBox(), draw->blend_plan_,
+                  draw->requires_non_overlapping_draws_,
+                  draw->layer_space_bounds_)) {
       return false;
     }
-
-    if (GetClipDraw() != draw->GetClipDraw() ||
-        GetScissorBox() != draw->GetScissorBox()) {
-      return false;
-    }
-
-    if (blend_plan_ != draw->blend_plan_) {
-      return false;
-    }
-
-    if (requires_non_overlapping_draws_ !=
-            draw->requires_non_overlapping_draws_ ||
-        (requires_non_overlapping_draws_ &&
-         Rect::Intersect(layer_space_bounds_, draw->layer_space_bounds_))) {
-      return false;
-    }
-
     bool merged = OnMergeIfPossible(draw);
     if (merged) {
       layer_space_bounds_.Join(draw->layer_space_bounds_);

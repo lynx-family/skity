@@ -8,7 +8,10 @@
 #include <skity/text/text_blob.hpp>
 #include <vector>
 
+#include "src/render/hw/hw_draw.hpp"
 #include "src/render/text/atlas/atlas_manager.hpp"
+#include "src/render/text/atlas_glyph_run.hpp"
+#include "src/render/text/direct_glyph_run.hpp"
 #include "test/ut/gpu/fake_gpu_context.hpp"
 #include "test/ut/text/glyph_test_typeface.hpp"
 #include "test/ut/text/recording_glyph_draw_target.hpp"
@@ -152,6 +155,117 @@ TEST_F(PreparedTextCacheTest, OnlyUpgradesBetweenFlushesAndChecksOwner) {
   EXPECT_EQ(Lookups(), count + 6);
 }
 
+TEST_F(PreparedTextCacheTest, ReclaimsNewerExpiredEntryBeforeOlderLiveEntries) {
+  // A single eight-way bucket fills from the last empty slot down to way 0.
+  cache->SetBudget(3 * 1024);
+  std::vector<std::shared_ptr<TextBlob>> live;
+  for (int i = 0; i < 7; ++i) {
+    live.push_back(MakeBlob({0}));
+  }
+  auto draw_live = [&](Canvas* canvas) {
+    for (const auto& label : live) {
+      canvas->DrawTextBlob(label, 8, 40, paint);
+    }
+  };
+  size_t live_bytes = 0;
+  for (int i = 0; i < 2; ++i) {
+    auto* canvas = surface->LockCanvas();
+    draw_live(canvas);
+    live_bytes = cache->BytesUsed();
+    Draw(canvas);
+    Finish(canvas, *surface);
+  }
+  ASSERT_GT(cache->BytesUsed(), live_bytes);
+
+  // Refresh only way 0, then drop its owner after the frame-end sweep.
+  Frame();
+  blob = MakeBlob({1});
+  auto* canvas = surface->LockCanvas();
+  Draw(canvas);
+  EXPECT_EQ(cache->BytesUsed(), live_bytes);
+  const auto before = Lookups();
+  draw_live(canvas);
+  EXPECT_EQ(Lookups(), before);
+  Finish(canvas, *surface);
+}
+
+TEST_F(PreparedTextCacheTest, ReclaimsExpiredEntryBeforeEmptySlot) {
+  cache->SetBudget(3 * 1024);
+  auto* canvas = surface->LockCanvas();
+  // Leave a hole after the blob in scan order once the first owner expires.
+  auto first = MakeBlob({0});
+  canvas->DrawTextBlob(first, 8, 40, paint);
+  Draw(canvas);
+  first.reset();
+  const auto index = cache->BytesUsed();
+  Finish(canvas, *surface);
+  Frame();
+  ASSERT_GT(cache->BytesUsed(), index);
+
+  blob = MakeBlob({1});
+  canvas = surface->LockCanvas();
+  Draw(canvas);
+  EXPECT_EQ(cache->BytesUsed(), index);
+  Finish(canvas, *surface);
+}
+
+TEST_F(PreparedTextCacheTest, ReplayedBatchMatchesDirectRunAndStaysOwned) {
+  ArenaAllocator arena;
+  const auto& run = blob->GetTextRun().front();
+  GlyphRunInput input{2,
+                      run.GetGlyphInfo().data(),
+                      {0, 0, 0, 1},
+                      run.GetPosX().data(),
+                      run.GetPosY().data(),
+                      font};
+  const auto transform = Matrix::Translate(-.375f, 47.125f);
+  GlyphRunBuildContext build{*manager, arena, 1.25f, transform};
+  PreparedTextCapture capture;
+  capture.count = input.count;
+  build.capture = &capture;
+  auto runs = GlyphRunBuilder::Build(input, paint, build);
+  ASSERT_EQ(runs.size(), 1u);
+  ASSERT_NE(capture.run, nullptr);
+  GlyphDrawContext draw{arena, {}, transform, false};
+  const auto cold = RecordAtlasGlyphRun(*capture.run, draw);
+  auto batch = std::move(*capture.run).TakeBatch();
+  ASSERT_EQ(batch.quads.size(), 2u);
+  const auto* original = batch.quads.data();
+  const auto lookups = Lookups();
+  class AppendingTarget final : public RecordingGlyphDrawTarget {
+   public:
+    explicit AppendingTarget(const GlyphRect* expected) : expected_(expected) {}
+    bool TryAppendDirect(const DirectGlyphDraw& incoming) override {
+      EXPECT_EQ(incoming.quads.data(), expected_);
+      ++appends;
+      return true;
+    }
+    int appends = 0;
+
+   private:
+    const GlyphRect* expected_;
+  } appending(original);
+  ASSERT_TRUE(ReplayDirectA8(*atlas, batch, paint, draw, appending));
+  EXPECT_EQ(appending.appends, 1);
+  EXPECT_TRUE(appending.atlas_draws.empty());
+
+  for (bool linear : {false, true}) {
+    draw.linear_filter = linear;
+    RecordingGlyphDrawTarget target;
+    ASSERT_TRUE(ReplayDirectA8(*atlas, batch, paint, draw, target));
+    ASSERT_EQ(target.atlas_draws.size(), 1u);
+    const auto& hot = target.atlas_draws.front();
+    EXPECT_EQ(hot.draw->GetTransform(), cold.draw->GetTransform());
+    EXPECT_EQ(hot.layer_bounds, cold.layer_bounds);
+    EXPECT_EQ(hot.blend_mode, cold.blend_mode);
+    EXPECT_EQ(hot.has_coverage, cold.has_coverage);
+    EXPECT_EQ(hot.source_opaque, cold.source_opaque);
+    EXPECT_EQ(batch.quads.data(), original);
+    EXPECT_EQ(batch.quads.size(), 2u);
+    EXPECT_EQ(Lookups(), lookups);
+  }
+}
+
 TEST_F(PreparedTextCacheTest, SharesIndependentPinsAndRebuildsAfterEviction) {
   Frame();
   Frame();
@@ -180,6 +294,42 @@ TEST_F(PreparedTextCacheTest, SharesIndependentPinsAndRebuildsAfterEviction) {
   EXPECT_EQ(cache->BytesUsed(), 0u);
 }
 
+TEST_F(PreparedTextCacheTest, RebuildsTheSameBlobForEachNewContext) {
+  Frame();
+  Frame();
+  const auto original_bytes = cache->BytesUsed();
+  ASSERT_GT(original_bytes, 0u);
+  for (size_t budget : {128u * 1024, 256u * 1024}) {
+    FakeGPUContext other;
+    ASSERT_TRUE(other.Init());
+    auto* other_manager = other.GetAtlasManager();
+    auto& other_cache = other_manager->GetPreparedTextCache();
+    other_cache.SetBudget(budget);
+    EXPECT_EQ(other_cache.BytesUsed(), 0u);
+    GPUSurfaceDescriptor desc;
+    desc.width = desc.height = 320;
+    desc.content_scale = 1.f;
+    auto target = other.CreateSurface(&desc);
+    ASSERT_TRUE(target);
+    for (int i = 0; i < 3; ++i) {
+      auto* canvas = target->LockCanvas();
+      Draw(canvas);
+      Finish(canvas, *target);
+      EXPECT_EQ(other.device()->last_instance_counts(),
+                std::vector<uint32_t>{2});
+      Frame();
+    }
+    const auto stats = other_manager->GetAtlas(AtlasFormat::A8)->GetStats();
+    EXPECT_EQ(stats.glyph_hits + stats.glyph_misses, 4u);
+    EXPECT_GT(other_cache.BytesUsed(), 0u);
+    EXPECT_LE(other_cache.BytesUsed(), budget);
+    other_cache.SetBudget(0);
+    EXPECT_EQ(other_cache.BytesUsed(), 0u);
+    EXPECT_EQ(cache->BytesUsed(), original_bytes);
+    EXPECT_EQ(Lookups(), 4u);
+  }
+}
+
 TEST_F(PreparedTextCacheTest, ColorSamplerAndDensityAreEvaluatedOnEachDraw) {
   Frame();
   Frame();
@@ -200,6 +350,27 @@ TEST_F(PreparedTextCacheTest, ColorSamplerAndDensityAreEvaluatedOnEachDraw) {
   EXPECT_EQ(gpu.device()->last_instance_counts(), std::vector<uint32_t>{2});
 }
 
+TEST_F(PreparedTextCacheTest, ReplaysDefaultPaintAcrossAntiAliasChanges) {
+  paint = Paint{};
+  ASSERT_FALSE(paint.IsAntiAlias());
+  Frame();
+  const auto index = cache->BytesUsed();
+  ASSERT_GT(index, 0u);
+  Frame();
+  const auto prepared = cache->BytesUsed();
+  ASSERT_GT(prepared, index);
+  const auto uploads = atlas->GetStats().upload_calls;
+  for (bool aa : {false, true, false}) {
+    SCOPED_TRACE(aa);
+    paint.SetAntiAlias(aa);
+    Frame();
+    EXPECT_EQ(Lookups(), 4u);
+    EXPECT_EQ(atlas->GetStats().upload_calls, uploads);
+    EXPECT_EQ(cache->BytesUsed(), prepared);
+    EXPECT_EQ(gpu.device()->last_instance_counts(), std::vector<uint32_t>{2});
+  }
+}
+
 TEST_F(PreparedTextCacheTest, BypassesUnsupportedStatesAndInputs) {
   auto* canvas = surface->LockCanvas();
   auto draw = [&] { canvas->DrawTextBlob(blob, 0, 40, paint); };
@@ -211,9 +382,6 @@ TEST_F(PreparedTextCacheTest, BypassesUnsupportedStatesAndInputs) {
   canvas->SaveLayer(Rect::MakeWH(100, 100), Paint{});
   draw();
   canvas->Restore();
-  paint.SetAntiAlias(false);
-  draw();
-  paint.SetAntiAlias(true);
   paint.SetStyle(Paint::kStroke_Style);
   draw();
   paint.SetStyle(Paint::kFill_Style);
@@ -230,6 +398,23 @@ TEST_F(PreparedTextCacheTest, BypassesUnsupportedStatesAndInputs) {
   draw();
   EXPECT_EQ(cache->BytesUsed(), 0u);
   Finish(canvas, *surface);
+}
+
+TEST_F(PreparedTextCacheTest, AntiAliasChangesNeverReplayMixedPathFallback) {
+  auto face = std::make_shared<GlyphTestTypeface>(
+      std::vector<TestGlyphSpec>{{}, {600.f, 20.f, true}});
+  font = Font(face, 20);
+  blob = MakeBlob({0, 1});
+  paint = Paint{};
+  Frame();
+  const auto index = cache->BytesUsed();
+  ASSERT_GT(index, 0u);
+  Frame();
+  paint.SetAntiAlias(true);
+  Frame();
+  EXPECT_GT(face->state->path_requests, 0u);
+  EXPECT_EQ(face->state->image_requests[1], 3u);
+  EXPECT_EQ(cache->BytesUsed(), index);
 }
 
 TEST_F(PreparedTextCacheTest, NoPartialBatchForSpacesOrMultipleGroups) {

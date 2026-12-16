@@ -112,6 +112,8 @@ class HWCanvas : public Canvas, private GlyphDrawTarget {
 
   bool TryPromoteInitialClear(const Paint& paint, const Rect* rect = nullptr);
 
+  bool TryAppendDirect(const DirectGlyphDraw& draw) override;
+
   void SubmitAtlas(const GlyphAtlasDraw& operation) override;
 
   void SubmitPath(const Path& path, const Paint& paint,

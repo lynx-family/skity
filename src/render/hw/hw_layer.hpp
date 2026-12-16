@@ -24,6 +24,7 @@ namespace skity {
 
 class GPUDevice;
 class GPUContext;
+struct DirectGlyphDraw;
 
 enum class LayerRTOrigin {
   kTopLeft,
@@ -53,6 +54,8 @@ class HWLayer : public HWDraw {
   HWLayerState* GetState();
 
   void AddDraw(HWDraw* draw);
+  bool TryAppendDirect(const DirectGlyphDraw& draw, const HWBlendPlan& plan,
+                       uint32_t samples);
 
   void AddClip(HWDraw* draw);
 
@@ -161,6 +164,8 @@ class HWLayer : public HWDraw {
 
  private:
   void FlushPendingClip();
+
+  Rect ClampDrawBounds(Rect bounds) const;
 
   bool TryMerge(HWDraw* draw);
 

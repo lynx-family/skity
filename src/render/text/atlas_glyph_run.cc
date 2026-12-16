@@ -66,51 +66,76 @@ bool AtlasGlyphRun::RecordChecked(const GlyphDrawContext& context,
                                   GlyphDrawTarget& target) const {
   SKITY_TRACE_EVENT(AtlasGlyphRun_Record);
   const auto params = GetDrawParams(context);
-  if (!params || batch_.quads.empty()) {
+  return params && RecordAtlasBatch(atlas_, batch_, paint_, is_stroke_, effect_,
+                                    *params, context, target);
+}
+
+bool RecordAtlasBatch(Atlas& atlas, const AtlasGlyphBatch& batch,
+                      const Paint& paint, bool is_stroke,
+                      TextAtlasEffect effect,
+                      const AtlasGlyphDrawParams& params,
+                      const GlyphDrawContext& context,
+                      GlyphDrawTarget& target) {
+  if (batch.quads.empty()) {
     return false;
   }
 
-  if (!atlas_.UploadAtlas(batch_.group_index)) {
+  if (!atlas.UploadAtlas(batch.group_index)) {
     return false;
   }
-  auto textures = atlas_.GetGPUTexture(batch_.group_index);
+  const auto& textures = atlas.GetGPUTexture(batch.group_index);
   if (!textures[0]) {
     return false;
   }
   for (size_t i = 0; i < textures.size(); ++i) {
-    if ((batch_.used_texture_mask & (1u << i)) && !textures[i]) {
+    if ((batch.used_texture_mask & (1u << i)) && !textures[i]) {
       return false;
     }
   }
-  auto sampler = atlas_.GetGPUSampler(batch_.group_index, params->filter);
+  const auto& sampler = atlas.GetGPUSampler(batch.group_index, params.filter);
   if (!sampler) {
     return false;
   }
 
-  Paint draw_paint = paint_;
-  if (effect_ != TextAtlasEffect::kSDFCoverage) {
+  const bool direct =
+      batch.direct_a8 && paint.GetStyle() == Paint::kFill_Style &&
+      paint.GetBlendMode() == BlendMode::kSrcOver && !paint.GetShader() &&
+      !paint.GetColorFilter() && !paint.GetImageFilter() &&
+      !paint.GetMaskFilter() && !paint.GetPathEffect();
+  if (direct) {
+    // A fill-only draw already selects its source color and color space.
+    if (target.TryAppendDirect(
+            {params, batch.quads, paint, textures, sampler})) {
+      return true;
+    }
+  }
+
+  Paint draw_paint = paint;
+  if (effect != TextAtlasEffect::kSDFCoverage) {
     const auto color =
-        is_stroke_ ? paint_.GetStrokeColor() : paint_.GetFillColor();
+        is_stroke ? paint.GetStrokeColor() : paint.GetFillColor();
     // The copied color carries its recorded space with it: every setter
     // states the space explicitly.
     draw_paint.SetColor4f(Color4f{color.x, color.y, color.z, color.w},
-                          paint_.GetColorSpace());
+                          paint.GetColorSpace());
   }
-  const bool has_coverage = effect_ == TextAtlasEffect::kA8Coverage ||
-                            effect_ == TextAtlasEffect::kSDFCoverage;
+  const bool has_coverage = effect == TextAtlasEffect::kA8Coverage ||
+                            effect == TextAtlasEffect::kSDFCoverage;
   std::optional<Matrix> layer_to_local;
-  if (has_coverage && paint_.GetShader()) {
+  if (has_coverage && paint.GetShader()) {
     Matrix inverse;
-    params->local_to_layer.InvertZ0Plane(&inverse);
+    params.local_to_layer.InvertZ0Plane(&inverse);
     layer_to_local = inverse;
   }
 
+  // Only a new draw takes a copy of the bindings, moved into its geometry.
   auto* draw = context.arena.Make<HWDynamicTextDraw>(
-      params->draw_transform, params->quad_transform, batch_.quads, draw_paint,
-      textures, sampler, effect_, is_stroke_, layer_to_local);
-  target.SubmitAtlas({draw, paint_.ComputeFastBounds(params->layer_bounds),
-                      paint_.GetBlendMode(), has_coverage,
-                      has_coverage && IsPaintSourceOpaque(paint_)});
+      params.draw_transform, params.quad_transform, batch.quads, draw_paint,
+      textures, sampler, effect, is_stroke, layer_to_local);
+  draw->SetDirectAppendEnabled(direct);
+  target.SubmitAtlas({draw, paint.ComputeFastBounds(params.layer_bounds),
+                      paint.GetBlendMode(), has_coverage,
+                      has_coverage && IsPaintSourceOpaque(paint)});
   return true;
 }
 

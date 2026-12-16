@@ -60,10 +60,11 @@ class Atlas {
 
   bool UploadAtlas(uint32_t group_index);
   Vec2 CalculateUV(uint32_t bitmap_index, uint32_t x, uint32_t y);
-  std::array<std::shared_ptr<GPUTexture>,
-             AtlasConfig::MAX_NUM_TEXTURE_PER_ATLAS>
-  GetGPUTexture(uint32_t group_index) const;
-  std::shared_ptr<GPUSampler> GetGPUSampler(
+
+  // Borrow bindings while the group is pinned. Deferred draws must own a
+  // snapshot, since later uploads can populate more texture slots.
+  const AtlasTextureArray::Textures& GetGPUTexture(uint32_t group_index) const;
+  const std::shared_ptr<GPUSampler>& GetGPUSampler(
       uint32_t group_index,
       GPUFilterMode filter_mode = GPUFilterMode::kNearest);
   std::array<std::shared_ptr<GPUSampler>,
@@ -106,6 +107,8 @@ class Atlas {
     std::array<uint32_t, 3> writable_tiles{kInvalidTileIndex, kInvalidTileIndex,
                                            kInvalidTileIndex};
     uint32_t tile_count = 0;
+    // Group-local bits for tiles with an unsubmitted dirty rectangle.
+    uint64_t dirty_tiles = 0;
     uint64_t last_used_frame = 0;
     uint64_t last_used_ms = 0;
   };
