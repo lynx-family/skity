@@ -287,6 +287,39 @@ TEST_F(AtlasCorrectnessMetalTest, PreparedTextMatchesDirectAcrossPaintAntiAliasC
   EXPECT_EQ(stats.glyph_hits + stats.glyph_misses, 2u);
 }
 
+TEST_F(AtlasCorrectnessMetalTest, ScrollAfterRestMatchesDirectAcrossAtlasTextures) {
+  constexpr uint32_t width = kColumns * kCell;
+  auto target = MakeTarget(*context_, width, kCell);
+  auto other = MTLContextCreate(device_, queue_);
+  ASSERT_TRUE(other);
+  auto reference = MakeTarget(*other, width, kCell);
+  ASSERT_TRUE(target.surface && reference.surface);
+
+  // The last glyph lands in a different texture, encoded in the high bits of U.
+  std::vector<GlyphID> ids(glyphs_.begin(), glyphs_.begin() + kColumns);
+  std::vector<float> x;
+  for (uint32_t i = 0; i < kColumns; ++i) {
+    x.push_back(i * kCell + 4.f);
+  }
+  auto blob = std::make_shared<TextBlob>(
+      std::vector<TextRun>{TextRun(font_, ids, x, std::vector<float>(kColumns, 0.f))});
+  for (float y : {284.f, 284.f, 283.25f, 280.f, 284.f}) {
+    SCOPED_TRACE(y);
+    auto* canvas = reference.Begin();
+    canvas->DrawTextBlob(blob.get(), 0, y, paint_);
+    reference.Flush(canvas);
+    const auto expected = Read(reference);
+    CheckInk(expected, width, kColumns);
+    canvas = target.Begin();
+    canvas->DrawTextBlob(blob, 0, y, paint_);
+    target.Flush(canvas);
+    ExpectPixels(Read(target), expected, width);
+  }
+  const auto stats = GetAtlas().GetStats();
+  EXPECT_GT(stats.live_bitmap_count, GetAtlas().GetConfig().max_num_bitmap_per_texture);
+  EXPECT_EQ(stats.glyph_hits + stats.glyph_misses, 2u * kColumns);
+}
+
 TEST_F(AtlasCorrectnessMetalTest, StaticCJKPageIsPixelExactAcrossFrames) {
   constexpr uint32_t width = kColumns * kCell;
   constexpr uint32_t height = 4 * kCell;

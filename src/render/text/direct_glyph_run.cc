@@ -78,6 +78,9 @@ std::vector<PreparedDirectGlyph> PrepareDirectGlyphs(
       input.font.IsBaselineSnap(), context.local_to_raster);
 
   Atlas& atlas = *context.atlas_manager.GetAtlas(format);
+  auto* placements = context.capture && context.capture->count == input.count
+                         ? context.capture->placements
+                         : nullptr;
   for (uint32_t index = 0; index < input.count; ++index) {
     const Vec2 local_position{input.position_x[index] + input.origin.x,
                               input.position_y[index] + input.origin.y};
@@ -100,6 +103,10 @@ std::vector<PreparedDirectGlyph> PrepareDirectGlyphs(
       continue;
     }
     const auto& region = glyph.atlas.region;
+    if (placements) {
+      placements[index] = {region.origin_x, region.origin_y, position.x_phase,
+                           position.y_phase};
+    }
     const Vec2 top_left = position.position - origin_offset +
                           Vec2{region.origin_x, -region.origin_y};
     glyph.bounds = Rect::MakeXYWH(top_left.x, top_left.y,
