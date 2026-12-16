@@ -242,7 +242,7 @@ if(${SKITY_SW_ACCEL})
     # sw_accel_switch.cc): skity_unit_test / skity_micro_bench link the
     # archive statically and would otherwise own a second, divergent copy of
     # the state their A/B arms toggle.
-    target_sources(skity PRIVATE src/render/sw/accel/sw_accel_switch.cc)
+    target_sources(skity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/render/sw/accel/sw_accel_switch.cc)
     target_compile_definitions(skity PUBLIC -DSKITY_SW_ACCEL=1)
   else()
     message(STATUS
