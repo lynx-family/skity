@@ -528,7 +528,24 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
                                 Shader::GradientType type,
                                 const Matrix& device_to_local)
       : GradientColorBrush(spans, bitmap, color_filter, blend, info, type),
-        device_to_local_(device_to_local) {}
+        device_to_local_(device_to_local) {
+    // The scalar twin that renders when the accelerator is disabled, trips
+    // its Validate fuse, or rejects this configuration at draw time. The
+    // factory only creates this brush for linear / radial gradients, so the
+    // fallback is always the matching real legacy brush - falling through
+    // to the base SWSpanBrush loop would call GradientColorBrush's
+    // transparent unsupported-type stub instead and draw nothing.
+    switch (type) {
+      case Shader::GradientType::kRadial:
+        fallback_ = std::make_unique<RadialGradientColorBrush>(
+            spans, bitmap, color_filter, blend, info, type, device_to_local);
+        break;
+      default:
+        fallback_ = std::make_unique<LinearGradientColorBrush>(
+            spans, bitmap, color_filter, blend, info, type, device_to_local);
+        break;
+    }
+  }
 
   ~AcceleratedGradientColorBrush() override = default;
 
@@ -566,7 +583,7 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
       }
       // Disabled or unavailable at draw time; nothing has been written yet.
     }
-    SWSpanBrush::Brush();
+    fallback_->Brush();
   }
 
  private:
@@ -633,6 +650,8 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
   }
 
   Matrix device_to_local_ = {};
+  // Matching real legacy brush; renders whenever the kernels do not.
+  std::unique_ptr<GradientColorBrush> fallback_;
   sw_accel::GradientParams params_ = {};
   std::vector<float> seg_start_;
   std::vector<float> seg_end_;

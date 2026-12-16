@@ -633,16 +633,21 @@ TEST(SWAccel, GradientCanvasAccelMatchesLegacy) {
   const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
   const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
   // The arms are two legitimate rounding implementations of the same
-  // gradient, so cross-compiler bit-exactness does not hold: on GCC / MSVC
-  // builds the legacy brush's scalar chain rounds differently than the
-  // vector chain on most gradient pixels (~+/-2, exact ratio drops to
-  // ~35%), and pixels straddling a repeat / mirror / decal fold can jump
-  // by the full inter-period delta when a 1-ulp t difference flips which
-  // side they sample. Statistical gates catch a wholesale-wrong arm while
-  // tolerating both classes: the mean per-channel difference and the
-  // fraction of pixels with a large difference. The precision contract is
-  // carried by the reference-level tests (GradientFetch..., bound 1) and
-  // the golden images.
+  // gradient, so cross-compiler bit-exactness does not hold: the legacy
+  // brush's scalar chain rounds differently than the vector chain on many
+  // gradient pixels (~+/-2), and pixels straddling a repeat / mirror /
+  // decal fold can jump by the full inter-period delta when a 1-ulp t
+  // difference flips which side they sample. Statistical gates catch a
+  // wholesale-wrong arm while tolerating both classes: the mean per-channel
+  // difference and the fraction of pixels with a large difference. The
+  // precision contract is carried by the reference-level tests
+  // (GradientFetch..., bound 1) and the golden images.
+  // NOTE: the toggle only reaches the renderer where the executable's
+  // SetEnabled symbol interposes the shared library's copy (Linux/Windows
+  // CI). On macOS the test binary carries a second copy of the switch (the
+  // kernel tests link skity_sw_accel directly), so both arms run the
+  // kernels there and the comparison is trivially exact; the series'
+  // single-mirror switch restores a meaningful local comparison.
   int64_t exact = 0;
   int64_t large = 0;
   int64_t total_diff = 0;
