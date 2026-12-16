@@ -10,13 +10,12 @@
 #include <skity/graphic/color_type.hpp>
 #include <skity/macros.hpp>
 
-#include "src/base/base_macros.hpp"
-
 namespace skity {
 
 PMColor PorterDuffBlend(PMColor src, PMColor dst, BlendMode mode);
 
-#if defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2)
+#if !defined(SKITY_SW_ACCEL) && \
+    (defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2))
 void PorterDuffBlendRow(const PMColor* src, uint32_t* dst, uint32_t len,
                         BlendMode mode, ColorType dst_color_type,
                         uint8_t coverage);

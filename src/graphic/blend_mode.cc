@@ -17,10 +17,12 @@
 #include "src/graphic/color_priv.hpp"
 #include "src/logging.hpp"
 
+#ifndef SKITY_SW_ACCEL
 #ifdef SKITY_ARM_NEON
 #include "src/graphic/color_priv_neon.hpp"
 #elif defined(SKITY_X86_SSE2)
 #include "src/graphic/color_priv_sse2.hpp"
+#endif
 #endif
 
 namespace skity {
@@ -250,6 +252,15 @@ PMColor PorterDuffBlend(PMColor src, PMColor dst, BlendMode mode) {
   }
 }
 
+#ifndef SKITY_SW_ACCEL
+// The SIMD row blenders are the fast path only on builds without the
+// Highway accelerator (Android today: NDK r21 cannot compile Highway,
+// so SKITY_SW_ACCEL is off and there is no kernel fast lane). On
+// accelerator builds the scalar formula is the single blending
+// semantics - the row formulas differ from it by +/-1, which would
+// make the accelerated and unaccelerated paths disagree on the same
+// machine. Once Android moves to NDK 24+ and enables the accelerator
+// this block drops out of that build too.
 #ifdef SKITY_ARM_NEON
 
 static uint8x8x4_t BlendEightPixels(uint8x8x4_t src, uint8x8x4_t dst,
@@ -428,5 +439,6 @@ void PorterDuffBlendRow(PMColor src, uint32_t* dst, uint32_t len,
 }
 
 #endif
+#endif  // !SKITY_SW_ACCEL
 
 }  // namespace skity

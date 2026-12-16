@@ -37,8 +37,12 @@ class SWRenderTarget {
  private:
   bool FastBlend(uint32_t x, uint32_t y, Color color, BlendMode blend);
 
+#if !defined(SKITY_SW_ACCEL) && \
+    (defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2))
   uint32_t* GetBlendDestination(uint32_t x, uint32_t y, uint32_t len,
                                 BlendMode blend) const;
+#endif
+
   Bitmap* bitmap_;
   uint8_t* pixel_addr_;
 };
