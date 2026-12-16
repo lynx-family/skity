@@ -238,6 +238,13 @@ void Canvas::DrawDRRect(RRect const &outer, RRect const &inner,
 }
 
 void Canvas::DrawPath(const Path &path, const Paint &paint) {
+  // A path with a NaN or infinite point has empty bounds, so a recording
+  // could not index it, while the stroker would still draw its finite
+  // segments. Draw nothing for it on every canvas.
+  if (!path.IsFinite()) {
+    return;
+  }
+
   this->OnDrawPath(path, paint);
 }
 

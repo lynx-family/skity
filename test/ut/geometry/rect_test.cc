@@ -289,6 +289,35 @@ TEST(Rect, SetBoundsSinglePoint) {
   EXPECT_TRUE(rect.IsEmpty());
 }
 
+TEST(Rect, SetBoundsCheckRejectsNonFinitePoints) {
+  const float non_finite[] = {std::numeric_limits<float>::quiet_NaN(),
+                              std::numeric_limits<float>::infinity(),
+                              -std::numeric_limits<float>::infinity()};
+  // Each value at each position of 1 to 4 points, in x and in y.
+  for (int count = 1; count <= 4; ++count) {
+    for (int index = 0; index < count; ++index) {
+      for (float value : non_finite) {
+        for (bool in_x : {true, false}) {
+          Point pts[] = {
+              {10, 20, 0, 0}, {100, 50, 0, 0}, {50, 200, 0, 0}, {5, 30, 0, 0}};
+          (in_x ? pts[index].x : pts[index].y) = value;
+          Rect rect(1, 2, 3, 4);
+          EXPECT_FALSE(rect.SetBoundsCheck(pts, count))
+              << "count " << count << ", point " << index << ", "
+              << (in_x ? "x" : "y") << " = " << value;
+          EXPECT_TRUE(rect.IsEmpty());
+        }
+      }
+    }
+  }
+
+  // Large finite values are still finite.
+  Point large[] = {{-1e30f, 5, 0, 0}, {1e30f, -5, 0, 0}, {3, 1e30f, 0, 0}};
+  Rect rect;
+  EXPECT_TRUE(rect.SetBoundsCheck(large, 3));
+  EXPECT_EQ(rect, Rect::MakeLTRB(-1e30f, -5, 1e30f, 1e30f));
+}
+
 // ============================================================================
 // Modification Methods Tests
 // ============================================================================

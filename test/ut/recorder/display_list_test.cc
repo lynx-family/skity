@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <limits>
 #include <skity/effect/color_filter.hpp>
 #include <skity/effect/image_filter.hpp>
 #include <skity/effect/mask_filter.hpp>
@@ -598,6 +599,80 @@ TEST(DisplayList, SearchWithoutRTree) {
   EXPECT_TRUE(SearchDisplayListOffsets(display_list.get(),
                                        skity::Rect::MakeLTRB(20, 20, 30, 30))
                   .empty());
+}
+
+namespace {
+
+skity::Path MakePathThrough(float x) {
+  skity::Path path;
+  path.MoveTo(10, 10);
+  path.LineTo(60, 10);
+  path.LineTo(x, 50);
+  path.LineTo(60, 60);
+  path.Close();
+  return path;
+}
+
+int CountPaintedPixels(skity::Bitmap* bitmap, const skity::Rect& rect) {
+  int count = 0;
+  for (int y = rect.Top(); y < rect.Bottom(); ++y) {
+    for (int x = rect.Left(); x < rect.Right(); ++x) {
+      if (bitmap->GetPixel(x, y) != skity::Color_TRANSPARENT) {
+        ++count;
+      }
+    }
+  }
+  return count;
+}
+
+}  // namespace
+
+TEST(DisplayList, DrawPathSkipsNonFinitePaths) {
+  for (float x : {std::numeric_limits<float>::quiet_NaN(),
+                  std::numeric_limits<float>::infinity(),
+                  -std::numeric_limits<float>::infinity()}) {
+    testing::NiceMock<MockCanvas> canvas;
+    EXPECT_CALL(canvas, OnDrawPath(_, _)).Times(0);
+    canvas.DrawPath(MakePathThrough(x), skity::Paint{});
+  }
+
+  testing::NiceMock<MockCanvas> canvas;
+  EXPECT_CALL(canvas, OnDrawPath(_, _)).Times(1);
+  canvas.DrawPath(MakePathThrough(30), skity::Paint{});
+}
+
+TEST(DisplayList, NonFinitePathPlaysBackAlikeWithAndWithoutCullRect) {
+  const skity::Rect bounds = skity::Rect::MakeWH(96, 96);
+  const skity::Rect cull_rect = skity::Rect::MakeLTRB(20, 9, 50, 12);
+  for (float x : {std::numeric_limits<float>::quiet_NaN(),
+                  std::numeric_limits<float>::infinity(),
+                  -std::numeric_limits<float>::infinity()}) {
+    skity::PictureRecorder recorder;
+    skity::DisplayListBuildOptions options;
+    options.build_rtree = true;
+    recorder.BeginRecording(bounds, options);
+    skity::Paint paint;
+    paint.SetStyle(skity::Paint::kStroke_Style);
+    paint.SetStrokeWidth(4);
+    paint.SetColor(skity::Color_RED);
+    recorder.GetRecordingCanvas()->DrawPath(MakePathThrough(x), paint);
+    auto display_list = recorder.FinishRecording();
+
+    skity::Bitmap full(96, 96, skity::kPremul_AlphaType);
+    auto full_canvas = skity::Canvas::MakeSoftwareCanvas(&full);
+    full_canvas->Clear(skity::Color_TRANSPARENT);
+    display_list->Draw(full_canvas.get());
+
+    skity::Bitmap culled(96, 96, skity::kPremul_AlphaType);
+    auto culled_canvas = skity::Canvas::MakeSoftwareCanvas(&culled);
+    culled_canvas->Clear(skity::Color_TRANSPARENT);
+    display_list->Draw(culled_canvas.get(), cull_rect);
+
+    EXPECT_EQ(CountPaintedPixels(&culled, cull_rect),
+              CountPaintedPixels(&full, cull_rect))
+        << "x = " << x;
+    EXPECT_EQ(CountPaintedPixels(&full, bounds), 0) << "x = " << x;
+  }
 }
 
 TEST(DisplayList, SearchNonOverlappingDrawnRects) {
