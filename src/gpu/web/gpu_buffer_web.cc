@@ -23,8 +23,13 @@ WGPUBufferUsage ConvertGPUBufferUsageMask(GPUBufferUsageMask usage) {
     ret |= WGPUBufferUsage_Index;
   }
 
-  // append copy dst, since we need to copy data into this buffer
-  ret |= WGPUBufferUsage_CopyDst;
+  if (usage & GPUBufferUsage::kCopySrc) {
+    ret |= WGPUBufferUsage_CopySrc;
+  }
+
+  if (usage & GPUBufferUsage::kCopyDst) {
+    ret |= WGPUBufferUsage_CopyDst;
+  }
 
   return ret;
 }

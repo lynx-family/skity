@@ -16,17 +16,10 @@ namespace skity {
 
 class VulkanContextState;
 
-enum class GPUBufferVKMemoryType {
-  kDeviceLocal,
-  kHostVisible,
-};
-
 class GPUBufferVK : public GPUBuffer, public GPUObjectVK {
  public:
-  GPUBufferVK(
-      const GPUBufferDescriptor& desc,
-      std::shared_ptr<const VulkanContextState> state,
-      GPUBufferVKMemoryType memory_type = GPUBufferVKMemoryType::kDeviceLocal);
+  GPUBufferVK(const GPUBufferDescriptor& desc,
+              std::shared_ptr<const VulkanContextState> state);
 
   ~GPUBufferVK() override;
 
@@ -46,13 +39,10 @@ class GPUBufferVK : public GPUBuffer, public GPUObjectVK {
 
   VkDeviceSize GetSize() const { return size_; }
 
-  GPUBufferVKMemoryType GetMemoryType() const { return memory_type_; }
-
  private:
   bool CreateBuffer(VkDeviceSize size);
   void DestroyBuffer();
 
-  GPUBufferVKMemoryType memory_type_ = GPUBufferVKMemoryType::kDeviceLocal;
   VkBuffer buffer_ = VK_NULL_HANDLE;
   VmaAllocation allocation_ = nullptr;
   void* mapped_data_ = nullptr;

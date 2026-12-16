@@ -29,11 +29,17 @@ HWStageBuffer::HWStageBuffer(GPUDevice* device)
   buffer_desc.usage =
       GPUBufferUsage::kVertexBuffer | GPUBufferUsage::kUniformBuffer;
   buffer_desc.storage_mode = storage_mode;
-  gpu_buffer_ = device->CreateBuffer(buffer_desc);
 
   GPUBufferDescriptor index_buffer_desc = {};
   index_buffer_desc.usage = GPUBufferUsage::kIndexBuffer;
   index_buffer_desc.storage_mode = storage_mode;
+
+  if (storage_mode == GPUBufferStorageMode::kPrivate) {
+    buffer_desc.usage |= GPUBufferUsage::kCopyDst;
+    index_buffer_desc.usage |= GPUBufferUsage::kCopyDst;
+  }
+
+  gpu_buffer_ = device->CreateBuffer(buffer_desc);
   gpu_index_buffer_ = device->CreateBuffer(index_buffer_desc);
 
   use_map_upload_ =

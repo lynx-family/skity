@@ -1082,11 +1082,9 @@ std::shared_ptr<Data> GPUContextVK::OnReadPixels(
       static_cast<size_t>(desc.width) * desc.height * bytes_per_pixel;
 
   // Create a host-visible staging buffer as the copy destination.
-  GPUBufferDescriptor staging_desc = {};
-  staging_desc.usage = 0u;
-  staging_desc.storage_mode = GPUBufferStorageMode::kHostVisible;
-  auto staging_buffer = std::make_unique<GPUBufferVK>(
-      staging_desc, state_, GPUBufferVKMemoryType::kHostVisible);
+  const GPUBufferDescriptor staging_desc{GPUBufferUsage::kCopyDst,
+                                         GPUBufferStorageMode::kHostVisible};
+  auto staging_buffer = std::make_unique<GPUBufferVK>(staging_desc, state_);
   if (!staging_buffer->ResizeIfNeeded(total_bytes)) {
     LOGE("GPUContextVK::OnReadPixels: failed to create staging buffer");
     return nullptr;
@@ -1122,6 +1120,14 @@ std::shared_ptr<Data> GPUContextVK::OnReadPixels(
       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging_buffer->GetBuffer(), 1,
       &copy_region);
 
+  VkMemoryBarrier readback = {};
+  readback.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  readback.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  readback.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+  state_->DeviceFns().vkCmdPipelineBarrier(
+      command_buffer->GetCommandBuffer(), VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &readback, 0, nullptr, 0, nullptr);
+
   // Transition image back to its preferred layout.
   TransitionImageLayoutForReadPixels(
       *state_, command_buffer->GetCommandBuffer(), *vk_texture,
@@ -1144,6 +1150,13 @@ std::shared_ptr<Data> GPUContextVK::OnReadPixels(
 
   // Wait for GPU to finish before reading back.
   state_->CollectPendingSubmissions(true);
+  if (state_->IsDeviceLost() ||
+      vmaInvalidateAllocation(state_->GetAllocator(),
+                              staging_buffer->GetAllocation(), 0,
+                              total_bytes) != VK_SUCCESS) {
+    LOGE("GPUContextVK::OnReadPixels: staging memory is unavailable");
+    return nullptr;
+  }
 
   // Copy from mapped staging buffer into a Data object.
   void* mapped = staging_buffer->GetMappedData();

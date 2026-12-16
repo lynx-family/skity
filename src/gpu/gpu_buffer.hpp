@@ -25,6 +25,8 @@ enum GPUBufferUsage : uint32_t {
   kUniformBuffer = (0x1 << 1),
   kIndexBuffer = (0x1 << 2),
   kStorageBuffer = (0x1 << 3),
+  kCopySrc = (0x1 << 4),
+  kCopyDst = (0x1 << 5),
 
   kDefaultBufferUsage = (kVertexBuffer | kUniformBuffer | kIndexBuffer),
 };

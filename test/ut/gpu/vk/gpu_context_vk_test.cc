@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/base/fixed_types.hpp"
 #include "src/gpu/gpu_context_impl.hpp"
 #include "src/gpu/gpu_shader_module.hpp"
 #include "src/gpu/vk/gpu_buffer_vk.hpp"
@@ -283,6 +284,39 @@ class VulkanSharedContextTest : public ::testing::Test {
     return GetVKContext()->GetState();
   }
 
+  // The default debug messenger logs errors without failing the test.
+  static skity::SkScopeExit CheckValidationErrors() {
+#if defined(SKITY_VK_DEBUG_RUNTIME)
+    const auto* state = GetState();
+    const auto& fns = state->InstanceFns();
+    if (state->HasEnabledInstanceExtension(VK_EXT_DEBUG_UTILS_EXTENSION_NAME) &&
+        fns.vkCreateDebugUtilsMessengerEXT &&
+        fns.vkDestroyDebugUtilsMessengerEXT) {
+      VkDebugUtilsMessengerCreateInfoEXT info = {};
+      info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+      info.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+      info.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
+      info.pfnUserCallback =
+          [](VkDebugUtilsMessageSeverityFlagBitsEXT,
+             VkDebugUtilsMessageTypeFlagsEXT,
+             const VkDebugUtilsMessengerCallbackDataEXT* data,
+             void*) -> VkBool32 {
+        ADD_FAILURE() << data->pMessage;
+        return VK_FALSE;
+      };
+      VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
+      EXPECT_EQ(fns.vkCreateDebugUtilsMessengerEXT(state->GetInstance(), &info,
+                                                   nullptr, &messenger),
+                VK_SUCCESS);
+      return skity::SkScopeExit([state, messenger]() {
+        state->InstanceFns().vkDestroyDebugUtilsMessengerEXT(
+            state->GetInstance(), messenger, nullptr);
+      });
+    }
+#endif
+    return {};
+  }
+
   static std::unique_ptr<skity::GPUContext> context_;
 };
 
@@ -334,6 +368,11 @@ std::shared_ptr<skity::GPUShaderFunction> CreateWGXShaderFunction(
   function_desc.source_type = skity::GPUShaderSourceType::kWGX;
   function_desc.shader_source = &shader_source;
   return device->CreateShaderFunction(function_desc);
+}
+
+std::unique_ptr<skity::GPUBuffer> CreateBlitDestination(
+    skity::GPUDevice* device, skity::GPUBufferUsageMask usage) {
+  return device->CreateBuffer({usage | skity::GPUBufferUsage::kCopyDst});
 }
 
 TEST(VulkanDeviceLostTest, GuardEntryPointsAfterDeviceLost) {
@@ -988,6 +1027,7 @@ TEST_F(VulkanSharedContextTest, CreateAndReuseSampler) {
 
 TEST_F(VulkanSharedContextTest, EncodeDrawCommandWithUniformBinding) {
   ASSERT_NE(GetContext(), nullptr);
+  auto validation = CheckValidationErrors();
   auto* device = GetDevice();
   ASSERT_NE(device, nullptr);
 
@@ -1014,17 +1054,12 @@ TEST_F(VulkanSharedContextTest, EncodeDrawCommandWithUniformBinding) {
   ASSERT_NE(pipeline, nullptr);
   ASSERT_TRUE(pipeline->IsValid());
 
-  skity::GPUBufferDescriptor vertex_buffer_desc = {};
-  vertex_buffer_desc.usage = skity::GPUBufferUsage::kVertexBuffer;
-  auto vertex_buffer = device->CreateBuffer(vertex_buffer_desc);
-
-  skity::GPUBufferDescriptor index_buffer_desc = {};
-  index_buffer_desc.usage = skity::GPUBufferUsage::kIndexBuffer;
-  auto index_buffer = device->CreateBuffer(index_buffer_desc);
-
-  skity::GPUBufferDescriptor uniform_buffer_desc = {};
-  uniform_buffer_desc.usage = skity::GPUBufferUsage::kUniformBuffer;
-  auto uniform_buffer = device->CreateBuffer(uniform_buffer_desc);
+  auto vertex_buffer =
+      CreateBlitDestination(device, skity::GPUBufferUsage::kVertexBuffer);
+  auto index_buffer =
+      CreateBlitDestination(device, skity::GPUBufferUsage::kIndexBuffer);
+  auto uniform_buffer =
+      CreateBlitDestination(device, skity::GPUBufferUsage::kUniformBuffer);
   ASSERT_NE(vertex_buffer, nullptr);
   ASSERT_NE(index_buffer, nullptr);
   ASSERT_NE(uniform_buffer, nullptr);
@@ -1148,17 +1183,12 @@ TEST(VulkanProcLoaderTest, EncodeLegacyDrawCommandWithUniformBinding) {
   ASSERT_NE(pipeline, nullptr);
   ASSERT_TRUE(pipeline->IsValid());
 
-  skity::GPUBufferDescriptor vertex_buffer_desc = {};
-  vertex_buffer_desc.usage = skity::GPUBufferUsage::kVertexBuffer;
-  auto vertex_buffer = device->CreateBuffer(vertex_buffer_desc);
-
-  skity::GPUBufferDescriptor index_buffer_desc = {};
-  index_buffer_desc.usage = skity::GPUBufferUsage::kIndexBuffer;
-  auto index_buffer = device->CreateBuffer(index_buffer_desc);
-
-  skity::GPUBufferDescriptor uniform_buffer_desc = {};
-  uniform_buffer_desc.usage = skity::GPUBufferUsage::kUniformBuffer;
-  auto uniform_buffer = device->CreateBuffer(uniform_buffer_desc);
+  auto vertex_buffer =
+      CreateBlitDestination(device, skity::GPUBufferUsage::kVertexBuffer);
+  auto index_buffer =
+      CreateBlitDestination(device, skity::GPUBufferUsage::kIndexBuffer);
+  auto uniform_buffer =
+      CreateBlitDestination(device, skity::GPUBufferUsage::kUniformBuffer);
   ASSERT_NE(vertex_buffer, nullptr);
   ASSERT_NE(index_buffer, nullptr);
   ASSERT_NE(uniform_buffer, nullptr);
@@ -1307,20 +1337,19 @@ TEST(VulkanProcLoaderTest, CreateLegacyRenderPipelineFromWGXFunctions) {
 
 TEST_F(VulkanSharedContextTest, CreateAndUploadBufferData) {
   ASSERT_NE(GetContext(), nullptr);
+  auto validation = CheckValidationErrors();
   auto* device = GetDevice();
   ASSERT_NE(device, nullptr);
 
-  skity::GPUBufferDescriptor buffer_desc = {};
-  buffer_desc.usage = skity::GPUBufferUsage::kVertexBuffer |
-                      skity::GPUBufferUsage::kUniformBuffer;
-  auto buffer = device->CreateBuffer(buffer_desc);
+  auto buffer =
+      CreateBlitDestination(device, skity::GPUBufferUsage::kVertexBuffer |
+                                        skity::GPUBufferUsage::kUniformBuffer);
   ASSERT_NE(buffer, nullptr);
 
   auto* vk_buffer = static_cast<skity::GPUBufferVK*>(buffer.get());
   ASSERT_NE(vk_buffer, nullptr);
   EXPECT_FALSE(vk_buffer->IsValid());
-  EXPECT_EQ(vk_buffer->GetMemoryType(),
-            skity::GPUBufferVKMemoryType::kDeviceLocal);
+  EXPECT_EQ(vk_buffer->GetStorageMode(), skity::GPUBufferStorageMode::kPrivate);
 
   const uint32_t payload[] = {1u, 2u, 3u, 4u};
   auto command_buffer = device->CreateCommandBuffer();
@@ -2374,6 +2403,7 @@ TEST_F(VulkanSharedContextTest,
 
 TEST_F(VulkanSharedContextTest, ReadPixelsFromTexture) {
   ASSERT_NE(GetContext(), nullptr);
+  auto validation = CheckValidationErrors();
   auto* device = GetDevice();
   ASSERT_NE(device, nullptr);
 

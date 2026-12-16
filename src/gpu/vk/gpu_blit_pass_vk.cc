@@ -14,6 +14,9 @@ namespace skity {
 
 namespace {
 
+constexpr GPUBufferDescriptor kUploadBufferDesc{
+    GPUBufferUsage::kCopySrc, GPUBufferStorageMode::kHostVisible};
+
 VkImageAspectFlags GetImageAspectMask(GPUTextureFormat format) {
   switch (format) {
     case GPUTextureFormat::kStencil8:
@@ -176,11 +179,8 @@ bool GPUBlitPassVK::UploadTextureData(std::shared_ptr<GPUTexture> texture,
       GetTextureFormatBytesPerPixel(texture_vk->GetDescriptor().format);
   const size_t upload_size =
       static_cast<size_t>(width) * height * bytes_per_pixel;
-  GPUBufferDescriptor staging_desc = {};
-  staging_desc.usage = 0u;
-  staging_desc.storage_mode = GPUBufferStorageMode::kHostVisible;
-  auto staging_buffer = std::make_unique<GPUBufferVK>(
-      staging_desc, state_, GPUBufferVKMemoryType::kHostVisible);
+  auto staging_buffer =
+      std::make_unique<GPUBufferVK>(kUploadBufferDesc, state_);
   if (!staging_buffer->UploadData(data, upload_size)) {
     return false;
   }
@@ -226,11 +226,8 @@ void GPUBlitPassVK::UploadBufferData(GPUBuffer* buffer, void* data,
     return;
   }
 
-  GPUBufferDescriptor staging_desc = {};
-  staging_desc.usage = 0u;
-  staging_desc.storage_mode = GPUBufferStorageMode::kHostVisible;
-  auto staging_buffer = std::make_unique<GPUBufferVK>(
-      staging_desc, state_, GPUBufferVKMemoryType::kHostVisible);
+  auto staging_buffer =
+      std::make_unique<GPUBufferVK>(kUploadBufferDesc, state_);
   if (!staging_buffer->UploadData(data, size)) {
     return;
   }

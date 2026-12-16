@@ -4,6 +4,8 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
+#include <utility>
 #include <vector>
 
 #include "src/gpu/gpu_render_pipeline.hpp"
@@ -15,6 +17,8 @@
 #include "src/render/hw/draw/geometry/wgsl_tess_path_stroke_geometry.hpp"
 #include "src/render/hw/draw/geometry/wgsl_text_geometry.hpp"
 #include "src/render/hw/hw_buffer_layout_map.hpp"
+#include "src/render/hw/hw_stage_buffer.hpp"
+#include "test/ut/gpu/fake_gpu_context.hpp"
 
 namespace skity {
 bool operator==(const GPUVertexBufferLayout& a,
@@ -28,6 +32,26 @@ bool operator==(const GPUVertexAttribute& a, const GPUVertexAttribute& b) {
          a.shader_location == b.shader_location;
 }
 }  // namespace skity
+
+TEST(HWStageBuffer, OnlyBlitUploadsRequireCopyDst) {
+  skity::test::FakeGPUDevice device;
+  for (bool mapped : {false, true}) {
+    SCOPED_TRACE(mapped);
+    auto caps = std::make_unique<skity::GPUCaps>();
+    caps->supports_host_visible_buffer = mapped;
+    device.InitCaps(std::move(caps));
+
+    skity::HWStageBuffer stage(&device);
+    for (auto* buffer : {stage.GetGPUBuffer(), stage.GetGPUIndexBuffer()}) {
+      ASSERT_NE(buffer, nullptr);
+      EXPECT_EQ((buffer->GetUsage() & skity::GPUBufferUsage::kCopyDst) != 0,
+                !mapped);
+      EXPECT_EQ(buffer->GetStorageMode(),
+                mapped ? skity::GPUBufferStorageMode::kHostVisible
+                       : skity::GPUBufferStorageMode::kPrivate);
+    }
+  }
+}
 
 TEST(HWBufferLayoutMap, GetBufferLayout) {
   for (auto type :
