@@ -19,8 +19,7 @@
 // restored on exit so other benchmarks are unaffected.
 class AccelToggle {
  public:
-  explicit AccelToggle(bool enabled)
-      : previous_(skity::sw_accel::IsEnabled()) {
+  explicit AccelToggle(bool enabled) : previous_(skity::sw_accel::IsEnabled()) {
     skity::sw_accel::SetEnabled(enabled);
   }
   ~AccelToggle() { skity::sw_accel::SetEnabled(previous_); }
@@ -80,15 +79,15 @@ void RunExampleSection(benchmark::State& state) {
 
 }  // namespace
 
-#define SKITY_BENCH_SECTION(name, fn, tx, ty)                             \
-  static void BM_SWSection_##name(benchmark::State& state) {              \
-    RunExampleSection<skity::example::basic::fn, tx, ty>(state);          \
-  }                                                                      \
-  BENCHMARK(BM_SWSection_##name)->Unit(benchmark::kMicrosecond);          \
-  static void BM_SWSection_##name##_Legacy(benchmark::State& state) {     \
-    AccelToggle toggle(false);                                             \
-    RunExampleSection<skity::example::basic::fn, tx, ty>(state);          \
-  }                                                                      \
+#define SKITY_BENCH_SECTION(name, fn, tx, ty)                         \
+  static void BM_SWSection_##name(benchmark::State& state) {          \
+    RunExampleSection<skity::example::basic::fn, tx, ty>(state);      \
+  }                                                                   \
+  BENCHMARK(BM_SWSection_##name)->Unit(benchmark::kMicrosecond);      \
+  static void BM_SWSection_##name##_Legacy(benchmark::State& state) { \
+    AccelToggle toggle(false);                                        \
+    RunExampleSection<skity::example::basic::fn, tx, ty>(state);      \
+  }                                                                   \
   BENCHMARK(BM_SWSection_##name##_Legacy)->Unit(benchmark::kMicrosecond);
 
 #ifdef SKITY_SW_ACCEL
@@ -137,14 +136,14 @@ void RunSolidBlend(benchmark::State& state) {
                                       kBlendH, spans.data(), spans.size());
     } else {
       for (const skity::Span& span : spans) {
-        uint32_t* row = pixels.data() + static_cast<size_t>(span.y) * kBlendW +
-                        span.x;
+        uint32_t* row =
+            pixels.data() + static_cast<size_t>(span.y) * kBlendW + span.x;
         const uint32_t src =
             span.cover == 255 ? src_pm : skity::AlphaMulQ(src_pm, span.cover);
         for (int32_t i = 0; i < span.len; i++) {
           // Memory words are kRGBA; blend in the PMColor convention.
-          row[i] = skity::PMColorSwapRB(skity::PorterDuffBlend(
-              src, skity::PMColorSwapRB(row[i]), kMode));
+          row[i] = skity::PMColorSwapRB(
+              skity::PorterDuffBlend(src, skity::PMColorSwapRB(row[i]), kMode));
         }
       }
     }
@@ -160,14 +159,14 @@ void RunSolidBlend(benchmark::State& state) {
 
 }  // namespace
 
-#define SKITY_BENCH_BLEND(name, mode, opaque)                               \
-  static void BM_SWSolidBlend_##name(benchmark::State& state) {             \
-    RunSolidBlend<true, skity::BlendMode::mode, opaque>(state);             \
-  }                                                                        \
-  BENCHMARK(BM_SWSolidBlend_##name)->Unit(benchmark::kMicrosecond);         \
-  static void BM_SWSolidBlend_##name##_Scalar(benchmark::State& state) {    \
-    RunSolidBlend<false, skity::BlendMode::mode, opaque>(state);            \
-  }                                                                        \
+#define SKITY_BENCH_BLEND(name, mode, opaque)                            \
+  static void BM_SWSolidBlend_##name(benchmark::State& state) {          \
+    RunSolidBlend<true, skity::BlendMode::mode, opaque>(state);          \
+  }                                                                      \
+  BENCHMARK(BM_SWSolidBlend_##name)->Unit(benchmark::kMicrosecond);      \
+  static void BM_SWSolidBlend_##name##_Scalar(benchmark::State& state) { \
+    RunSolidBlend<false, skity::BlendMode::mode, opaque>(state);         \
+  }                                                                      \
   BENCHMARK(BM_SWSolidBlend_##name##_Scalar)->Unit(benchmark::kMicrosecond);
 
 SKITY_BENCH_BLEND(SrcOver, kSrcOver, false)

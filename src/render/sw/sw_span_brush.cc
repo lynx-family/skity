@@ -564,7 +564,8 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
     const int32_t count = static_cast<int32_t>(info_.colors.size());
     // A short offsets table would read out of bounds below (the legacy scan
     // has the same assumption); keep such gradients on the scalar path.
-    if (count < 2 || (!offsets.empty() && offsets.size() < info_.colors.size())) {
+    if (count < 2 ||
+        (!offsets.empty() && offsets.size() < info_.colors.size())) {
       return false;
     }
     const Matrix m = PointsToUnit(info_, type_) * device_to_local_;

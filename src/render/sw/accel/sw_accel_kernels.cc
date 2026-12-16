@@ -16,10 +16,10 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "src/render/sw/accel/sw_accel_blend.hpp"
 #include "src/graphic/blend_mode_priv.hpp"
 #include "src/graphic/color_priv.hpp"
 #include "src/render/sw/accel/sw_accel.hpp"
+#include "src/render/sw/accel/sw_accel_blend.hpp"
 
 HWY_BEFORE_NAMESPACE();
 
@@ -78,9 +78,8 @@ static inline void FillSrcBytes(uint8_t* src_bytes, uint32_t src_pm,
 // lanes. Used for alpha (byte 3) and for the gradient LUT fraction (byte 0).
 template <class D8, class V8>
 static inline V8 BroadcastLaneByte(D8 d8, V8 px, uint8_t lane_byte) {
-  const auto idx =
-      hn::Add(hn::And(hn::Iota(d8, 0), hn::Set(d8, uint8_t{0xFC})),
-              hn::Set(d8, lane_byte));
+  const auto idx = hn::Add(hn::And(hn::Iota(d8, 0), hn::Set(d8, uint8_t{0xFC})),
+                           hn::Set(d8, lane_byte));
   return hn::TableLookupBytes(px, idx);
 }
 
@@ -153,10 +152,9 @@ static inline V16 TermScale(D16 d16, V16 da16, uint32_t sa) {
 template <BlendMode MODE, ScaleKind SRC, ScaleKind DST>
 static void SolidRunCoeffKernel(uint8_t* HWY_RESTRICT dst, size_t count,
                                 uint32_t src_pm) {
-  constexpr bool kNeedsDstA = SRC == ScaleKind::kInvDstA ||
-                              SRC == ScaleKind::kDstA ||
-                              DST == ScaleKind::kInvDstA ||
-                              DST == ScaleKind::kDstA;
+  constexpr bool kNeedsDstA =
+      SRC == ScaleKind::kInvDstA || SRC == ScaleKind::kDstA ||
+      DST == ScaleKind::kInvDstA || DST == ScaleKind::kDstA;
 
   alignas(64) uint8_t src_bytes[64];
 
@@ -190,15 +188,15 @@ static void SolidRunCoeffKernel(uint8_t* HWY_RESTRICT dst, size_t count,
       const auto a_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, a8));
       const auto r_lo = term_add(s_lo, d_lo, a_lo);
       const auto r_hi = term_add(s_hi, d_hi, a_hi);
-      hn::StoreU(hn::Combine(d8, hn::TruncateTo(d8h, r_hi),
-                             hn::TruncateTo(d8h, r_lo)),
-                 d8, dst + px * 4);
+      hn::StoreU(
+          hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo)),
+          d8, dst + px * 4);
     } else {
       const auto r_lo = term_add(s_lo, d_lo, hn::Zero(d16));
       const auto r_hi = term_add(s_hi, d_hi, hn::Zero(d16));
-      hn::StoreU(hn::Combine(d8, hn::TruncateTo(d8h, r_hi),
-                             hn::TruncateTo(d8h, r_lo)),
-                 d8, dst + px * 4);
+      hn::StoreU(
+          hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo)),
+          d8, dst + px * 4);
     }
   }
   for (; px < count; px++) {
@@ -211,8 +209,8 @@ static void SolidRunCoeffKernel(uint8_t* HWY_RESTRICT dst, size_t count,
 // kSrcOver: r = s + (1 - sa) * d
 void SolidRunSrcOverKernel(uint8_t* HWY_RESTRICT dst, size_t count,
                            uint32_t src_pm) {
-  SolidRunCoeffKernel<BlendMode::kSrcOver, ScaleKind::kOne, ScaleKind::kInvSrcA>(
-      dst, count, src_pm);
+  SolidRunCoeffKernel<BlendMode::kSrcOver, ScaleKind::kOne,
+                      ScaleKind::kInvSrcA>(dst, count, src_pm);
 }
 
 // kDstOver: r = d + (1 - da) * s
@@ -292,15 +290,13 @@ void SolidRunPlusKernel(uint8_t* HWY_RESTRICT dst, size_t count,
   size_t px = 0;
   for (; px + vl / 4 <= count; px += vl / 4) {
     const auto d8v = hn::LoadU(d8, dst + px * 4);
-    const auto r_lo =
-        hn::Min(hn::Add(s_lo, hn::PromoteTo(d16, hn::LowerHalf(d8h, d8v))),
-                k255);
-    const auto r_hi =
-        hn::Min(hn::Add(s_hi, hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v))),
-                k255);
-    hn::StoreU(hn::Combine(d8, hn::TruncateTo(d8h, r_hi),
-                           hn::TruncateTo(d8h, r_lo)),
-               d8, dst + px * 4);
+    const auto r_lo = hn::Min(
+        hn::Add(s_lo, hn::PromoteTo(d16, hn::LowerHalf(d8h, d8v))), k255);
+    const auto r_hi = hn::Min(
+        hn::Add(s_hi, hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v))), k255);
+    hn::StoreU(
+        hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo)),
+        d8, dst + px * 4);
   }
   for (; px < count; px++) {
     dst32[px] = PMColorSwapRB(
@@ -332,13 +328,13 @@ void SolidRunModulateKernel(uint8_t* HWY_RESTRICT dst, size_t count,
         RoundMul(s_lo, hn::PromoteTo(d16, hn::LowerHalf(d8h, d8v)));
     const auto r_hi =
         RoundMul(s_hi, hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v)));
-    hn::StoreU(hn::Combine(d8, hn::TruncateTo(d8h, r_hi),
-                           hn::TruncateTo(d8h, r_lo)),
-               d8, dst + px * 4);
+    hn::StoreU(
+        hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo)),
+        d8, dst + px * 4);
   }
   for (; px < count; px++) {
-    dst32[px] = PMColorSwapRB(PorterDuffBlend(
-        src_pm, PMColorSwapRB(dst32[px]), BlendMode::kModulate));
+    dst32[px] = PMColorSwapRB(PorterDuffBlend(src_pm, PMColorSwapRB(dst32[px]),
+                                              BlendMode::kModulate));
   }
 }
 
@@ -366,9 +362,9 @@ void SolidRunScreenKernel(uint8_t* HWY_RESTRICT dst, size_t count,
     const auto d_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v));
     const auto r_lo = hn::Sub(hn::Add(s_lo, d_lo), RoundMul(s_lo, d_lo));
     const auto r_hi = hn::Sub(hn::Add(s_hi, d_hi), RoundMul(s_hi, d_hi));
-    hn::StoreU(hn::Combine(d8, hn::TruncateTo(d8h, r_hi),
-                           hn::TruncateTo(d8h, r_lo)),
-               d8, dst + px * 4);
+    hn::StoreU(
+        hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo)),
+        d8, dst + px * 4);
   }
   for (; px < count; px++) {
     dst32[px] = PMColorSwapRB(
@@ -426,8 +422,7 @@ static void GradientRunKernelT(uint8_t* HWY_RESTRICT dst,
   const auto kEps = hn::Set(f32, 1.0f / (1 << 12));  // skity kNearlyZero
 
   const bool decal = p.tile_mode == static_cast<int32_t>(TileMode::kDecal);
-  const bool clamp_tile =
-      p.tile_mode == static_cast<int32_t>(TileMode::kClamp);
+  const bool clamp_tile = p.tile_mode == static_cast<int32_t>(TileMode::kClamp);
   const bool repeat_tile =
       p.tile_mode == static_cast<int32_t>(TileMode::kRepeat);
   // kMirror and kDecal keep t through RemapFloatTile's fall-through.
@@ -446,9 +441,8 @@ static void GradientRunKernelT(uint8_t* HWY_RESTRICT dst,
   for (; px < count; px += group) {
     // ---- t -----------------------------------------------------------
     const auto fx = hn::Add(
-        hn::ConvertTo(f32,
-                      hn::Add(hn::Set(i32, x + static_cast<int32_t>(px)),
-                              hn::Iota(i32, 0))),
+        hn::ConvertTo(f32, hn::Add(hn::Set(i32, x + static_cast<int32_t>(px)),
+                                   hn::Iota(i32, 0))),
         k05);
     auto t = hn::Add(hn::Add(hn::Mul(fx, m00), hn::Mul(fy, m01)), m02);
     if constexpr (kRadial) {
@@ -475,14 +469,13 @@ static void GradientRunKernelT(uint8_t* HWY_RESTRICT dst,
 
     // ---- LUT fetch + interpolation -------------------------------------
     const auto u = hn::Mul(t, lut_scale);
-    const auto i0 = hn::Min(
-        hn::Max(hn::ConvertTo(u32, u), hn::Zero(u32)), lut_max);
+    const auto i0 =
+        hn::Min(hn::Max(hn::ConvertTo(u32, u), hn::Zero(u32)), lut_max);
     const auto frac_f = hn::Sub(u, hn::ConvertTo(f32, i0));
     // Rounded weight: +0.5 before the truncating convert keeps the lerp
     // error below 1 instead of letting it accumulate with the grid error.
     const auto frac8 = hn::Min(
-        hn::ConvertTo(u32, hn::Add(hn::Mul(frac_f, k256f), kHalf)),
-        k255u);
+        hn::ConvertTo(u32, hn::Add(hn::Mul(frac_f, k256f), kHalf)), k255u);
     alignas(64) uint32_t i0a[16];
     hn::Store(i0, u32, i0a);
 
@@ -501,32 +494,30 @@ static void GradientRunKernelT(uint8_t* HWY_RESTRICT dst,
     // Signed per-channel deltas (two's complement in the u16 lanes): the
     // low bits of the wrapping multiply are exact for negative deltas too,
     // and the arithmetic shift below rounds like MulDiv255Round.
-    const auto d16lo = hn::Sub(hn::PromoteTo(d16, hn::LowerHalf(d8h, c1_8)),
-                               c16lo);
-    const auto d16hi = hn::Sub(hn::PromoteTo(d16, hn::UpperHalf(d8h, c1_8)),
-                               c16hi);
-    const auto scaled_lo = hn::Add(
-        hn::Mul(d16lo, hn::PromoteTo(d16, hn::LowerHalf(d8h, frac8b))),
-        kRound128);
-    const auto scaled_hi = hn::Add(
-        hn::Mul(d16hi, hn::PromoteTo(d16, hn::UpperHalf(d8h, frac8b))),
-        kRound128);
-    auto w16lo = hn::Add(c16lo, hn::BitCast(
-                                    d16, hn::ShiftRight<8>(
-                                             hn::BitCast(di16, scaled_lo))));
-    auto w16hi = hn::Add(c16hi, hn::BitCast(
-                                    d16, hn::ShiftRight<8>(
-                                             hn::BitCast(di16, scaled_hi))));
+    const auto d16lo =
+        hn::Sub(hn::PromoteTo(d16, hn::LowerHalf(d8h, c1_8)), c16lo);
+    const auto d16hi =
+        hn::Sub(hn::PromoteTo(d16, hn::UpperHalf(d8h, c1_8)), c16hi);
+    const auto scaled_lo =
+        hn::Add(hn::Mul(d16lo, hn::PromoteTo(d16, hn::LowerHalf(d8h, frac8b))),
+                kRound128);
+    const auto scaled_hi =
+        hn::Add(hn::Mul(d16hi, hn::PromoteTo(d16, hn::UpperHalf(d8h, frac8b))),
+                kRound128);
+    auto w16lo = hn::Add(
+        c16lo,
+        hn::BitCast(d16, hn::ShiftRight<8>(hn::BitCast(di16, scaled_lo))));
+    auto w16hi = hn::Add(
+        c16hi,
+        hn::BitCast(d16, hn::ShiftRight<8>(hn::BitCast(di16, scaled_hi))));
     if (cover != 255) {
       // BrushH coverage fold: AlphaMulQ, truncating per channel.
       w16lo = ScaleMul(w16lo, cover16);
       w16hi = ScaleMul(w16hi, cover16);
     }
-    auto word = hn::BitCast(
-        u32, hn::Combine(d8, hn::TruncateTo(d8h, w16hi),
-                         hn::TruncateTo(d8h, w16lo)));
-    word = hn::IfThenElse(hn::RebindMask(u32, decal_mask), hn::Zero(u32),
-                          word);
+    auto word = hn::BitCast(u32, hn::Combine(d8, hn::TruncateTo(d8h, w16hi),
+                                             hn::TruncateTo(d8h, w16lo)));
+    word = hn::IfThenElse(hn::RebindMask(u32, decal_mask), hn::Zero(u32), word);
 
     const size_t rem = count - px;
     if constexpr (!kBlendSrcOver) {
@@ -557,8 +548,8 @@ static void GradientRunKernelT(uint8_t* HWY_RESTRICT dst,
           hn::Add(s_lo, hn::ShiftRight<8>(hn::Mul(d_lo, scale_lo)));
       const auto r_hi =
           hn::Add(s_hi, hn::ShiftRight<8>(hn::Mul(d_hi, scale_hi)));
-      const auto out8 = hn::Combine(d8, hn::TruncateTo(d8h, r_hi),
-                                    hn::TruncateTo(d8h, r_lo));
+      const auto out8 =
+          hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo));
       if (rem >= group) {
         hn::StoreU(out8, d8, dst + px * 4);
       } else {

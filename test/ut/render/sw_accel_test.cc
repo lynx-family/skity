@@ -9,12 +9,11 @@
 #include <stdint.h>
 
 #include <cmath>
-#include <vector>
-
 #include <skity/effect/shader.hpp>
 #include <skity/graphic/bitmap.hpp>
 #include <skity/graphic/paint.hpp>
 #include <skity/render/canvas.hpp>
+#include <vector>
 
 #include "src/graphic/blend_mode_priv.hpp"
 #include "src/graphic/color_priv.hpp"
@@ -273,8 +272,8 @@ uint32_t GradientWordRef(const TestGradient& g, int32_t x, int32_t y,
   const float rgba[4] = {c.r, c.g, c.b, c.a};
   uint32_t ch[4];
   for (int i = 0; i < 4; i++) {
-    ch[i] = static_cast<uint32_t>(
-        std::min(255.f, std::max(0.f, rgba[i] * 255.f)));
+    ch[i] =
+        static_cast<uint32_t>(std::min(255.f, std::max(0.f, rgba[i] * 255.f)));
   }
   if (ch[3] != 255) {
     for (int i = 0; i < 3; i++) {
@@ -343,10 +342,9 @@ TestGradient RandomGradient(uint32_t& state) {
   // Keep one entry big enough that t sweeps well past [0, 1] over a row.
   g.m[NextRandom(state) % (g.type == 1 ? 3 : 2)] +=
       (static_cast<int32_t>(NextRandom(state) % 4001) + 1000) / 20000.f;
-  const skity::TileMode tiles[] = {skity::TileMode::kClamp,
-                                   skity::TileMode::kRepeat,
-                                   skity::TileMode::kMirror,
-                                   skity::TileMode::kDecal};
+  const skity::TileMode tiles[] = {
+      skity::TileMode::kClamp, skity::TileMode::kRepeat,
+      skity::TileMode::kMirror, skity::TileMode::kDecal};
   g.tile = tiles[NextRandom(state) % 4];
   const int32_t count = 2 + static_cast<int32_t>(NextRandom(state) % 5);
   const bool has_off = NextRandom(state) % 2 == 0;
@@ -411,9 +409,8 @@ TEST(SWAccel, GradientFetchMatchesScalarReference) {
         continue;
       }
       for (int32_t i = 0; i < span.len && span.x + i < kW; i++) {
-        expect[static_cast<size_t>(span.y) * kW + span.x + i] =
-            GradientWordRef(g, span.x + i, span.y,
-                            static_cast<uint8_t>(span.cover & 0xff));
+        expect[static_cast<size_t>(span.y) * kW + span.x + i] = GradientWordRef(
+            g, span.x + i, span.y, static_cast<uint8_t>(span.cover & 0xff));
       }
     }
     for (size_t i = 0; i < expect.size(); i++) {
@@ -441,9 +438,8 @@ TEST(SWAccel, GradientFetchMatchesScalarReference) {
         continue;
       }
       for (int shift = 0; shift < 32; shift += 8) {
-        const int32_t d =
-            static_cast<int32_t>((expect[i] >> shift) & 0xff) -
-            static_cast<int32_t>((bitmap[i] >> shift) & 0xff);
+        const int32_t d = static_cast<int32_t>((expect[i] >> shift) & 0xff) -
+                          static_cast<int32_t>((bitmap[i] >> shift) & 0xff);
         ASSERT_LE(d < 0 ? -d : d, 4) << "round " << round << " pixel " << i;
       }
     }
@@ -496,7 +492,8 @@ void DrawGradientScene(skity::Canvas* canvas) {
       skity::Vec4{0.f, 0.f, 0.f, 0.5f},
   };
   skity::Point center{60.f, 55.f, 0.f, 1.f};
-  paint.SetShader(skity::Shader::MakeRadial(center, 30.f, rad_colors, nullptr, 2));
+  paint.SetShader(
+      skity::Shader::MakeRadial(center, 30.f, rad_colors, nullptr, 2));
   canvas->DrawRect(skity::Rect::MakeXYWH(30, 30, 60, 40), paint);
 
   // Sweep: not accelerated; both arms run the legacy brush.
