@@ -59,7 +59,8 @@ static void create_dwrite_factory(IDWriteFactory** factory) {
                   LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, "DWriteCoreCreateFactory");
   if (!dWriteCreateFactoryProc) {
     hr = LoadWinProc(&dWriteCreateFactoryProc, L"dwrite.dll",
-                     LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, "DWriteCreateFactory");
+                     LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, "DWriteCreateFactory",
+                     /*allow_system_fallback=*/true);
   }
 
   if (!dWriteCreateFactoryProc) {
@@ -1015,7 +1016,8 @@ static std::shared_ptr<FontManager> InitFontManagerWin() {
   GetUserDefaultLocaleNameProc getUserDefaultLocaleNameProc = nullptr;
   HRESULT hr =
       LoadWinProc(&getUserDefaultLocaleNameProc, L"Kernel32.dll",
-                  LOAD_LIBRARY_SEARCH_SYSTEM32, "GetUserDefaultLocaleName");
+                  LOAD_LIBRARY_SEARCH_SYSTEM32, "GetUserDefaultLocaleName",
+                  /*allow_system_fallback=*/true);
   if (nullptr == getUserDefaultLocaleNameProc) {
     HANDLE_RESULT(hr, "Could not get GetUserDefaultLocaleName.");
   } else {

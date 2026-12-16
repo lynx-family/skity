@@ -104,7 +104,7 @@ ScopedComPtr<IDWriteFactory> MakeTestDWriteFactory() {
               LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, "DWriteCoreCreateFactory");
   if (!create_factory) {
     LoadWinProc(&create_factory, L"dwrite.dll", LOAD_LIBRARY_SEARCH_SYSTEM32,
-                "DWriteCreateFactory");
+                "DWriteCreateFactory", /*allow_system_fallback=*/true);
   }
   if (!create_factory) {
     return ScopedComPtr<IDWriteFactory>(nullptr);
@@ -117,6 +117,15 @@ ScopedComPtr<IDWriteFactory> MakeTestDWriteFactory() {
     return ScopedComPtr<IDWriteFactory>(nullptr);
   }
   return ScopedComPtr<IDWriteFactory>(factory);
+}
+
+TEST(DWriteLoaderTest, LoadsSystemDirectWriteFactory) {
+  decltype(&DWriteCreateFactory) create_factory = nullptr;
+  HRESULT hr =
+      LoadWinProc(&create_factory, L"dwrite.dll", LOAD_LIBRARY_SEARCH_SYSTEM32,
+                  "DWriteCreateFactory", /*allow_system_fallback=*/true);
+  ASSERT_EQ(S_OK, hr);
+  ASSERT_NE(nullptr, create_factory);
 }
 
 void OpenTestDWriteFontFace(IDWriteFactory* factory, const char* name,

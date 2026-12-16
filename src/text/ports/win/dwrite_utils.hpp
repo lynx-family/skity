@@ -22,6 +22,7 @@
 // clang-format on
 
 #include <skity/text/font_style.hpp>
+#include <string>
 
 namespace skity {
 
@@ -72,12 +73,46 @@ struct DWriteStyle {
   DWRITE_FONT_STYLE slant;
 };
 
-// It seems this is not related to DirectWrite.
+inline bool AreDllSearchFlagsAvailable() {
+  // Windows 7 needs KB2533623 for both AddDllDirectory and
+  // LOAD_LIBRARY_SEARCH_*.
+  static const auto add_dll_directory =
+      GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "AddDllDirectory");
+  return add_dll_directory != nullptr;
+}
+
 template <typename PROC_TYPE>
-HRESULT LoadWinProc(PROC_TYPE* proc, const wchar_t* module_name, uint64_t flag,
-                    const char* func_name) {
-  *proc = reinterpret_cast<PROC_TYPE>(
-      GetProcAddress(LoadLibraryExW(module_name, NULL, flag), func_name));
+HRESULT LoadWinProc(PROC_TYPE* proc, const wchar_t* module_name, DWORD flags,
+                    const char* func_name, bool allow_system_fallback = false) {
+  *proc = nullptr;
+  std::wstring path;
+  if (!AreDllSearchFlagsAvailable()) {
+    // Never fall back to a bare-name search for an optional DLL like
+    // DWriteCore.
+    if (!allow_system_fallback) {
+      return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    }
+
+    wchar_t directory[MAX_PATH];
+    const UINT length = GetSystemDirectoryW(directory, ARRAYSIZE(directory));
+    if (length == 0) {
+      return HRESULT_FROM_WIN32(GetLastError());
+    }
+    if (length >= ARRAYSIZE(directory)) {
+      return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    }
+    path.assign(directory, length);
+    path += L'\\';
+    path += module_name;
+    module_name = path.c_str();
+    flags = LOAD_WITH_ALTERED_SEARCH_PATH;
+  }
+
+  HMODULE module = LoadLibraryExW(module_name, nullptr, flags);
+  if (!module) {
+    return HRESULT_FROM_WIN32(GetLastError());
+  }
+  *proc = reinterpret_cast<PROC_TYPE>(GetProcAddress(module, func_name));
   if (!*proc) {
     HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
     if (!IS_ERROR(hr)) {
