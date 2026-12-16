@@ -83,19 +83,6 @@ static inline PMColor PMColorScale(PMColor color, uint8_t scale) {
   return PMColorMul(color, ColorSetARGB(scale, scale, scale, scale));
 }
 
-// Truncating 256-scale used by the SW accelerator's blend kernels: maps an
-// alpha in [0, 255] to a scale in [1, 256] so that (c * scale) >> 8 covers
-// the full [0, c] range (alpha 0 maps to 1 because (c * 1) >> 8 == 0).
-static inline uint32_t Alpha255To256(uint8_t alpha) {
-  return static_cast<uint32_t>(alpha) + 1;
-}
-
-// Premul SrcOver in the accelerator's truncating 256-scale convention:
-// src + ((dst * (256 - sa)) >> 8) per channel, bit-identical to AlphaMulQ.
-static inline PMColor PMSrcOver(PMColor src, PMColor dst) {
-  return src + AlphaMulQ(dst, 256 - ColorGetA(src));
-}
-
 static inline PMColor PMColorSwapRB(PMColor color) {
   return ColorSetARGB(ColorGetA(color), ColorGetB(color), ColorGetG(color),
                       ColorGetR(color));
