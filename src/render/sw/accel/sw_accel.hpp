@@ -14,22 +14,38 @@
 
 #include "src/render/sw/sw_subpixel.hpp"
 
-// Only the runtime switch is exported from the shared library (dev tooling
-// such as the examples calls it); every other entry point is used inside
-// the library or by targets that link skity_sw_accel statically, and stays
-// hidden together with the Highway namespace. Unified C-ABI-only builds
-// export nothing here either (SKITY_HIDE_CXX_API is defined on the
-// skity_sw_accel target in that shape; see CMakeLists.txt).
+// Two export levels:
 //
-// This reuses SKITY_API: SKITY_DLL / SKITY_WIN are self-defined by
-// macros.hpp in every TU, so the macro expands to __declspec(dllexport)
-// while compiling sw_accel.cpp too. That is what lifts the two symbols out
-// of the statically linked skity_sw_accel into the skity.dll export table -
+// - SW_ACCEL_API (the runtime switch): exported from every shared build -
+//   dev tooling such as the examples toggles it through libskity, and the
+//   accelerator TU itself compiles with hidden visibility, so the symbol
+//   needs an explicit visibility attribute to leave the library.
+// - SW_ACCEL_ENTRY_API (everything else): needed only where the dll import
+//   machinery requires it - MSVC shared builds, where consumers that call
+//   into the accelerator cannot link the static archive next to the skity
+//   import library (LNK2005: sw_accel.obj defines the exported symbols a
+//   second time). On other platforms the entry points stay internal and
+//   in-tree consumers link skity_sw_accel directly.
+//
+// On Windows both reuse SKITY_API: SKITY_DLL / SKITY_WIN are self-defined
+// by macros.hpp in every TU, so the macro expands to __declspec(dllexport)
+// while compiling sw_accel.cpp too. That is what lifts the symbols out of
+// the statically linked skity_sw_accel into the skity.dll export table -
 // the dllexport directive travels with the archive member, whereas
 // CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS only scans the target's own objects and
 // never sees symbols coming from static archives. Consumers bind through
 // the skity.lib import library exactly like every other skity symbol.
+// Unified C-ABI-only builds export nothing here (SKITY_HIDE_CXX_API).
+#if defined(SKITY_HIDE_CXX_API)
+#define SW_ACCEL_API
+#define SW_ACCEL_ENTRY_API
+#elif defined(SKITY_WIN) || defined(_MSC_VER)
 #define SW_ACCEL_API SKITY_API
+#define SW_ACCEL_ENTRY_API SKITY_API
+#else
+#define SW_ACCEL_API __attribute__((visibility("default")))
+#define SW_ACCEL_ENTRY_API
+#endif
 
 namespace skity {
 namespace sw_accel {
@@ -38,12 +54,12 @@ namespace sw_accel {
 // renderer before the kernels are used (a failed check must disable the
 // accelerator and fall back to the scalar path), and by unit tests. Returns
 // false on mismatch.
-bool Validate();
+SW_ACCEL_ENTRY_API bool Validate();
 
 // Returns true once Validate() has passed; the first call runs the check
 // (std::call_once). All accelerator entry points are no-ops / return false
 // when this returns false.
-bool Available();
+SW_ACCEL_ENTRY_API bool Available();
 
 // Dev/testing facility: process-global runtime switch for the accelerated
 // path, on by default. When off, FillSolidSpans fails and SWCanvas falls
@@ -64,12 +80,13 @@ SW_ACCEL_API bool IsEnabled();
 // kScreen, including the kDst no-op). Returns false (and does nothing) when
 // the mode is unsupported or the accelerator is unavailable, in which case
 // the caller must use the legacy brush path.
-bool FillSolidSpans(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
-                    size_t row_bytes, int32_t width, int32_t height,
-                    const Span* spans, size_t span_count);
+SW_ACCEL_ENTRY_API bool FillSolidSpans(BlendMode mode, uint32_t src_pm,
+                                       uint8_t* dst_base, size_t row_bytes,
+                                       int32_t width, int32_t height,
+                                       const Span* spans, size_t span_count);
 
 // Returns true when FillSolidSpans supports the blend mode.
-bool SupportsSolidMode(BlendMode mode);
+SW_ACCEL_ENTRY_API bool SupportsSolidMode(BlendMode mode);
 
 // Precomputed, POD description of one gradient draw, built by the software
 // brush after resolving the shader into stops and a device-space transform.
@@ -112,7 +129,8 @@ struct GradientParams {
 // describe a supported gradient: color_count >= 2, finite transform, and
 // seg tables covering every stop). Returns false without touching lut on
 // unsupported input.
-bool BuildGradientLUT(const GradientParams& params, uint32_t* lut);
+SW_ACCEL_ENTRY_API bool BuildGradientLUT(const GradientParams& params,
+                                         uint32_t* lut);
 
 // Returns a pointer to the 512-entry LUT for the stop table in params,
 // building it on a cache miss. The LUT depends only on the stop table and
@@ -121,7 +139,8 @@ bool BuildGradientLUT(const GradientParams& params, uint32_t* lut);
 // holds a few entries; the pointer stays valid only until this thread has
 // acquired a few other gradients, so treat it as valid for the current
 // draw. Returns nullptr on unsupported input (caller falls back).
-const uint32_t* AcquireGradientLUT(const GradientParams& params);
+SW_ACCEL_ENTRY_API const uint32_t* AcquireGradientLUT(
+    const GradientParams& params);
 
 // Fills a span list with gradient colors fetched per pixel and blended with
 // the given mode. Destination contract is the same as FillSolidSpans
@@ -131,9 +150,11 @@ const uint32_t* AcquireGradientLUT(const GradientParams& params);
 // Supported today: linear and radial gradients (kSrc and kSrcOver). Returns
 // false (without touching pixels) when the gradient type or blend mode is
 // unsupported or the accelerator is unavailable/disabled.
-bool FillGradientSpans(const GradientParams& params, BlendMode mode,
-                       uint8_t* dst_base, size_t row_bytes, int32_t width,
-                       int32_t height, const Span* spans, size_t span_count);
+SW_ACCEL_ENTRY_API bool FillGradientSpans(const GradientParams& params,
+                                          BlendMode mode, uint8_t* dst_base,
+                                          size_t row_bytes, int32_t width,
+                                          int32_t height, const Span* spans,
+                                          size_t span_count);
 
 }  // namespace sw_accel
 }  // namespace skity
