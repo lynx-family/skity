@@ -16,7 +16,7 @@ std::shared_ptr<GPURenderPass> GPUCommandBufferGL::BeginRenderPass(
     const GPURenderPassDescriptor& desc) {
   // this render pass needs msaa resolve
   if (desc.color_attachment.resolve_texture && device_->CanUseMSAA()) {
-#ifdef SKITY_ANDROID
+#if defined(SKITY_ANDROID) || defined(SKITY_HARMONY)
     if (GLInterface::GlobalInterface()->ext_multisampled_render_to_texture !=
         0) {
       return BeginTileMSAARenderPass(desc);
@@ -166,13 +166,12 @@ std::shared_ptr<GPURenderPass> GPUCommandBufferGL::BeginMSAAResolveRenderPass(
                                                    resolve_fbo, device_);
 }
 
-#ifdef SKITY_ANDROID
+#if defined(SKITY_ANDROID) || defined(SKITY_HARMONY)
 
 std::shared_ptr<GPURenderPass> GPUCommandBufferGL::BeginTileMSAARenderPass(
     const GPURenderPassDescriptor& desc) {
-  // If running on Android, and the GL_EXT_multisampled_render_to_texture
-  // extension is supported all attachment texture is PlaceholderTexture the
-  // only valid texture is the color_attachment.resolve_texture
+  // GL_EXT_multisampled_render_to_texture renders into the resolve texture.
+  // The multisampled color attachment only supplies the sample count.
 
   GLuint fbo_id = 0;
 
