@@ -177,7 +177,7 @@ struct ImageParams {
 };
 
 // Returns true when FillImageSpans supports the blend mode (kSrc/kSrcOver).
-bool SupportsImageMode(BlendMode mode);
+SW_ACCEL_ENTRY_API bool SupportsImageMode(BlendMode mode);
 
 // Fills a span list with image colors fetched per pixel (nearest or bilinear
 // filtering) and blended with the given mode. Destination contract is the
@@ -189,9 +189,11 @@ bool SupportsImageMode(BlendMode mode);
 // false (without touching pixels) when the configuration is unsupported or
 // the accelerator is unavailable (Validate fuse), in which case the caller
 // must use the legacy brush path.
-bool FillImageSpans(const ImageParams& params, BlendMode mode,
-                    uint8_t* dst_base, size_t row_bytes, int32_t width,
-                    int32_t height, const Span* spans, size_t span_count);
+SW_ACCEL_ENTRY_API bool FillImageSpans(const ImageParams& params,
+                                       BlendMode mode, uint8_t* dst_base,
+                                       size_t row_bytes, int32_t width,
+                                       int32_t height, const Span* spans,
+                                       size_t span_count);
 
 }  // namespace sw_accel
 }  // namespace skity
