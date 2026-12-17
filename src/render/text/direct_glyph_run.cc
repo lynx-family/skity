@@ -48,15 +48,18 @@ class DirectGlyphRun final : public AtlasGlyphRun {
 
 }  // namespace
 
-bool ReplayDirectA8(Atlas& atlas, AtlasGlyphBatch& batch, const Paint& paint,
-                    const GlyphDrawContext& context, GlyphDrawTarget& target) {
-  // Root-layer blob positions already include the call's x and y.
-  DirectGlyphRun run(atlas, std::move(batch), paint, false,
-                     TextAtlasEffect::kA8Coverage, context.local_to_layer,
-                     Point{0, 0, 0, 1});
-  const bool submitted = run.RecordChecked(context, target);
-  batch = std::move(run).TakeBatch();
-  return submitted;
+bool ReplayDirectA8(Atlas& atlas, const AtlasGlyphBatch& batch,
+                    const Paint& paint, const GlyphDrawContext& context,
+                    GlyphDrawTarget& target) {
+  // Blob positions already include x and y. The zero run origin gives an
+  // identity quad transform even at fractional placement.
+  const AtlasGlyphDrawParams params{
+      context.raster_to_layer, Matrix{}, context.local_to_layer,
+      context.raster_to_layer.MapRect(batch.bounds),
+      context.linear_filter ? GPUFilterMode::kLinear : GPUFilterMode::kNearest};
+  return RecordAtlasBatch(atlas, batch, paint, false,
+                          TextAtlasEffect::kA8Coverage, params, context,
+                          target);
 }
 
 std::vector<PreparedDirectGlyph> PrepareDirectGlyphs(
@@ -126,6 +129,8 @@ void AppendPreparedDirectGlyphRuns(const GlyphRunInput& input,
   auto list = batches.TakeBatches();
   for (auto& batch : list) {
     const auto effect = MaskAtlasEffect(batch.format);
+    batch.direct_a8 = !is_stroke && format == AtlasFormat::A8 &&
+                      effect == TextAtlasEffect::kA8Coverage;
     auto* run = context.arena.Make<DirectGlyphRun>(
         atlas, std::move(batch), paint, is_stroke, effect,
         context.local_to_raster, input.origin);

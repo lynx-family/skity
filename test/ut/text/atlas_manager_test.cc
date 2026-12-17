@@ -8,6 +8,7 @@
 #include <limits>
 #include <numeric>
 
+#include "src/render/hw/draw/hw_dynamic_text_draw.hpp"
 #include "src/render/text/atlas_glyph_run.hpp"
 #include "test/ut/gpu/fake_gpu_context.hpp"
 #include "test/ut/text/glyph_test_typeface.hpp"
@@ -229,13 +230,84 @@ TEST(AtlasManagerTest, PreparedTileMaskCoversLastLargeAtlasSlot) {
   Atlas atlas(AtlasFormat::A8, &device, true);
   ArenaAllocator arena;
   Font font(TileFace(64), 20);
-  Fill(atlas, font, 64);
+  Fill(atlas, font, 63);
   const uint64_t mask = uint64_t{1} << 63;
+  EXPECT_FALSE(atlas.UsePreparedTiles(0, mask | 1, arena));
+  EXPECT_EQ(arena.GetFinalizersCount(), 0u);
+  EXPECT_EQ(atlas.GroupPinCount(0), 0u);
+
+  ASSERT_TRUE(Lookup(atlas, font, 63).IsReady());
+  EXPECT_FALSE(atlas.UsePreparedTiles(0, 0, arena));
+  EXPECT_EQ(arena.GetFinalizersCount(), 0u);
   ASSERT_TRUE(atlas.UsePreparedTiles(0, mask, arena));
   EXPECT_EQ(atlas.TilePinCount(63), 1u);
   EXPECT_EQ(atlas.TilePinCount(0), 0u);
+  ASSERT_TRUE(
+      atlas.UsePreparedTiles(0, std::numeric_limits<uint64_t>::max(), arena));
+  EXPECT_EQ(arena.GetFinalizersCount(), 1u);
+  for (uint32_t i = 0; i < 64; ++i) {
+    EXPECT_EQ(atlas.TilePinCount(i), 1u) << i;
+  }
   arena.Reset();
-  EXPECT_EQ(atlas.TilePinCount(63), 0u);
+  for (uint32_t i = 0; i < 64; ++i) {
+    EXPECT_EQ(atlas.TilePinCount(i), 0u) << i;
+  }
+}
+
+TEST(AtlasManagerTest, PreparedTilesRefreshOnlyRequestedTilesAcrossFrames) {
+  Atlas atlas(AtlasFormat::A8, nullptr, false, [] { return 0; });
+  Font font(TileFace(22), 20);
+  Fill(atlas, font, 20);
+  ArenaAllocator arena;
+  ASSERT_TRUE(atlas.UsePreparedTiles(1, 0b0011, arena));
+  atlas.ClearExtraRes();
+  atlas.ClearExtraRes();
+
+  // Group 1 has tiles 16..19. An invalid mask must neither pin 19 nor
+  // refresh 17. The valid replay touches an existing pin and a new one.
+  EXPECT_FALSE(atlas.UsePreparedTiles(1, 0b11010, arena));
+  ASSERT_TRUE(atlas.UsePreparedTiles(1, 0b0101, arena));
+  ASSERT_TRUE(atlas.PinTile(18, arena));
+  EXPECT_EQ(arena.GetFinalizersCount(), 1u);
+  EXPECT_EQ(atlas.GroupPinCount(1), 1u);
+  EXPECT_EQ(atlas.TilePinCount(16), 1u);
+  EXPECT_EQ(atlas.TilePinCount(17), 1u);
+  EXPECT_EQ(atlas.TilePinCount(18), 1u);
+  EXPECT_EQ(atlas.TilePinCount(19), 0u);
+  arena.Reset();
+
+  // After release, only tiles 17 and 19 are old enough to recycle in group 1.
+  ASSERT_TRUE(atlas.PinGroup(0, arena));
+  EXPECT_EQ(Lookup(atlas, font, 20).region.index_in_group, 17u);
+  EXPECT_EQ(Lookup(atlas, font, 21).region.index_in_group, 19u);
+}
+
+TEST(AtlasManagerTest, PreparedReplayRefreshesIdleDeadlineWithinFrameZero) {
+  uint64_t now = 10000;
+  Atlas atlas(AtlasFormat::A8, nullptr, false, [&] { return now; });
+  Font font(TileFace(17), 20);
+  Fill(atlas, font, 17);
+  ArenaAllocator arena;
+  ASSERT_TRUE(atlas.UsePreparedTiles(0, 1, arena));
+  now = 10500;
+  ASSERT_TRUE(atlas.UsePreparedTiles(0, 1, arena));
+  arena.Reset();
+  atlas.ClearExtraRes();
+  atlas.ClearExtraRes();
+
+  // Both groups were first touched at 10000, not at the clock's epoch.
+  now = 11999;
+  atlas.ClearExtraRes();
+  EXPECT_EQ(atlas.GetStats().reclaimed_groups, 0u);
+
+  // Keep group 1 active. Group 0's 2 s deadline starts at its last replay.
+  now = 12499;
+  ASSERT_TRUE(Lookup(atlas, font, 16).IsReady());
+  atlas.ClearExtraRes();
+  EXPECT_EQ(atlas.GetStats().reclaimed_groups, 0u);
+  now = 12500;
+  atlas.ClearExtraRes();
+  EXPECT_EQ(atlas.GetStats().reclaimed_groups, 1u);
 }
 
 TEST(AtlasManagerTest, InterleavedSurfacesReleaseOnlyTheirOwnPins) {
@@ -332,6 +404,7 @@ TEST(AtlasManagerTest, MidFrameSnapshotReleasesOnlyOffscreenPins) {
 TEST(AtlasManagerTest, ArenaCanOutliveItsGPUContext) {
   ArenaAllocator arena;
   std::weak_ptr<GPUTexture> texture;
+  std::weak_ptr<GPUSampler> sampler;
   {
     FakeGPUContext gpu;
     ASSERT_TRUE(gpu.Init());
@@ -340,10 +413,13 @@ TEST(AtlasManagerTest, ArenaCanOutliveItsGPUContext) {
     auto& atlas = *gpu.GetAtlasManager()->GetAtlas(AtlasFormat::A8);
     ASSERT_EQ(atlas.GroupPinCount(0), 1u);
     texture = atlas.GetGPUTexture(0)[0];
+    sampler = atlas.GetGPUSampler(0);
   }
   EXPECT_FALSE(texture.expired());
+  EXPECT_FALSE(sampler.expired());
   arena.Reset();
   EXPECT_TRUE(texture.expired());
+  EXPECT_TRUE(sampler.expired());
   EXPECT_EQ(arena.GetFinalizersCount(), 0u);
 }
 
@@ -460,6 +536,53 @@ class TestAtlasRun final : public AtlasGlyphRun {
                                 GPUFilterMode::kNearest};
   }
 };
+
+TEST(AtlasManagerTest, DirectAppendBorrowsBindingsAndDrawOwnsSnapshot) {
+  FakeGPUDevice device;
+  Atlas atlas(AtlasFormat::A8, &device, false);
+  Font font(TileFace(5), 20);
+  const auto glyph = Lookup(atlas, font, 0);
+  ASSERT_TRUE(glyph.IsReady());
+  ArenaAllocator arena;
+  AtlasGlyphBatchBuilder builder(atlas, &arena);
+  builder.Append(glyph.region, GlyphFormat::A8, Rect::MakeWH(10, 10));
+  auto batches = builder.TakeBatches();
+  ASSERT_EQ(batches.size(), 1u);
+  batches.front().direct_a8 = true;
+  TestAtlasRun run(atlas, std::move(batches.front()));
+  GlyphDrawContext context{arena, {}, {}, false};
+
+  class Target final : public RecordingGlyphDrawTarget {
+   public:
+    explicit Target(Atlas& atlas) : atlas_(atlas) {}
+    bool TryAppendDirect(const DirectGlyphDraw& incoming) override {
+      const auto& textures = atlas_.GetGPUTexture(0);
+      const auto& sampler = atlas_.GetGPUSampler(0, incoming.params.filter);
+      EXPECT_EQ(&incoming.textures, &textures);
+      EXPECT_EQ(&incoming.sampler, &sampler);
+      return !atlas_draws.empty() &&
+             static_cast<HWDynamicTextDraw*>(atlas_draws.back().draw)
+                 ->TryAppendDirect(incoming);
+    }
+
+   private:
+    Atlas& atlas_;
+  } target(atlas);
+
+  ASSERT_TRUE(run.RecordChecked(context, target));
+  ASSERT_TRUE(run.RecordChecked(context, target));
+  ASSERT_EQ(target.atlas_draws.size(), 1u);
+  ASSERT_EQ(atlas.GetGPUTexture(0)[1], nullptr);
+
+  // Populating another slot changes the binding array, even when replaying
+  // the same glyph. The first draw must still have its original bindings.
+  Fill(atlas, font, 5);
+  ASSERT_TRUE(run.RecordChecked(context, target));
+  ASSERT_NE(atlas.GetGPUTexture(0)[1], nullptr);
+  ASSERT_EQ(target.atlas_draws.size(), 2u);
+  ASSERT_TRUE(run.RecordChecked(context, target));
+  EXPECT_EQ(target.atlas_draws.size(), 2u);
+}
 
 TEST(AtlasManagerTest, MissingUsedTextureOrSamplerSkipsDraw) {
   FakeGPUDevice device;
@@ -955,6 +1078,53 @@ TEST(AtlasManagerTest, BatchedBlitUpload_SingleSubmitPerDirtyGroup) {
       EXPECT_EQ(io.submit_calls, 2u);
     }
   }
+}
+
+TEST(AtlasManagerTest, SparseDirtyTilesSurviveRecycleAndPartialUpload) {
+  FakeGPUDevice device;
+  Atlas atlas(AtlasFormat::A8, &device, true);
+  Font font(TileFace(66), 20);
+  auto& io = device.GetState();
+  Fill(atlas, font, 64);
+  ASSERT_TRUE(atlas.UploadAtlas(0));
+  ASSERT_EQ(io.upload_calls, 64u);
+
+  // A new glyph in the current tile dirties it again without changing tiles.
+  Font small(std::make_shared<GlyphTestTypeface>(std::vector<TestGlyphSpec>(1)),
+             20);
+  ASSERT_EQ(Lookup(atlas, small, 0).region.index_in_group, 63u);
+  ASSERT_TRUE(atlas.UploadAtlas(0));
+  EXPECT_EQ(io.upload_calls, 65u);
+
+  // Keep all but the first and last tiles hot. Hits must leave the group clean.
+  atlas.ClearExtraRes();
+  atlas.ClearExtraRes();
+  for (GlyphID id = 1; id < 63; ++id) {
+    ASSERT_EQ(Lookup(atlas, font, id).region.index_in_group, id);
+  }
+  io.fail_command_buffer = true;
+  ASSERT_TRUE(atlas.UploadAtlas(0));
+  io.fail_command_buffer = false;
+  ASSERT_EQ(Lookup(atlas, font, 64).region.index_in_group, 0u);
+  ASSERT_EQ(Lookup(atlas, font, 65).region.index_in_group, 63u);
+  ASSERT_EQ(atlas.GetStats().recycled_tiles, 2u);
+
+  // Submit tile 0, fail to encode tile 63, then fail its first submission.
+  io.fail_upload_call = io.upload_calls + 2;
+  ASSERT_FALSE(atlas.UploadAtlas(0));
+  EXPECT_EQ(io.upload_calls, 67u);
+  EXPECT_EQ(io.last_upload_x, 3u * atlas.GetConfig().max_bitmap_size);
+  io.fail_upload_call = 0;
+  io.fail_submit = true;
+  ASSERT_FALSE(atlas.UploadAtlas(0));
+  EXPECT_EQ(io.upload_calls, 68u);
+  io.fail_submit = false;
+  ASSERT_TRUE(atlas.UploadAtlas(0));
+  EXPECT_EQ(io.upload_calls, 69u);
+  EXPECT_EQ(io.last_upload_x, 3u * atlas.GetConfig().max_bitmap_size);
+  io.fail_command_buffer = true;
+  EXPECT_TRUE(atlas.UploadAtlas(0));
+  EXPECT_EQ(atlas.GetStats().upload_failures, 2u);
 }
 
 TEST(AtlasBitmapTest, ResetReusesAndClearsEntireBacking) {

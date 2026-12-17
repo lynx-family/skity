@@ -256,6 +256,37 @@ TEST_F(AtlasCorrectnessMetalTest, MakeSnapshotMidFramePreservesMainSurface) {
   ExpectPixels(Read(main), expected, width);
 }
 
+TEST_F(AtlasCorrectnessMetalTest, PreparedTextMatchesDirectAcrossPaintAntiAliasChanges) {
+  font_.SetSize(96.f);
+  auto blob = std::make_shared<TextBlob>(
+      std::vector<TextRun>{TextRun(font_, {glyphs_.front()}, {0.f}, {0.f})});
+  Paint aa;
+  aa.SetAntiAlias(true);
+
+  // Bypass the prepared cache and rasterize into an independent atlas.
+  auto context = MTLContextCreate(device_, queue_);
+  ASSERT_TRUE(context);
+  auto reference = MakeTarget(*context, kCell, kCell);
+  ASSERT_TRUE(reference.surface);
+  auto* canvas = reference.Begin();
+  canvas->DrawTextBlob(blob.get(), 8.f, 112.f, aa);
+  reference.Flush(canvas);
+  auto expected = Read(reference);
+  CheckInk(expected, kCell, 1);
+
+  auto target = MakeTarget(*context_, kCell, kCell);
+  ASSERT_TRUE(target.surface);
+  for (const Paint& paint : {Paint{}, aa, Paint{}, aa}) {
+    SCOPED_TRACE(paint.IsAntiAlias());
+    canvas = target.Begin();
+    canvas->DrawTextBlob(blob, 8.f, 112.f, paint);
+    target.Flush(canvas);
+    ExpectPixels(Read(target), expected, kCell);
+  }
+  const auto stats = GetAtlas().GetStats();
+  EXPECT_EQ(stats.glyph_hits + stats.glyph_misses, 2u);
+}
+
 TEST_F(AtlasCorrectnessMetalTest, StaticCJKPageIsPixelExactAcrossFrames) {
   constexpr uint32_t width = kColumns * kCell;
   constexpr uint32_t height = 4 * kCell;

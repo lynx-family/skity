@@ -24,6 +24,7 @@ struct AtlasGlyphBatch {
   std::vector<GlyphRect> quads;
   Rect bounds = Rect::MakeEmpty();
   uint8_t used_texture_mask = 0;
+  bool direct_a8 = false;
 };
 
 // Only adjacent glyphs with compatible bindings may share a batch. A repeated
@@ -60,6 +61,15 @@ struct AtlasGlyphDrawParams {
   GPUFilterMode filter = GPUFilterMode::kLinear;
 };
 
+// The target may consume this view synchronously, never retain it.
+struct DirectGlyphDraw {
+  const AtlasGlyphDrawParams& params;
+  const std::vector<GlyphRect>& quads;
+  const Paint& paint;
+  const TextGeometryData::BatchedTexture& textures;
+  const std::shared_ptr<GPUSampler>& sampler;
+};
+
 class AtlasGlyphRun : public GlyphSubRun {
  public:
   void Record(const GlyphDrawContext& context,
@@ -84,6 +94,13 @@ class AtlasGlyphRun : public GlyphSubRun {
   const bool is_stroke_;
   const TextAtlasEffect effect_;
 };
+
+// Borrows geometry for this call only. A submitted draw owns its instances.
+bool RecordAtlasBatch(Atlas& atlas, const AtlasGlyphBatch& batch,
+                      const Paint& paint, bool is_stroke,
+                      TextAtlasEffect effect,
+                      const AtlasGlyphDrawParams& params,
+                      const GlyphDrawContext& context, GlyphDrawTarget& target);
 
 TextAtlasEffect MaskAtlasEffect(GlyphFormat format);
 

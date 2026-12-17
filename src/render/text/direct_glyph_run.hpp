@@ -14,8 +14,9 @@ namespace skity {
 
 struct AtlasGlyphBatch;
 class Atlas;
-bool ReplayDirectA8(Atlas& atlas, AtlasGlyphBatch& batch, const Paint& paint,
-                    const GlyphDrawContext& context, GlyphDrawTarget& target);
+bool ReplayDirectA8(Atlas& atlas, const AtlasGlyphBatch& batch,
+                    const Paint& paint, const GlyphDrawContext& context,
+                    GlyphDrawTarget& target);
 
 struct PreparedDirectGlyph {
   AtlasGlyphResult atlas;

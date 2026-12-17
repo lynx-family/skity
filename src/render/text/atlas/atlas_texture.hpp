@@ -16,38 +16,15 @@ namespace skity {
 class GPUBlitPass;
 class GPUDevice;
 
-class AtlasTexture {
- public:
-  AtlasTexture(uint32_t width, uint32_t height, AtlasFormat format,
-               GPUDevice* gpu_device);
-
-  ~AtlasTexture();
-
-  std::shared_ptr<GPUTexture> GetTexture() const;
-
-  uint32_t GetWidth() const { return width_; }
-
-  uint32_t GetHeight() const { return height_; }
-
- private:
-  void InitTexture();
-
-  uint32_t width_;
-  uint32_t height_;
-  AtlasFormat format_;
-  GPUDevice* gpu_device_;
-  std::shared_ptr<GPUTexture> texture_;
-};
-
 class AtlasTextureArray {
  public:
+  using Textures = std::array<std::shared_ptr<GPUTexture>,
+                              AtlasConfig::MAX_NUM_TEXTURE_PER_ATLAS>;
+
   AtlasTextureArray(uint32_t width, uint32_t height, AtlasFormat format,
                     GPUDevice* gpu_device);
-  ~AtlasTextureArray();
 
-  std::array<std::shared_ptr<GPUTexture>,
-             AtlasConfig::MAX_NUM_TEXTURE_PER_ATLAS>
-  GetTextures() const;
+  const Textures& GetTextures() const { return textures_; }
 
   uint32_t GetWidth() const { return width_; }
 
@@ -57,15 +34,13 @@ class AtlasTextureArray {
                    uint32_t y, uint32_t width, uint32_t height, uint8_t* data);
 
  private:
-  std::shared_ptr<GPUTexture> EnsureTexture(uint32_t index);
+  std::shared_ptr<GPUTexture> CreateTexture() const;
 
   uint32_t width_;
   uint32_t height_;
   AtlasFormat format_;
   GPUDevice* gpu_device_;
-  std::array<std::unique_ptr<AtlasTexture>,
-             AtlasConfig::MAX_NUM_TEXTURE_PER_ATLAS>
-      texture_array_{};
+  Textures textures_{};
 };
 
 }  // namespace skity

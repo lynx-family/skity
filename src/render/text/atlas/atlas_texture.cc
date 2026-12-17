@@ -4,25 +4,18 @@
 
 #include "src/render/text/atlas/atlas_texture.hpp"
 
-#include <utility>
-
 #include "src/gpu/gpu_device.hpp"
 
 namespace skity {
 
-AtlasTexture::AtlasTexture(uint32_t width, uint32_t height, AtlasFormat format,
-                           GPUDevice* gpu_device)
-    : width_(width), height_(height), format_(format), gpu_device_(gpu_device) {
-  InitTexture();
-}
+AtlasTextureArray::AtlasTextureArray(uint32_t width, uint32_t height,
+                                     AtlasFormat format, GPUDevice* gpu_device)
+    : width_(width),
+      height_(height),
+      format_(format),
+      gpu_device_(gpu_device) {}
 
-AtlasTexture::~AtlasTexture() = default;
-
-std::shared_ptr<GPUTexture> AtlasTexture::GetTexture() const {
-  return texture_;
-}
-
-void AtlasTexture::InitTexture() {
+std::shared_ptr<GPUTexture> AtlasTextureArray::CreateTexture() const {
   GPUTextureDescriptor descriptor;
   descriptor.width = width_;
   descriptor.height = height_;
@@ -38,56 +31,21 @@ void AtlasTexture::InitTexture() {
       static_cast<GPUTextureUsageMask>(GPUTextureUsage::kTextureBinding) |
       static_cast<GPUTextureUsageMask>(GPUTextureUsage::kCopyDst);
   descriptor.storage_mode = GPUTextureStorageMode::kPrivate;
-  texture_ = gpu_device_ ? gpu_device_->CreateTexture(descriptor) : nullptr;
-}
-
-AtlasTextureArray::AtlasTextureArray(uint32_t width, uint32_t height,
-                                     AtlasFormat format, GPUDevice* gpu_device)
-    : width_(width),
-      height_(height),
-      format_(format),
-      gpu_device_(gpu_device) {}
-
-AtlasTextureArray::~AtlasTextureArray() = default;
-
-std::array<std::shared_ptr<GPUTexture>, AtlasConfig::MAX_NUM_TEXTURE_PER_ATLAS>
-AtlasTextureArray::GetTextures() const {
-  std::array<std::shared_ptr<GPUTexture>,
-             AtlasConfig::MAX_NUM_TEXTURE_PER_ATLAS>
-      textures{};
-  for (size_t index = 0; index < AtlasConfig::MAX_NUM_TEXTURE_PER_ATLAS;
-       index++) {
-    if (texture_array_[index]) {
-      textures[index] = texture_array_[index]->GetTexture();
-    }
-  }
-  return textures;
-}
-
-std::shared_ptr<GPUTexture> AtlasTextureArray::EnsureTexture(uint32_t index) {
-  if (index >= AtlasConfig::MAX_NUM_TEXTURE_PER_ATLAS) {
-    return nullptr;
-  }
-  if (!texture_array_[index]) {
-    auto texture =
-        std::make_unique<AtlasTexture>(width_, height_, format_, gpu_device_);
-    if (!texture->GetTexture()) {
-      return nullptr;
-    }
-    texture_array_[index] = std::move(texture);
-  }
-  return texture_array_[index]->GetTexture();
+  return gpu_device_ ? gpu_device_->CreateTexture(descriptor) : nullptr;
 }
 
 bool AtlasTextureArray::UploadAtlas(GPUBlitPass* blit_pass, uint32_t index,
                                     uint32_t x, uint32_t y, uint32_t width,
                                     uint32_t height, uint8_t* data) {
-  if (!blit_pass) {
+  if (!blit_pass || index >= textures_.size()) {
     return false;
   }
-  auto texture = EnsureTexture(index);
-  return texture && blit_pass->UploadTextureData(std::move(texture), x, y,
-                                                 width, height, data);
+  auto& texture = textures_[index];
+  if (!texture) {
+    texture = CreateTexture();
+  }
+  return texture &&
+         blit_pass->UploadTextureData(texture, x, y, width, height, data);
 }
 
 }  // namespace skity

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <glm/integer.hpp>
 #include <skity/text/font.hpp>
 #include <tuple>
 
@@ -27,6 +28,13 @@ struct AtlasPinState {
   struct ArenaGroupPin {
     bool full_group = false;
     uint64_t tile_mask = 0;
+
+    // Only newly pinned tiles need their shared counts incremented.
+    uint64_t AddTiles(uint64_t mask) {
+      const uint64_t added = mask & ~tile_mask;
+      tile_mask |= mask;
+      return added;
+    }
   };
 
   explicit AtlasPinState(uint32_t capacity) : group_capacity(capacity) {}
@@ -55,6 +63,17 @@ uint64_t SteadyTimeMs() {
       .count();
 }
 
+uint32_t PopFirstTile(uint64_t& mask) {
+  assert(mask);
+#if defined(__clang__) || defined(__GNUC__)
+  const auto index = __builtin_ctzll(mask);
+#else
+  const auto index = glm::findLSB(mask);
+#endif
+  mask &= mask - 1;
+  return static_cast<uint32_t>(index);
+}
+
 // One finalizer per arena and atlas, including when the atlas dies first.
 struct AtlasGroupPinGuard {
   std::shared_ptr<AtlasPinState> state;
@@ -72,15 +91,27 @@ struct AtlasGroupPinGuard {
       }
       uint64_t mask = pin.tile_mask;
       const size_t base = size_t(group) * state->group_capacity;
-      for (uint32_t local = 0; mask != 0; ++local, mask >>= 1) {
-        if (mask & uint64_t{1}) {
-          --state->tile_pins[base + local];
-        }
+      while (mask) {
+        --state->tile_pins[base + PopFirstTile(mask)];
       }
     }
     state->arena_groups.erase(it);
   }
 };
+
+AtlasPinState::ArenaGroupPin& GetOrCreateGroupPin(
+    const std::shared_ptr<AtlasPinState>& state, uint32_t group_index,
+    ArenaAllocator& arena) {
+  auto [arena_it, arena_inserted] = state->arena_groups.try_emplace(&arena);
+  if (arena_inserted) {
+    arena.Make<AtlasGroupPinGuard>(state, &arena);
+  }
+  auto [group_it, group_inserted] = arena_it->second.try_emplace(group_index);
+  if (group_inserted) {
+    ++state->group_pins[group_index];
+  }
+  return group_it->second;
+}
 
 bool valid_positive_float(float f) {
   return !(FloatIsNan(f) || !FloatIsFinite(f) || f < 0.f);
@@ -289,9 +320,13 @@ AtlasGlyphResult Atlas::GetGlyphRegion(const Font& font,
   }
   ++stats_.glyph_misses;
   const auto tile = result.region.index_in_group;
+  const uint32_t capacity = atlas_config_.max_num_bitmap_per_atlas;
+  auto& group = *groups_[tile / capacity];
+  // Every successful insertion reaches here, including writes to the current
+  // tile and the first glyph in a new or recycled tile.
+  group.dirty_tiles |= uint64_t{1} << (tile % capacity);
   if (tile != current_bitmap_index_) {
-    auto& writers =
-        groups_[tile / atlas_config_.max_num_bitmap_per_atlas]->writable_tiles;
+    auto& writers = group.writable_tiles;
     // Move this tile to the front, dropping the oldest if it is new.
     auto pos = std::find(writers.begin(), writers.end() - 1, tile);
     std::move_backward(writers.begin(), pos, pos + 1);
@@ -488,6 +523,10 @@ AtlasGlyphResult Atlas::AcquireWritableTile(const GlyphKey& key,
       if (!bitmap.Reset()) {
         return {AtlasGlyphStatus::kInvalidImage};
       }
+      // Reset discards any pending upload, even if the replacement fails.
+      const uint32_t capacity = atlas_config_.max_num_bitmap_per_atlas;
+      groups_[cold / capacity]->dirty_tiles &=
+          ~(uint64_t{1} << (cold % capacity));
       ++stats_.recycled_tiles;
       return bitmap.InsertGlyph(cold, key, glyph_bitmap, image);
     }
@@ -553,12 +592,7 @@ bool Atlas::UploadAtlas(uint32_t group_index) {
   if (start >= atlas_bitmap_.size() || !group.tile_count) {
     return false;
   }
-  uint32_t first_dirty = 0;
-  while (first_dirty < group.tile_count &&
-         !atlas_bitmap_[start + first_dirty]->DirtyRect()) {
-    ++first_dirty;
-  }
-  if (first_dirty == group.tile_count) {
+  if (!group.dirty_tiles) {
     return true;
   }
 
@@ -574,15 +608,15 @@ bool Atlas::UploadAtlas(uint32_t group_index) {
     return false;
   }
 
-  std::vector<AtlasBitmap*> encoded_tiles;
-  encoded_tiles.reserve(group.tile_count - first_dirty);
-  bool all_encoded = true;
-  for (uint32_t i = first_dirty; i < group.tile_count; ++i) {
-    auto& bitmap = *atlas_bitmap_[start + i];
-    auto dirty = bitmap.DirtyRect();
-    if (!dirty) {
+  uint64_t encoded_tiles = 0;
+  uint64_t pending = group.dirty_tiles;
+  for (uint32_t i = 0; pending; ++i, pending >>= 1) {
+    if (!(pending & 1)) {
       continue;
     }
+    auto& bitmap = *atlas_bitmap_[start + i];
+    const auto dirty = bitmap.DirtyRect();
+    assert(dirty);
     const uint32_t slot = i / atlas_config_.max_num_bitmap_per_texture;
     const uint32_t in_texture = i % atlas_config_.max_num_bitmap_per_texture;
     const uint32_t side = atlas_config_.max_bitmap_size;
@@ -592,24 +626,26 @@ bool Atlas::UploadAtlas(uint32_t group_index) {
     if (!group.textures.UploadAtlas(
             blit_pass.get(), slot, x, y + dirty->y, side, dirty->w - dirty->y,
             bitmap.MemData() + size_t(side) * dirty->y * bytes_per_pixel_)) {
-      all_encoded = false;
       break;
     }
-    encoded_tiles.push_back(&bitmap);
+    encoded_tiles |= uint64_t{1} << i;
   }
   blit_pass->End();
   // Submit the successful prefix even if a later copy could not be encoded.
-  if (!encoded_tiles.empty()) {
+  if (encoded_tiles) {
     ++stats_.blit_submits;
     if (!cmd_buffer->Submit()) {
       ++stats_.upload_failures;
       return false;
     }
-    for (auto* bitmap : encoded_tiles) {
-      bitmap->SetAllClean();
+    group.dirty_tiles &= ~encoded_tiles;
+    for (uint32_t i = 0; encoded_tiles; ++i, encoded_tiles >>= 1) {
+      if (encoded_tiles & 1) {
+        atlas_bitmap_[start + i]->SetAllClean();
+      }
     }
   }
-  if (!all_encoded) {
+  if (group.dirty_tiles) {
     ++stats_.upload_failures;
     return false;
   }
@@ -637,20 +673,22 @@ Vec2 Atlas::CalculateUV(uint32_t bitmap_index, uint32_t x, uint32_t y) {
   return {static_cast<float>(u), static_cast<float>(v)};
 }
 
-std::array<std::shared_ptr<GPUTexture>, AtlasConfig::MAX_NUM_TEXTURE_PER_ATLAS>
-Atlas::GetGPUTexture(uint32_t group_index) const {
+const AtlasTextureArray::Textures& Atlas::GetGPUTexture(
+    uint32_t group_index) const {
   if (group_index >= groups_.size() || !groups_[group_index]) {
-    return {};
+    static const AtlasTextureArray::Textures kEmpty{};
+    return kEmpty;
   }
   return groups_[group_index]->textures.GetTextures();
 }
 
-std::shared_ptr<GPUSampler> Atlas::GetGPUSampler(uint32_t group_index,
-                                                 GPUFilterMode filter_mode) {
+const std::shared_ptr<GPUSampler>& Atlas::GetGPUSampler(
+    uint32_t group_index, GPUFilterMode filter_mode) {
   const auto filter_index = static_cast<size_t>(filter_mode);
   if (group_index >= groups_.size() || !groups_[group_index] || !gpu_device_ ||
       filter_index >= samplers_.size()) {
-    return nullptr;
+    static const std::shared_ptr<GPUSampler> kEmpty;
+    return kEmpty;
   }
   auto& sampler = samplers_[filter_index];
   if (!sampler) {
@@ -666,7 +704,7 @@ Atlas::GetGPUSamplers(uint32_t group_index, GPUFilterMode filter_mode) {
   std::array<std::shared_ptr<GPUSampler>,
              AtlasConfig::MAX_NUM_TEXTURE_PER_ATLAS>
       samplers{};
-  const auto textures = GetGPUTexture(group_index);
+  const auto& textures = GetGPUTexture(group_index);
   for (size_t i = 0; i < textures.size(); ++i) {
     if (textures[i]) {
       samplers[i] = GetGPUSampler(group_index, filter_mode);
@@ -679,17 +717,9 @@ bool Atlas::PinGroup(uint32_t group_index, ArenaAllocator& arena) {
   if (group_index >= groups_.size() || !groups_[group_index]) {
     return false;
   }
-  auto [arena_it, arena_inserted] =
-      pin_state_->arena_groups.try_emplace(&arena);
-  if (arena_inserted) {
-    arena.Make<AtlasGroupPinGuard>(pin_state_, &arena);
-  }
-  auto [group_it, group_inserted] = arena_it->second.try_emplace(group_index);
-  if (group_inserted) {
-    ++pin_state_->group_pins[group_index];
-  }
-  if (!group_it->second.full_group) {
-    group_it->second.full_group = true;
+  auto& pin = GetOrCreateGroupPin(pin_state_, group_index, arena);
+  if (!pin.full_group) {
+    pin.full_group = true;
     ++pin_state_->full_group_pins[group_index];
   }
   return true;
@@ -703,19 +733,9 @@ bool Atlas::PinTile(uint32_t tile_index, ArenaAllocator& arena) {
       local_tile >= 64) {
     return false;
   }
-  auto [arena_it, arena_inserted] =
-      pin_state_->arena_groups.try_emplace(&arena);
-  if (arena_inserted) {
-    arena.Make<AtlasGroupPinGuard>(pin_state_, &arena);
-  }
-  auto [group_it, group_inserted] = arena_it->second.try_emplace(group_index);
-  if (group_inserted) {
-    ++pin_state_->group_pins[group_index];
-  }
-  const uint64_t bit = uint64_t{1} << local_tile;
-  if ((group_it->second.tile_mask & bit) == 0) {
-    group_it->second.tile_mask |= bit;
-    ++pin_state_->tile_pins[size_t(group_index) * capacity + local_tile];
+  auto& pin = GetOrCreateGroupPin(pin_state_, group_index, arena);
+  if (pin.AddTiles(uint64_t{1} << local_tile)) {
+    ++pin_state_->tile_pins[tile_index];
   }
   return true;
 }
@@ -726,24 +746,29 @@ bool Atlas::UsePreparedTiles(uint32_t group_index, uint64_t tile_mask,
     return false;
   }
   auto& group = *groups_[group_index];
+  if (group.tile_count < 64 && (tile_mask >> group.tile_count) != 0) {
+    return false;
+  }
   const size_t base =
       size_t(group_index) * atlas_config_.max_num_bitmap_per_atlas;
   // Check the entire dependency set before changing any pin or usage state.
-  uint32_t local = 0;
-  for (uint64_t bits = tile_mask; bits; bits >>= 1, ++local) {
-    if ((bits & 1) &&
-        (local >= group.tile_count || base + local >= atlas_bitmap_.size() ||
-         !atlas_bitmap_[base + local])) {
+  uint64_t remaining = tile_mask;
+  while (remaining) {
+    const size_t tile = base + PopFirstTile(remaining);
+    if (tile >= atlas_bitmap_.size() || !atlas_bitmap_[tile]) {
       return false;
     }
   }
-  for (uint32_t i = 0; tile_mask; tile_mask >>= 1, ++i) {
-    if (tile_mask & 1) {
-      if (!PinTile(base + i, arena)) {
-        return false;
-      }
-      atlas_bitmap_[base + i]->Touch(current_frame_);
+
+  auto& pin = GetOrCreateGroupPin(pin_state_, group_index, arena);
+  const uint64_t added = pin.AddTiles(tile_mask);
+  while (tile_mask) {
+    const uint32_t local = PopFirstTile(tile_mask);
+    if (added & (uint64_t{1} << local)) {
+      ++pin_state_->tile_pins[base + local];
     }
+    // An arena can stay pinned across another surface's frame boundary.
+    atlas_bitmap_[base + local]->Touch(current_frame_);
   }
   group.last_used_frame = current_frame_;
   group.last_used_ms = clock_();

@@ -20,10 +20,12 @@
 #include "src/gpu/texture_impl.hpp"
 #include "src/logging.hpp"
 #include "src/render/hw/draw/hw_dynamic_path_draw.hpp"
+#include "src/render/hw/draw/hw_dynamic_text_draw.hpp"
 #include "src/render/hw/hw_blend_plan.hpp"
 #include "src/render/hw/hw_draw.hpp"
 #include "src/render/hw/hw_draw_pass.hpp"
 #include "src/render/hw/hw_texture_copy_utils.hpp"
+#include "src/render/text/atlas_glyph_run.hpp"
 #include "src/tracing.hpp"
 
 namespace skity {
@@ -105,6 +107,37 @@ void HWLayer::Draw(GPURenderPass* render_pass, GPUCommandBuffer* cmd) {
 
 HWLayerState* HWLayer::GetState() { return &state_; }
 
+Rect HWLayer::ClampDrawBounds(Rect bounds) const {
+  if (!bounds.Intersect(Rect::MakeWH(width_, height_))) {
+    bounds.SetEmpty();
+  }
+  return bounds;
+}
+
+bool HWLayer::TryAppendDirect(const DirectGlyphDraw& draw,
+                              const HWBlendPlan& plan, uint32_t samples) {
+  // AddDraw must emit pending clip work in order before attempting a merge.
+  if (!enable_merging_draw_call_ || !pending_clip_.empty() ||
+      draw_passes_.empty() || draw_passes_.back()->draw_ops.empty()) {
+    return false;
+  }
+  auto* last = draw_passes_.back()->draw_ops.back();
+  const Rect bounds = ClampDrawBounds(CalculateLayerSpaceBounds(
+      draw.paint.ComputeFastBounds(draw.params.layer_bounds), Matrix{}));
+  if (last->GetSampleCount() != samples ||
+      last->GetColorFormat() != GetColorFormat() ||
+      last->GetColorSpace() != GetColorSpace() ||
+      !last->CanMerge(HWDrawType::kText, state_.LastClipDraw(),
+                      state_.CurrentClipBounds(), plan, false, bounds) ||
+      !static_cast<HWDynamicTextDraw*>(last)->TryAppendDirect(draw)) {
+    return false;
+  }
+  auto combined = last->GetLayerSpaceBounds();
+  combined.Join(bounds);
+  last->SetLayerSpaceBounds(combined);
+  return true;
+}
+
 void HWLayer::AddDraw(HWDraw* draw) {
   FlushPendingClip();
 
@@ -116,10 +149,7 @@ void HWLayer::AddDraw(HWDraw* draw) {
 
   draw->SetClipDraw(state_.LastClipDraw());
 
-  Rect rect = draw->GetLayerSpaceBounds();
-  if (!rect.Intersect(Rect::MakeWH(width_, height_))) {
-    rect.SetEmpty();
-  }
+  const Rect rect = ClampDrawBounds(draw->GetLayerSpaceBounds());
   draw->SetLayerSpaceBounds(rect);
 
   if (draw->GetDstReadStrategy() == DstReadStrategy::kTextureCopy) {
