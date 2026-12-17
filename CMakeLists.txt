@@ -219,7 +219,10 @@ if(${SKITY_SW_ACCEL})
       # (GCC unified builds are already covered by the version script).
       target_compile_definitions(skity_sw_accel PRIVATE SKITY_HIDE_CXX_API=1)
     endif()
-    if(MSVC)
+    # clang-cl also sets MSVC, but it compiles each target copy at its own ISA
+    # through per-function target attributes, so the workaround below is for
+    # the MSVC compiler only.
+    if(MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
       # Disable the AVX2 target copy on MSVC. The multi-target TU must be
       # compiled at the baseline ISA (MSVC has no per-function target
       # switching, unlike the GCC/Clang pragmas Highway uses there), and in
