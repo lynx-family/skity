@@ -152,7 +152,9 @@ void HWLayer::AddDraw(HWDraw* draw) {
   const Rect rect = ClampDrawBounds(draw->GetLayerSpaceBounds());
   draw->SetLayerSpaceBounds(rect);
 
-  if (draw->GetDstReadStrategy() == DstReadStrategy::kTextureCopy) {
+  const bool needs_dst_copy =
+      draw->GetDstReadStrategy() == DstReadStrategy::kTextureCopy;
+  if (needs_dst_copy) {
     auto dst_texture_copy_info = BuildDstTextureCopyInfo(rect);
     if (!dst_texture_copy_info) {
       return;
@@ -175,16 +177,16 @@ void HWLayer::AddDraw(HWDraw* draw) {
       load_draw->SetScissorBox(Rect::MakeWH(width_, height_));
       load_draw->SetLayerSpaceBounds(Rect::MakeSize(Vec2{width_, height_}));
     }
-  } else {
-    if (enable_merging_draw_call_) {
-      bool merged = TryMerge(draw);
-      if (merged) {
-        return;
-      }
+  }
+
+  // Give each logical draw its own depth before it can join a batch.
+  draw->SetClipDepth(state_.GetNextDrawDepth());
+  if (!needs_dst_copy && enable_merging_draw_call_) {
+    if (TryMerge(draw)) {
+      return;
     }
   }
 
-  draw->SetClipDepth(state_.GetNextDrawDepth());
   auto* current_pass = draw_passes_.back();
   if (current_pass->first_draw_depth == 0) {
     current_pass->first_draw_depth = draw->GetClipDepth();
