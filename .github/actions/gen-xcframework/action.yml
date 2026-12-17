@@ -16,3 +16,13 @@ runs:
       run: |
         tools/pack_skity_framework.py ${{ inputs.version_suffix }}
 
+    - name: Link the iOS framework as a consumer
+      shell: bash
+      run: |
+        # Pull the software canvas from the archive to catch missing dependencies.
+        xcrun --sdk iphoneos clang++ -target arm64-apple-ios12.0 -dynamiclib \
+          -Wl,-u,_skity_canvas_make_software_canvas \
+          -Fout/skity.xcframework/ios-arm64 -framework skity \
+          -framework Foundation -framework CoreGraphics -framework CoreServices \
+          -framework CoreText -framework ImageIO -framework UIKit \
+          -framework Metal -framework OpenGLES -o out/skity-link-check.dylib
