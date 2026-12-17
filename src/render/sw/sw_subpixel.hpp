@@ -6,6 +6,7 @@
 #ifndef SRC_RENDER_SW_SW_SUBPIXEL_HPP
 #define SRC_RENDER_SW_SW_SUBPIXEL_HPP
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
