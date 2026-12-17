@@ -240,7 +240,7 @@ std::shared_ptr<GPUTextureRenderBufferGL> GPUTextureRenderBufferGL::Create(
   }
 
   if (desc.sample_count > 1) {
-#ifdef SKITY_ANDROID
+#if defined(SKITY_ANDROID) || defined(SKITY_HARMONY)
     if (GLInterface::GlobalInterface()->ext_multisampled_render_to_texture) {
       GL_CALL(RenderbufferStorageMultisampleEXT, GL_RENDERBUFFER,
               desc.sample_count, gl_format, desc.width, desc.height);

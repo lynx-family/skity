@@ -192,9 +192,8 @@ std::shared_ptr<GPUSampler> GPUDeviceGL::CreateSampler(
 
 std::shared_ptr<GPUTexture> GPUDeviceGL::CreateTexture(
     const GPUTextureDescriptor& desc) {
-#ifdef SKITY_ANDROID
-  // if running on Android, and the msaa extension is supported, create a fake
-  // msaa texture for GPUPipelineDescriptor
+#if defined(SKITY_ANDROID) || defined(SKITY_HARMONY)
+  // Tile MSAA only needs a placeholder for the multisampled color attachment.
   if (desc.storage_mode == GPUTextureStorageMode::kMemoryless &&
       desc.sample_count > 1 && desc.format != GPUTextureFormat::kStencil8 &&
       desc.format != GPUTextureFormat::kDepth24Stencil8 &&

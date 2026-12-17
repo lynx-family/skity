@@ -34,7 +34,7 @@ class GPUCommandBufferGL : public GPUCommandBuffer {
   std::shared_ptr<GPURenderPass> BeginMSAAResolveRenderPass(
       const GPURenderPassDescriptor& desc);
 
-#ifdef SKITY_ANDROID
+#if defined(SKITY_ANDROID) || defined(SKITY_HARMONY)
   std::shared_ptr<GPURenderPass> BeginTileMSAARenderPass(
       const GPURenderPassDescriptor& desc);
 #endif
