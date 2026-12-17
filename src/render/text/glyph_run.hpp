@@ -18,6 +18,7 @@ namespace skity {
 class AtlasManager;
 class HWDraw;
 class GlyphDrawable;
+struct PreparedTextCapture;
 
 // Borrowed input, used only during Build(). Subruns own their prepared data.
 struct GlyphRunInput {
@@ -55,6 +56,7 @@ struct GlyphRunBuildContext {
   float device_scale;
   Matrix local_to_raster;
   GlyphRunOptions options{};
+  PreparedTextCapture* capture = nullptr;
 };
 
 // Prepared atlas geometry is tied to the build transform and device scale.

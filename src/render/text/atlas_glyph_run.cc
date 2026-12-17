@@ -59,33 +59,32 @@ AtlasGlyphRun::AtlasGlyphRun(Atlas& atlas, AtlasGlyphBatch batch, Paint paint,
 
 void AtlasGlyphRun::Record(const GlyphDrawContext& context,
                            GlyphDrawTarget& target) const {
+  RecordChecked(context, target);
+}
+
+bool AtlasGlyphRun::RecordChecked(const GlyphDrawContext& context,
+                                  GlyphDrawTarget& target) const {
   SKITY_TRACE_EVENT(AtlasGlyphRun_Record);
   const auto params = GetDrawParams(context);
   if (!params || batch_.quads.empty()) {
-    return;
+    return false;
   }
 
   if (!atlas_.UploadAtlas(batch_.group_index)) {
-    return;
+    return false;
   }
   auto textures = atlas_.GetGPUTexture(batch_.group_index);
   if (!textures[0]) {
-    return;
+    return false;
   }
   for (size_t i = 0; i < textures.size(); ++i) {
     if ((batch_.used_texture_mask & (1u << i)) && !textures[i]) {
-      return;
+      return false;
     }
   }
   auto sampler = atlas_.GetGPUSampler(batch_.group_index, params->filter);
   if (!sampler) {
-    return;
-  }
-
-  ArrayList<GlyphRect, 16> quads;
-  quads.SetArenaAllocator(&context.arena);
-  for (const auto& quad : batch_.quads) {
-    quads.push_back(quad);
+    return false;
   }
 
   Paint draw_paint = paint_;
@@ -107,11 +106,12 @@ void AtlasGlyphRun::Record(const GlyphDrawContext& context,
   }
 
   auto* draw = context.arena.Make<HWDynamicTextDraw>(
-      params->draw_transform, params->quad_transform, std::move(quads),
-      draw_paint, textures, sampler, effect_, is_stroke_, layer_to_local);
+      params->draw_transform, params->quad_transform, batch_.quads, draw_paint,
+      textures, sampler, effect_, is_stroke_, layer_to_local);
   target.SubmitAtlas({draw, paint_.ComputeFastBounds(params->layer_bounds),
                       paint_.GetBlendMode(), has_coverage,
                       has_coverage && IsPaintSourceOpaque(paint_)});
+  return true;
 }
 
 TextAtlasEffect MaskAtlasEffect(GlyphFormat format) {

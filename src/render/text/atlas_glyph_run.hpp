@@ -17,7 +17,7 @@
 namespace skity {
 
 // Quads and bounds share the coordinate space chosen by the raster strategy.
-// Atlas locations remain valid only until the owning surface is flushed.
+// Reusing locations after a flush requires generation validation and new pins.
 struct AtlasGlyphBatch {
   uint32_t group_index;
   GlyphFormat format;
@@ -35,6 +35,8 @@ class AtlasGlyphBatchBuilder {
 
   void Append(const GlyphRegion& region, GlyphFormat format,
               const Rect& bounds);
+
+  uint64_t LastBatchTiles() const { return last_batch_pinned_tiles_; }
 
   std::vector<AtlasGlyphBatch> TakeBatches() {
     last_batch_pinned_tiles_ = 0;
@@ -62,6 +64,9 @@ class AtlasGlyphRun : public GlyphSubRun {
  public:
   void Record(const GlyphDrawContext& context,
               GlyphDrawTarget& target) const final;
+  bool RecordChecked(const GlyphDrawContext& context,
+                     GlyphDrawTarget& target) const;
+  AtlasGlyphBatch TakeBatch() && { return std::move(batch_); }
 
  protected:
   AtlasGlyphRun(Atlas& atlas, AtlasGlyphBatch batch, Paint paint,
@@ -74,7 +79,7 @@ class AtlasGlyphRun : public GlyphSubRun {
 
  private:
   Atlas& atlas_;
-  const AtlasGlyphBatch batch_;
+  AtlasGlyphBatch batch_;
   const Paint paint_;
   const bool is_stroke_;
   const TextAtlasEffect effect_;

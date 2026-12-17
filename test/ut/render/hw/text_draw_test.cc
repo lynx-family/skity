@@ -118,6 +118,64 @@ TEST(HWTextDrawTest, FillAndStrokeMergePreservingInstanceColors) {
   }
 }
 
+TEST(HWTextDrawTest, MergedGlyphsResolveEachSourceSpaceAtSubmission) {
+  FakeGPUContext gpu;
+  ASSERT_TRUE(gpu.Init());
+  ArenaAllocator arena;
+  TextGeometryData::BatchedTexture textures{};
+  GPUTextureDescriptor desc{};
+  desc.width = desc.height = 32;
+  textures[0] = gpu.device()->CreateTexture(desc);
+  auto sampler = gpu.device()->CreateSampler(GPUSamplerDescriptor{});
+  auto plan = ResolveHWBlendPlan(BlendMode::kSrcOver, true, false,
+                                 gpu.device()->GetCaps(), true);
+  ASSERT_TRUE(plan);
+  auto make_draw = [&](const Paint& paint, float x) {
+    std::vector<GlyphRect> quads;
+    quads.emplace_back(Vec4{0.f, 0.f, 8.f, 8.f}, Vec2{0.f, 0.f},
+                       Vec2{1.f, 1.f});
+    auto* draw = arena.Make<HWDynamicTextDraw>(
+        Matrix{}, Matrix::Translate(x, 0.f), quads, paint, textures, sampler,
+        TextAtlasEffect::kA8Coverage, false);
+    draw->SetScissorBox(Rect::MakeWH(32.f, 32.f));
+    draw->SetClipDepth(0);
+    draw->SetBlendPlan(*plan);
+    return draw;
+  };
+  Paint paints[2];
+  const Color4f color{0.8f, 0.3f, 0.5f, 0.7f};
+  paints[0].SetColor4f(color, ColorSpace::DisplayP3());
+  paints[1].SetColor4f(color, ColorSpace::SRGB());
+  auto* draw = make_draw(paints[0], 1.f);
+  ASSERT_TRUE(draw->MergeIfPossible(make_draw(paints[1], 12.f)));
+
+  HWStageBuffer stage(gpu.device());
+  HWStaticBuffer statics(gpu.device());
+  HWDrawContext ctx{};
+  ctx.arena_allocator = &arena;
+  ctx.gpuContext = &gpu;
+  ctx.pipelineLib = gpu.GetPipelineLib();
+  ctx.stageBuffer = &stage;
+  ctx.static_buffer = &statics;
+  ctx.target_space = ColorSpace::SRGBLinear();
+  auto state = draw->Prepare(&ctx);
+  draw->GenerateCommand(&ctx, state);
+  std::vector<uint32_t> counts;
+  FakeRenderPass pass(GPURenderPassDescriptor{}, counts);
+  draw->Draw(&pass, nullptr);
+  ASSERT_EQ(pass.GetCommands().size(), 1u);
+  const auto* cmd = pass.GetCommands().front();
+  ASSERT_EQ(cmd->instance_count, 2u);
+  const auto& layout = cmd->pipeline->GetDescriptor().buffers->at(1);
+  for (size_t i = 0; i < 2; ++i) {
+    const size_t offset = cmd->instance_buffer.offset + i * layout.array_stride;
+    EXPECT_EQ(
+        *stage.ToInstance<Color4f>(offset + layout.attributes.back().offset),
+        paints[i].GetColor4f(ctx.target_space));
+    EXPECT_FLOAT_EQ(stage.ToInstance<Vec4>(offset)->x, i ? 12.f : 1.f);
+  }
+}
+
 TEST(HWTextDrawTest, BlendRoutesKeepRunsWholeAndProtectDrawBoundaries) {
   struct TestCase {
     bool texture_copy;
@@ -250,13 +308,12 @@ TEST(HWTextDrawTest, SnapshotsShaderLocalMatrix) {
       std::vector<HWDynamicTextDraw*> draws;
       for (const auto& matrix : matrices) {
         paint.GetShader()->SetLocalMatrix(matrix);
-        ArrayList<GlyphRect, 16> glyph_rects;
-        glyph_rects.SetArenaAllocator(&arena);
+        std::vector<GlyphRect> glyph_rects;
         glyph_rects.emplace_back(Vec4{0.f, 0.f, 16.f, 16.f}, Vec2{0.f, 0.f},
                                  Vec2{16.f, 16.f});
         auto* draw = arena.Make<HWDynamicTextDraw>(
-            Matrix{}, Matrix{}, std::move(glyph_rects), paint, textures,
-            sampler, effect, false, Matrix{});
+            Matrix{}, Matrix{}, glyph_rects, paint, textures, sampler, effect,
+            false, Matrix{});
         draw->SetScissorBox(Rect::MakeWH(32.f, 32.f));
         draw->SetClipDepth(0);
         draw->SetBlendPlan(*plan);

@@ -58,6 +58,8 @@ class HWCanvas : public Canvas, private GlyphDrawTarget {
 
   void OnSaveLayer(const Rect& bounds, const Paint& paint) override;
 
+  void OnDrawBlob(const std::shared_ptr<TextBlob>& blob, float x, float y,
+                  const Paint& paint) override;
   void OnDrawBlob(const TextBlob* blob, float x, float y,
                   Paint const& paint) override;
 

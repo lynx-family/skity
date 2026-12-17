@@ -4,6 +4,7 @@
 
 #include "src/render/hw/draw/geometry/wgsl_text_geometry.hpp"
 
+#include "src/graphic/color_transform.hpp"
 #include "src/render/hw/draw/wgx_utils.hpp"
 #include "src/render/hw/hw_draw.hpp"
 #include "src/render/hw/hw_stage_buffer.hpp"
@@ -242,11 +243,14 @@ void WGSLTextGeometry::PrepareCMD(Command* cmd, HWDrawContext* context,
   context->stageBuffer->BeginWritingInstance(
       data_.glyph_rects.size() * sizeof(Instance), alignof(Instance));
   for (auto& glyph_rect : data_.glyph_rects) {
+    const auto color =
+        ColorTransformSteps::Resolve(glyph_rect.space, context->target_space)
+            .Apply(glyph_rect.color);
     context->stageBuffer->AppendInstance<Instance>(
         glyph_rect.item.vertex_coord,
         Vec4{glyph_rect.item.texture_coord_tl,
              glyph_rect.item.texture_coord_br},
-        glyph_rect.paint.GetColor4f(context->target_space));
+        color);
   }
   auto instance_buffer_view = context->stageBuffer->EndWritingInstance();
   cmd->instance_count = instance_buffer_view.range / sizeof(Instance);

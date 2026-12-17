@@ -188,6 +188,56 @@ TEST(AtlasManagerTest, PackedCJKPagesPreserveEveryCachedRegion) {
   }
 }
 
+TEST(AtlasManagerTest, PreparedTilesValidateBeforePinningAndSurviveRecycling) {
+  FakeGPUContext gpu;
+  ASSERT_TRUE(gpu.Init());
+  auto& atlas = *gpu.GetAtlasManager()->GetAtlas(AtlasFormat::A8);
+  Font font(TileFace(17), 20);
+  const auto original = atlas.Generation();
+  Fill(atlas, font, 16);
+  EXPECT_EQ(atlas.Generation(), original);
+  ArenaAllocator first, second;
+  EXPECT_FALSE(atlas.UsePreparedTiles(0, 0, first));
+  EXPECT_FALSE(atlas.UsePreparedTiles(1, 1, first));
+  EXPECT_FALSE(atlas.UsePreparedTiles(0, 1 | (uint64_t{1} << 16), first));
+  EXPECT_EQ(atlas.GroupPinCount(0), 0u);
+
+  ASSERT_TRUE(atlas.UsePreparedTiles(0, 3, first));
+  ASSERT_TRUE(atlas.UsePreparedTiles(0, 3, first));
+  ASSERT_TRUE(atlas.UsePreparedTiles(0, 1, second));
+  EXPECT_EQ(atlas.TilePinCount(0), 2u);
+  EXPECT_EQ(atlas.TilePinCount(1), 1u);
+  second.Reset();
+  atlas.ClearExtraRes();
+  atlas.ClearExtraRes();
+  atlas.PurgeIdleRes(1, true);
+  EXPECT_EQ(atlas.Generation(), original);
+  auto replacement = Lookup(atlas, font, 16);
+  ASSERT_TRUE(replacement.IsReady());
+  EXPECT_EQ(replacement.region.index_in_group, 2u);
+  EXPECT_GT(atlas.Generation(), original);
+  const auto reused = atlas.Generation();
+  first.Reset();
+  atlas.ClearExtraRes();
+  atlas.PurgeIdleRes(1, true);
+  EXPECT_GT(atlas.Generation(), reused);
+  EXPECT_FALSE(atlas.UsePreparedTiles(0, 1, first));
+}
+
+TEST(AtlasManagerTest, PreparedTileMaskCoversLastLargeAtlasSlot) {
+  FakeGPUDevice device;
+  Atlas atlas(AtlasFormat::A8, &device, true);
+  ArenaAllocator arena;
+  Font font(TileFace(64), 20);
+  Fill(atlas, font, 64);
+  const uint64_t mask = uint64_t{1} << 63;
+  ASSERT_TRUE(atlas.UsePreparedTiles(0, mask, arena));
+  EXPECT_EQ(atlas.TilePinCount(63), 1u);
+  EXPECT_EQ(atlas.TilePinCount(0), 0u);
+  arena.Reset();
+  EXPECT_EQ(atlas.TilePinCount(63), 0u);
+}
+
 TEST(AtlasManagerTest, InterleavedSurfacesReleaseOnlyTheirOwnPins) {
   FakeGPUContext gpu;
   ASSERT_TRUE(gpu.Init());
@@ -584,7 +634,7 @@ TEST(AtlasManagerTest, EmptySurfaceFlushesAdvanceTTL) {
 
 TEST(AtlasManagerTest, FormatBudgetsAreIsolatedUntilFrameEnd) {
   for (uint8_t mask : {0, 1, 2, 3}) {
-    SCOPED_TRACE(int(mask));
+    SCOPED_TRACE(static_cast<int>(mask));
     FakeGPUContext gpu;
     ASSERT_TRUE(gpu.Init());
     gpu.SetLargerAtlasMask(mask);

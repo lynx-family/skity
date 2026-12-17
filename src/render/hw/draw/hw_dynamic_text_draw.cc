@@ -15,8 +15,8 @@ namespace skity {
 
 HWDynamicTextDraw::HWDynamicTextDraw(Matrix draw_transform,
                                      const Matrix& glyph_transform,
-                                     ArrayList<GlyphRect, 16> glyph_rects,
-                                     Paint paint,
+                                     const std::vector<GlyphRect>& glyph_rects,
+                                     const Paint& paint,
                                      TextGeometryData::BatchedTexture textures,
                                      std::shared_ptr<GPUSampler> sampler,
                                      TextAtlasEffect effect, bool is_stroke,
@@ -27,19 +27,21 @@ HWDynamicTextDraw::HWDynamicTextDraw(Matrix draw_transform,
                      std::move(sampler),
                      effect,
                      std::move(layer_to_local)},
+      first_paint_(paint),
       shader_local_matrix_(
           paint.GetShader() ? paint.GetShader()->GetLocalMatrix() : Matrix{}),
       is_stroke_(is_stroke) {
   geometry_data_.glyph_rects.reserve(glyph_rects.size());
   const bool transform_glyphs = !glyph_transform.IsIdentity();
-  for (auto& glyph_rect : glyph_rects) {
+  for (auto glyph_rect : glyph_rects) {
     if (transform_glyphs) {
       const Rect rect = glyph_transform.MapRect(glyph_rect.GetBounds());
       glyph_rect.vertex_coord = {rect.Left(), rect.Top(), rect.Right(),
                                  rect.Bottom()};
     }
+    // Merged instances keep their own source color until the target is known.
     geometry_data_.glyph_rects.push_back(
-        {std::move(glyph_rect), paint, glyph_transform});
+        {glyph_rect, paint.GetColor4f(), paint.GetColorSpace()});
   }
 }
 
@@ -50,7 +52,7 @@ void HWDynamicTextDraw::OnGenerateDrawStep(ArrayList<HWDrawStep*, 2>& steps,
   }
 
   auto* arena = context->arena_allocator;
-  Paint paint = geometry_data_.glyph_rects.front().paint;
+  Paint paint = first_paint_;
   const bool color_atlas =
       geometry_data_.effect == TextAtlasEffect::kColor ||
       geometry_data_.effect == TextAtlasEffect::kColorSwizzleRB;
@@ -101,8 +103,8 @@ bool HWDynamicTextDraw::OnMergeIfPossible(HWDraw* draw) {
     return false;
   }
 
-  const Paint& paint = data.glyph_rects.front().paint;
-  const Paint& other_paint = other_data.glyph_rects.front().paint;
+  const Paint& paint = first_paint_;
+  const Paint& other_paint = other->first_paint_;
   const bool color_atlas = data.effect == TextAtlasEffect::kColor ||
                            data.effect == TextAtlasEffect::kColorSwizzleRB;
   if ((!color_atlas &&

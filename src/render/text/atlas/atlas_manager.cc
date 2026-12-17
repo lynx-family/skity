@@ -174,6 +174,8 @@ void AtlasManager::ClearExtraRes() {
   }
   // Both budget decisions use the same closing frame, even on empty flushes.
   ReclaimOverCombinedLimit(now);
+  const auto& a8 = atlas_[static_cast<size_t>(AtlasFormat::A8)];
+  prepared_text_.EndFrame(a8 ? a8->Generation() : 0);
   for (auto& atlas : atlas_) {
     if (atlas) {
       ++atlas->current_frame_;
@@ -183,6 +185,7 @@ void AtlasManager::ClearExtraRes() {
 
 void AtlasManager::PurgeIdleRes(uint64_t min_idle_frames,
                                 bool allow_purge_last_group) {
+  prepared_text_.Clear();
   for (auto& atlas : atlas_) {
     if (atlas) {
       atlas->PurgeIdleRes(min_idle_frames, allow_purge_last_group);
@@ -717,6 +720,36 @@ bool Atlas::PinTile(uint32_t tile_index, ArenaAllocator& arena) {
   return true;
 }
 
+bool Atlas::UsePreparedTiles(uint32_t group_index, uint64_t tile_mask,
+                             ArenaAllocator& arena) {
+  if (!tile_mask || group_index >= groups_.size() || !groups_[group_index]) {
+    return false;
+  }
+  auto& group = *groups_[group_index];
+  const size_t base =
+      size_t(group_index) * atlas_config_.max_num_bitmap_per_atlas;
+  // Check the entire dependency set before changing any pin or usage state.
+  uint32_t local = 0;
+  for (uint64_t bits = tile_mask; bits; bits >>= 1, ++local) {
+    if ((bits & 1) &&
+        (local >= group.tile_count || base + local >= atlas_bitmap_.size() ||
+         !atlas_bitmap_[base + local])) {
+      return false;
+    }
+  }
+  for (uint32_t i = 0; tile_mask; tile_mask >>= 1, ++i) {
+    if (tile_mask & 1) {
+      if (!PinTile(base + i, arena)) {
+        return false;
+      }
+      atlas_bitmap_[base + i]->Touch(current_frame_);
+    }
+  }
+  group.last_used_frame = current_frame_;
+  group.last_used_ms = clock_();
+  return true;
+}
+
 uint32_t Atlas::GroupPinCount(uint32_t group_index) const {
   const auto& pins = pin_state_->group_pins;
   return group_index < pins.size() ? pins[group_index] : 0;
@@ -757,6 +790,8 @@ void Atlas::CollectIdleGroups(std::vector<IdleGroup>& candidates, uint64_t now,
 }
 
 void Atlas::EraseCachedGlyphs(const AtlasBitmap& bitmap) {
+  // Invalidate the old UVs before a tile or group slot can be reused.
+  ++generation_;
   for (const auto& entry : bitmap.Entries()) {
     glyph_cache_.erase(entry.first);
   }

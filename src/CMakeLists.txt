@@ -114,6 +114,8 @@ target_sources(
   ${CMAKE_CURRENT_LIST_DIR}/render/text/drawable_glyph_run.hpp
   ${CMAKE_CURRENT_LIST_DIR}/render/text/path_glyph_run.cc
   ${CMAKE_CURRENT_LIST_DIR}/render/text/path_glyph_run.hpp
+  ${CMAKE_CURRENT_LIST_DIR}/render/text/prepared_text_cache.cc
+  ${CMAKE_CURRENT_LIST_DIR}/render/text/prepared_text_cache.hpp
   ${CMAKE_CURRENT_LIST_DIR}/render/text/sdf_glyph_run.cc
   ${CMAKE_CURRENT_LIST_DIR}/render/text/sdf_glyph_run.hpp
   ${CMAKE_CURRENT_LIST_DIR}/render/text/glyph_position.hpp
