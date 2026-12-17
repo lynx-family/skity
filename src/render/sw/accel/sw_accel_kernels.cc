@@ -476,10 +476,8 @@ static inline void RoundedSrcOverStore(V8 s8, uint8_t* HWY_RESTRICT dst,
   const auto d8v = rem >= group ? hn::LoadU(d8, dst) : hn::LoadU(d8, dst_buf);
   const auto d_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, d8v));
   const auto d_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v));
-  const auto r_lo =
-      hn::Add(s_lo, RoundMul(d_lo, scale_lo));
-  const auto r_hi =
-      hn::Add(s_hi, RoundMul(d_hi, scale_hi));
+  const auto r_lo = hn::Add(s_lo, RoundMul(d_lo, scale_lo));
+  const auto r_hi = hn::Add(s_hi, RoundMul(d_hi, scale_hi));
   const auto out8 =
       hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo));
   if (rem >= group) {

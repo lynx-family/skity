@@ -711,7 +711,8 @@ PixmapBrush::PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
     : SWSpanBrush(spans, bitmap, color_filter, blend, global_alpha),
       texture_(new Bitmap(std::move(pixmap))),
       points_to_unit_(points_to_unit),
-#if !defined(SKITY_SW_ACCEL) && (defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2))
+#if !defined(SKITY_SW_ACCEL) && \
+    (defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2))
       use_fast_nearest_(
           !sampling.UseCubic() && sampling.filter == FilterMode::kNearest &&
           !color_filter && texture_->GetPixelAddr() && texture_->Width() &&
@@ -782,7 +783,8 @@ Color PixmapBrush::CalculateColor(int32_t x, int32_t y) {
   return color;
 }
 
-#if !defined(SKITY_SW_ACCEL) && (defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2))
+#if !defined(SKITY_SW_ACCEL) && \
+    (defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2))
 namespace {
 
 #ifdef SKITY_ARM_NEON
@@ -935,7 +937,8 @@ void PixmapBrush::BrushH(int32_t x, int32_t y, int32_t length,
                          uint8_t coverage) {
   SKITY_TRACE_EVENT(PixmapBrush_BrushH);
 
-#if !defined(SKITY_SW_ACCEL) && (defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2))
+#if !defined(SKITY_SW_ACCEL) && \
+    (defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2))
   if (use_fast_nearest_) {
     PMColor colors[kNearestBatch];
     while (length >= kNearestBatch) {
@@ -970,11 +973,11 @@ void PixmapBrush::Brush() {
     // go through BlendPixelH's format-aware scalar path.
     if (bitmap->GetColorType() == ColorType::kRGBA &&
         bitmap->GetAlphaType() == AlphaType::kPremul_AlphaType &&
-        sw_accel::FillImageSpans(
-            accel_params_, GetBlendMode(), bitmap->GetPixelAddr(),
-            bitmap->RowBytes(), static_cast<int32_t>(bitmap->Width()),
-            static_cast<int32_t>(bitmap->Height()), GetSpans(),
-            GetSpanSize())) {
+        sw_accel::FillImageSpans(accel_params_, GetBlendMode(),
+                                 bitmap->GetPixelAddr(), bitmap->RowBytes(),
+                                 static_cast<int32_t>(bitmap->Width()),
+                                 static_cast<int32_t>(bitmap->Height()),
+                                 GetSpans(), GetSpanSize())) {
       return;
     }
     // Disabled or unavailable at draw time; nothing has been written yet.

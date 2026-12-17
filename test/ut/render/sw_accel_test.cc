@@ -729,8 +729,8 @@ uint32_t ImagePixelRef(skity::Bitmap* texture, const float m[6],
 // weighted sum on the raw cover (BlendPixelH's general chain; its FastBlend
 // and identity shortcuts produce the same values). Produces the memory word
 // (0xAABBGGRR).
-uint32_t ImageBlendRef(skity::BlendMode mode, uint32_t src_pm,
-                       uint32_t dst_mem, uint8_t cover) {
+uint32_t ImageBlendRef(skity::BlendMode mode, uint32_t src_pm, uint32_t dst_mem,
+                       uint8_t cover) {
   const uint32_t dst_pm = skity::PMColorSwapRB(dst_mem);
   const uint32_t result = skity::ApplyCoverage(
       skity::PorterDuffBlend(src_pm, dst_pm, mode), dst_pm, cover);
