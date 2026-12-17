@@ -68,10 +68,19 @@ void SWRenderTarget::BlendPixel(uint32_t x, uint32_t y, Color4f color,
   this->BlendPixel(x, y, Color4fToColor(color), blend);
 }
 
+// Horizontal blending is deliberately scalar on every architecture. The
+// SIMD row blenders (#615-era NEON / SSE2) differed from the scalar
+// PorterDuffBlend chain by +/-1 on a fraction of (sa, d) combinations,
+// which made arm and x86 legacy output disagree and the SIMD accelerator
+// - anchored to the scalar semantics - differ from the unaccelerated path
+// on the same machine. Unifying on the scalar formula makes all three
+// bit-identical for coeff modes; the accelerated path is the fast lane,
+// this one only has to agree with it.
 void SWRenderTarget::BlendPixelH(uint32_t x, uint32_t y,
                                  const PMColor* pm_colors, uint32_t len,
                                  BlendMode blend, uint8_t coverage) {
-#if defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2)
+#if !defined(SKITY_SW_ACCEL) && \
+    (defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2))
   if (auto* dst = GetBlendDestination(x, y, len, blend)) {
     PorterDuffBlendRow(pm_colors, dst, len, blend, bitmap_->GetColorType(),
                        coverage);
@@ -87,7 +96,8 @@ void SWRenderTarget::BlendPixelH(uint32_t x, uint32_t y,
 void SWRenderTarget::BlendPixelH(uint32_t x, uint32_t y, PMColor pm_color,
                                  uint32_t len, BlendMode blend,
                                  uint8_t coverage) {
-#if defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2)
+#if !defined(SKITY_SW_ACCEL) && \
+    (defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2))
   if (auto* dst = GetBlendDestination(x, y, len, blend)) {
     PorterDuffBlendRow(pm_color, dst, len, blend, bitmap_->GetColorType(),
                        coverage);
@@ -100,7 +110,8 @@ void SWRenderTarget::BlendPixelH(uint32_t x, uint32_t y, PMColor pm_color,
   }
 }
 
-#if defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2)
+#if !defined(SKITY_SW_ACCEL) && \
+    (defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2))
 uint32_t* SWRenderTarget::GetBlendDestination(uint32_t x, uint32_t y,
                                               uint32_t len,
                                               BlendMode blend) const {

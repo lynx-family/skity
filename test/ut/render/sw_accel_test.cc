@@ -172,13 +172,16 @@ TEST(SWAccel, RuntimeSwitchTogglesFallback) {
                              reinterpret_cast<uint8_t*>(bitmap.data()),
                              kWidth * 4, kWidth, 1, &span, 1));
 
-  // Disabled at runtime: the entry point fails without touching pixels and
-  // SWCanvas falls back to the legacy brush.
+  // Disabled at runtime: the brush layer checks IsEnabled() and falls back
+  // to the legacy path; the raw kernel entry points still run the dispatched
+  // SIMD target (they only honor the Validate fuse). The renderer-level
+  // effect of the toggle is covered end to end by
+  // GradientCanvasAccelMatchesLegacy, whose arms must differ.
   skity::sw_accel::SetEnabled(false);
   EXPECT_FALSE(skity::sw_accel::IsEnabled());
-  EXPECT_FALSE(FillSolidSpans(BlendMode::kSrc, 0xff00ff00u,
-                              reinterpret_cast<uint8_t*>(bitmap.data()),
-                              kWidth * 4, kWidth, 1, &span, 1));
+  EXPECT_TRUE(FillSolidSpans(BlendMode::kSrc, 0xff00ff00u,
+                             reinterpret_cast<uint8_t*>(bitmap.data()),
+                             kWidth * 4, kWidth, 1, &span, 1));
 
   // Restore for the other tests.
   skity::sw_accel::SetEnabled(true);
@@ -509,10 +512,15 @@ void DrawGradientScene(skity::Canvas* canvas) {
 }  // namespace
 
 // End-to-end: the same scene drawn with the accelerator off and on must
-// match within the composed tolerances: the gradient LUT interpolation
-// contributes about 2 per channel; on arm the legacy blend additionally
-// runs through NEON helpers that differ from the scalar formula by at most
-// 1 (a pre-existing skity inconsistency). Hence <= 3.
+// match within the composed tolerance. The off arm renders the gradients
+// through the scalar fallback brushes, so the only remaining difference
+// source is the LUT interpolation, about 2 per channel; horizontal blending
+// is scalar on every architecture (the legacy NEON run blender, which
+// differed from the scalar formula by +/-1, was removed with M2-0).
+// The test also asserts the switch actually reaches the renderer: if the
+// toggle were again confined to a static mirror that the renderer never
+// reads (the M1 defect), both arms would be pixel-identical and the
+// differing-pixel assertion below would fail.
 // Cache semantics of AcquireGradientLUT: the key covers the stop table and
 // tile mode but not the transform (animated gradients hit), and round-robin
 // eviction under more gradients than cache slots never returns a mismatched
@@ -617,17 +625,18 @@ TEST(SWAccel, GradientLUTCacheKeysOnStopTableOnly) {
 TEST(SWAccel, GradientCanvasAccelMatchesLegacy) {
   constexpr int32_t kW = 96;
   constexpr int32_t kH = 72;
+  const uint32_t background = skity::ColorSetA(skity::Color_GRAY, 255);
 
   skity::sw_accel::SetEnabled(false);
   skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
   auto legacy_canvas = skity::Canvas::MakeSoftwareCanvas(&legacy);
-  legacy_canvas->DrawColor(skity::ColorSetA(skity::Color_GRAY, 255));
+  legacy_canvas->DrawColor(background);
   DrawGradientScene(legacy_canvas.get());
   skity::sw_accel::SetEnabled(true);
 
   skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
   auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
-  accel_canvas->DrawColor(skity::ColorSetA(skity::Color_GRAY, 255));
+  accel_canvas->DrawColor(background);
   DrawGradientScene(accel_canvas.get());
 
   const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
@@ -642,20 +651,23 @@ TEST(SWAccel, GradientCanvasAccelMatchesLegacy) {
   // difference and the fraction of pixels with a large difference. The
   // precision contract is carried by the reference-level tests
   // (GradientFetch..., bound 1) and the golden images.
-  // NOTE: the toggle only reaches the renderer where the executable's
-  // SetEnabled symbol interposes the shared library's copy (Linux/Windows
-  // CI). On macOS the test binary carries a second copy of the switch (the
-  // kernel tests link skity_sw_accel directly), so both arms run the
-  // kernels there and the comparison is trivially exact; the series'
-  // single-mirror switch restores a meaningful local comparison.
   int64_t exact = 0;
   int64_t large = 0;
   int64_t total_diff = 0;
+  int64_t differing = 0;
+  int64_t legacy_gradient_pixels = 0;
   for (size_t i = 0; i < static_cast<size_t>(kW) * kH; i++) {
+    // The off arm must paint the gradients through the scalar fallback.
+    // A broken fallback (e.g. falling into the transparent unsupported-type
+    // base) would leave the flat gray background here.
+    if (lp[i] != background) {
+      legacy_gradient_pixels++;
+    }
     if (lp[i] == ap[i]) {
       exact++;
       continue;
     }
+    differing++;
     int pixel_max = 0;
     for (int shift = 0; shift < 32; shift += 8) {
       const int32_t d = static_cast<int32_t>((lp[i] >> shift) & 0xff) -
@@ -671,6 +683,14 @@ TEST(SWAccel, GradientCanvasAccelMatchesLegacy) {
   EXPECT_LE(total_diff / (pixel_count * 4), 2) << "mean per-channel difference";
   EXPECT_LE(large * 100 / pixel_count, 1)
       << "percent of pixels with a channel difference over 8";
+  // Non-noop guard for the runtime switch: the LUT fetch and the scalar
+  // chain round differently on real gradient interiors, so the arms must
+  // differ somewhere. Pixel-identical arms mean the toggle never reached
+  // the renderer (the two-mirror defect this test exists to catch).
+  EXPECT_GT(differing, 0) << "accel and legacy arms are pixel-identical; "
+                             "the runtime switch did not reach the renderer";
+  EXPECT_GT(legacy_gradient_pixels, pixel_count / 4)
+      << "the scalar gradient fallback did not paint";
 }
 
 #endif  // SKITY_SW_ACCEL
