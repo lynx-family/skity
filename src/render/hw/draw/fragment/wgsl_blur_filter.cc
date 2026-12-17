@@ -63,19 +63,21 @@ std::string WGSLBlurFilter::GenSourceWGSL() const {
       return norm * exp(-0.5 * step * step / (sigma * sigma));
     }
 
-    fn decl_texture(uv: vec2<f32>) -> vec4<f32> {
-      var result : vec4<f32> = textureSample(uTexture, uSampler, uv);
-      if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 {
-        result = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-      }
-
-      return result;
+    // Emulate CLAMP_TO_BORDER(0) with hardware ClampToEdge linear sampling by
+    // ramping bilinear edge weights cleanly to zero across [-0.5, 0.5] outside
+    // the valid [0.5, tex_size - 0.5] texel-center span.
+    fn sample_decal(uv: vec2<f32>, tex_size: vec2<f32>) -> vec4<f32> {
+      var sampled : vec4<f32> = textureSample(uTexture, uSampler, uv);
+      var coord   : vec2<f32> = uv * tex_size;
+      var fx      : f32       = clamp(min(coord.x + 0.5, tex_size.x + 0.5 - coord.x), 0.0, 1.0);
+      var fy      : f32       = clamp(min(coord.y + 0.5, tex_size.y + 0.5 - coord.y), 0.0, 1.0);
+      return sampled * (fx * fy);
     }
 
-    fn calculate_blur(uv: vec2<f32>, dir: vec2<f32>, radius: f32) -> vec4<f32> {
+    fn calculate_blur(uv: vec2<f32>, dir: vec2<f32>, radius: f32, tex_size: vec2<f32>) -> vec4<f32> {
       var norm     : f32       = calculate_blur_norm(radius);
       var total    : f32       = norm;
-      var acc      : vec4<f32> = decl_texture(uv) * norm;
+      var acc      : vec4<f32> = sample_decal(uv, tex_size) * norm;
 
       var kernel_size : i32 = i32(radius);
       // A fractional radius (0 < radius < 1) must still sample its immediate
@@ -88,8 +90,8 @@ std::string WGSLBlurFilter::GenSourceWGSL() const {
         var coffe  : f32       = calculate_blur_coffe(radius, norm, f32(i));
         var offset : vec2<f32> = dir * f32(i);
 
-        acc += decl_texture(uv - offset) * coffe;
-        acc += decl_texture(uv + offset) * coffe;
+        acc += sample_decal(uv - offset, tex_size) * coffe;
+        acc += sample_decal(uv + offset, tex_size) * coffe;
 
         total += 2.0 * coffe;
       }
@@ -107,7 +109,9 @@ std::string WGSLBlurFilter::GenSourceWGSL() const {
 
       var result : vec4<f32> = textureSample(uTexture, uSampler, uv);
       if blur_radius > 0.0 {
-        return calculate_blur(uv, dir, blur_radius);
+        var dim      : vec2<u32> = textureDimensions(uTexture);
+        var tex_size : vec2<f32> = vec2<f32>(f32(dim.x), f32(dim.y));
+        return calculate_blur(uv, dir, blur_radius, tex_size);
       } else {
         return result;
       }
