@@ -981,7 +981,7 @@ static void ImageRunKernelT(uint8_t* HWY_RESTRICT dst, const ImageParams* ip,
     } else {
       alignas(64) uint8_t src_buf[64];
       hn::StoreU(out8, d8, src_buf);
-      BlendWithCoverage(src_buf, dst + px * 4, rem,
+      BlendWithCoverage(src_buf, dst + px * 4, rem < group ? rem : group,
                         static_cast<uint8_t>(alpha), kBlendSrcOver);
     }
   }
