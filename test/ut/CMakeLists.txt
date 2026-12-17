@@ -197,6 +197,14 @@ if(TARGET skity_sw_accel AND NOT WIN32)
   target_link_libraries(skity_unit_test PRIVATE skity_sw_accel)
 endif()
 
+if(TARGET skity_sw_accel AND DEFINED skity_fp_contract_option)
+  # The image span reference recomputes the uv chain the way the scalar
+  # MapPoint's TU does (sw_span_brush.cc is on the same list in the root):
+  # every product and sum rounds on its own, never contracted into fma.
+  set_property(SOURCE render/sw_accel_test.cc
+               APPEND PROPERTY COMPILE_OPTIONS "${skity_fp_contract_option}")
+endif()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND SKITY_CT_FONT)
   target_sources(skity_unit_test PRIVATE text/coretext_typeface_test.cc)
 

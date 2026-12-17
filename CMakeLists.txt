@@ -288,12 +288,22 @@ add_subdirectory(include)
 add_subdirectory(src)
 
 # Keep scalar and SIMD results equal at A8 rounding and nearest-texel boundaries.
+# sw_accel.cpp carries the per-pixel scalar bilinear mix of the image kernels
+# inside every target copy; GCC's default -ffp-contract=fast may contract it
+# across statements in the FMA-capable (AVX2) copies, away from the scalar
+# sampler those kernels must match to the bit.
 if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
   set(skity_fp_contract_option "-ffp-contract=off")
   if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
     set(skity_fp_contract_option "/clang:-ffp-contract=off")
   endif()
-  set_property(SOURCE src/render/text/atlas/blurred_glyph_x86.cc src/render/sw/sw_span_brush.cc
+  set(skity_fp_contract_sources
+      src/render/text/atlas/blurred_glyph_x86.cc
+      src/render/sw/sw_span_brush.cc)
+  if(TARGET skity_sw_accel)
+    list(APPEND skity_fp_contract_sources src/render/sw/accel/sw_accel.cpp)
+  endif()
+  set_property(SOURCE ${skity_fp_contract_sources}
                APPEND PROPERTY COMPILE_OPTIONS "${skity_fp_contract_option}")
 endif()
 

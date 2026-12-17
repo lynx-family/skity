@@ -751,12 +751,9 @@ static void ImageRunKernelT(uint8_t* HWY_RESTRICT dst, const ImageParams* ip,
   const size_t vl = hn::Lanes(d8);
   const size_t group = vl / 4;  // pixels per iteration
 
-  // MapPoint terms, in the scalar expression order. The uv chain below is
-  // contracted like the compiled scalar chain: LLVM turns the plain float
-  // expression (fx * m00 + fy * m01) + m02 into fmadd(fy, m01, fx * m00) +
-  // m02 (verified against the built sampler), so the lanes must use the
-  // same fused form - Highway's intrinsics alone would stay unfused and
-  // drift by 1 ulp at contraction-sensitive coordinates.
+  // MapPoint terms, in the scalar expression order. How the uv chain below
+  // is contracted follows the platform's compiled scalar sampler: see the
+  // comment at the chain.
   const auto k05 = hn::Set(f32, 0.5f);
   const auto fy = hn::Set(f32, y + 0.5f);
   const auto m00 = hn::Set(f32, p.m00);
@@ -799,11 +796,15 @@ static void ImageRunKernelT(uint8_t* HWY_RESTRICT dst, const ImageParams* ip,
         hn::ConvertTo(f32, hn::Add(hn::Set(i32, x + static_cast<int32_t>(px)),
                                    hn::Iota(i32, 0))),
         k05);
-    // LLVM contracts the scalar chain into fmadd(fx, m00, fy * m01): the
-    // FIRST product fuses, the second stays pre-rounded (verified against
-    // the compiled sampler) - match that operand order exactly.
-    auto u = hn::Add(hn::MulAdd(fx, m00, hn::Mul(fy, m01)), m02);
-    auto v = hn::Add(hn::MulAdd(fx, m10, hn::Mul(fy, m11)), m12);
+    // The uv chain must round exactly like the compiled scalar MapPoint,
+    // term by term. MapPoint's TU (sw_span_brush.cc) and this one both
+    // compile with -ffp-contract=off on clang/GCC and MSVC never contracts,
+    // so every product and every sum rounds on its own - on every target,
+    // Highway's MulAdd would be a real FMA in the AVX2 copies (NEON too),
+    // and the resulting 1-ulp uv drift shifts bilinear taps by one unit
+    // where a result sits on a truncation boundary.
+    auto u = hn::Add(hn::Add(hn::Mul(fx, m00), hn::Mul(fy, m01)), m02);
+    auto v = hn::Add(hn::Add(hn::Mul(fx, m10), hn::Mul(fy, m11)), m12);
     // Decal early-out on the raw uv, before remapping (scalar GetColor
     // order): out-of-range decal axes sample as transparent.
     auto decal_mask = hn::MaskFalse(f32);
@@ -916,11 +917,12 @@ static void ImageRunKernelT(uint8_t* HWY_RESTRICT dst, const ImageParams* ip,
           const float v10 = static_cast<float>((c10 >> (c * 8)) & 0xff) / 255.f;
           const float v01 = static_cast<float>((c01 >> (c * 8)) & 0xff) / 255.f;
           const float v11 = static_cast<float>((c11 >> (c * 8)) & 0xff) / 255.f;
-          // The four products stay in separate statements: the scalar
+          // The four products stay in separate statements and this TU
+          // compiles with -ffp-contract=off (CMakeLists.txt): the scalar
           // sampler rounds each product through glm's component-wise
-          // operators before summing, and letting the compiler contract
-          // this chain into fma (it does, even at -O0) changes the
-          // last-bit rounding of the mix.
+          // operators before summing, and contracting this chain into fma
+          // - which GCC's default would do inside the FMA-capable target
+          // copies - changes the last-bit rounding of the mix.
           const float t0 = w00 * v00;
           const float t1 = w10 * v10;
           const float t2 = w01 * v01;
