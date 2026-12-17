@@ -21,6 +21,18 @@
 #include "src/render/sw/accel/sw_accel.hpp"
 #include "src/render/sw/accel/sw_accel_blend.hpp"
 
+// Lambdas inside a target region do not inherit Highway's per-target
+// attribute under clang (Highway's README: "Lambda functions currently
+// require HWY_ATTR before their opening brace"); the attribute push in
+// HWY_BEFORE_NAMESPACE covers function definitions only. GCC's #pragma GCC
+// target region already covers lambdas and older GCC misplaces the attribute
+// on them, so this stays clang-only. MSVC and NEON expand HWY_ATTR to nothing.
+#if HWY_COMPILER_CLANG
+#define SKITY_LAMBDA_ATTR HWY_ATTR
+#else
+#define SKITY_LAMBDA_ATTR
+#endif
+
 HWY_BEFORE_NAMESPACE();
 
 namespace skity {
@@ -178,7 +190,7 @@ static void SolidRunCoeffKernel(uint8_t* HWY_RESTRICT dst, size_t count,
     const auto d_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, d8v));
     const auto d_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v));
     const auto term_add = [&](const auto& src16, const auto& dst16,
-                              const auto& da16) {
+                              const auto& da16) SKITY_LAMBDA_ATTR {
       return hn::Add(ScaleMul(src16, TermScale<SRC>(d16, da16, sa)),
                      ScaleMul(dst16, TermScale<DST>(d16, da16, sa)));
     };
