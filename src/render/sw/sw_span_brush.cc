@@ -19,10 +19,17 @@
 #include "src/graphic/color_priv.hpp"
 #include "src/tracing.hpp"
 
+// The SIMD nearest-sampling fast path below is the only image fast lane on
+// accelerator-less builds (Android/iOS today); accelerator builds unify image
+// sampling on the scalar chain instead, the semantics the accelerated image
+// kernels are anchored to (same reasoning as the row blenders in
+// blend_mode.cc).
+#ifndef SKITY_SW_ACCEL
 #ifdef SKITY_ARM_NEON
 #include "src/graphic/color_priv_neon.hpp"
 #elif defined(SKITY_X86_SSE2)
 #include "src/graphic/color_priv_sse2.hpp"
+#endif
 #endif
 
 namespace skity {
@@ -705,7 +712,7 @@ PixmapBrush::PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
     : SWSpanBrush(spans, bitmap, color_filter, blend, global_alpha),
       texture_(new Bitmap(std::move(pixmap))),
       points_to_unit_(points_to_unit),
-#if defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2)
+#if !defined(SKITY_SW_ACCEL) && (defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2))
       use_fast_nearest_(
           !sampling.UseCubic() && sampling.filter == FilterMode::kNearest &&
           !color_filter && texture_->GetPixelAddr() && texture_->Width() &&
@@ -735,7 +742,7 @@ Color PixmapBrush::CalculateColor(int32_t x, int32_t y) {
   return color;
 }
 
-#if defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2)
+#if !defined(SKITY_SW_ACCEL) && (defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2))
 namespace {
 
 #ifdef SKITY_ARM_NEON
@@ -888,7 +895,7 @@ void PixmapBrush::BrushH(int32_t x, int32_t y, int32_t length,
                          uint8_t coverage) {
   SKITY_TRACE_EVENT(PixmapBrush_BrushH);
 
-#if defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2)
+#if !defined(SKITY_SW_ACCEL) && (defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2))
   if (use_fast_nearest_) {
     PMColor colors[kNearestBatch];
     while (length >= kNearestBatch) {
