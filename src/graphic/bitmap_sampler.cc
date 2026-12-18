@@ -21,12 +21,16 @@ float RemapFloatTile(float t, TileMode tile_mode) {
   }
   return t;
 }
+
+Color ReadColorXY(Bitmap& bitmap, Vec2 xy) {
+  const uint32_t x = std::clamp<double>(xy.x, 0, bitmap.Width() - 1);
+  const uint32_t y = std::clamp<double>(xy.y, 0, bitmap.Height() - 1);
+  return bitmap.GetPixel(x, y);
+}
 }  // namespace
 
 Vec4 BitmapSampler::SampleXY(Vec2 xy) const {
-  const uint32_t x = std::clamp<double>(xy.x, 0, bitmap_.Width() - 1);
-  const uint32_t y = std::clamp<double>(xy.y, 0, bitmap_.Height() - 1);
-  return Color4fFromColor(bitmap_.GetPixel(x, y));
+  return Color4fFromColor(ReadColorXY(bitmap_, xy));
 }
 
 Vec4 BitmapSampler::SampleUnitNearest(Vec2 uv) const {
@@ -67,20 +71,68 @@ Vec4 BitmapSampler::SampleUnitLinear(Vec2 uv) const {
   float a = glm::fract(x - 0.5f);
   float b = glm::fract(y - 0.5f);
 
-  Vec4 ti0j0 = SampleXY({i0, j0});
-  Vec4 ti1j0 = SampleXY({i1, j0});
-  Vec4 ti0j1 = SampleXY({i0, j1});
-  Vec4 ti1j1 = SampleXY({i1, j1});
-
-  return ((1 - a) * (1 - b) * ti0j0) +  //
-         (a * (1 - b) * ti1j0) +        //
-         ((1 - a) * b * ti0j1) +        //
-         (a * b * ti1j1);
+  // Decal filtering blends individual transparent taps at the image edge.
+  // Rejecting the whole sample loses the covered part of fractional pixels.
+  const auto read_linear = [&](float ix, float iy) {
+    if ((x_tile_mode_ == TileMode::kDecal && (ix < 0 || ix >= w)) ||
+        (y_tile_mode_ == TileMode::kDecal && (iy < 0 || iy >= h))) {
+      return Color_TRANSPARENT;
+    }
+    return ReadColorXY(bitmap_, {ix, iy});
+  };
+  const Color ci0j0 = read_linear(i0, j0);
+  const Color ci1j0 = read_linear(i1, j0);
+  const Color ci0j1 = read_linear(i0, j1);
+  const Color ci1j1 = read_linear(i1, j1);
+  // Only fully zero texels qualify. Alpha-only or equal-color shortcuts can
+  // change interpolation/premultiplication and are deliberately excluded.
+  if ((ci0j0 | ci1j0 | ci0j1 | ci1j1) == 0 && std::isfinite(a) &&
+      std::isfinite(b)) {
+    return Vec4{};
+  }
+  // Interpolate premultiplied values, so a transparent tap does not darken
+  // the color of its neighbors. The result goes back to the stored alpha
+  // type, which is what the caller converts and quantizes.
+  const bool unpremul = alpha_type_ == kUnpremul_AlphaType;
+  const auto sample = [unpremul](Color color) {
+    Vec4 value = Color4fFromColor(color);
+    if (unpremul) {
+      value.x *= value.w;
+      value.y *= value.w;
+      value.z *= value.w;
+    }
+    return value;
+  };
+  Vec4 result = ((1 - a) * (1 - b) * sample(ci0j0)) +  //
+                (a * (1 - b) * sample(ci1j0)) +        //
+                ((1 - a) * b * sample(ci0j1)) +        //
+                (a * b * sample(ci1j1));
+  if (unpremul && result.w > 0.f) {
+    result.x /= result.w;
+    result.y /= result.w;
+    result.z /= result.w;
+  }
+  return result;
 }
 
 Color BitmapSampler::GetColor(Vec2 uv) const {
-  if ((x_tile_mode_ == TileMode::kDecal && (uv.x < 0.0 || uv.x >= 1.0)) ||
-      (y_tile_mode_ == TileMode::kDecal && (uv.y < 0.0 || uv.y >= 1.0))) {
+  if (!std::isfinite(uv.x) || !std::isfinite(uv.y) || bitmap_.Width() == 0 ||
+      bitmap_.Height() == 0)
+    return Color_TRANSPARENT;
+  // Cubic options are filtered bilinearly below, so they share the reach.
+  const bool linear = sampling_options_.UseCubic() ||
+                      sampling_options_.filter == FilterMode::kLinear;
+  if (linear && ((x_tile_mode_ == TileMode::kDecal &&
+                  (uv.x <= -0.5f / bitmap_.Width() ||
+                   uv.x >= 1 + 0.5f / bitmap_.Width())) ||
+                 (y_tile_mode_ == TileMode::kDecal &&
+                  (uv.y <= -0.5f / bitmap_.Height() ||
+                   uv.y >= 1 + 0.5f / bitmap_.Height())))) {
+    return Color_TRANSPARENT;
+  }
+  if (!linear &&
+      ((x_tile_mode_ == TileMode::kDecal && (uv.x < 0.0 || uv.x >= 1.0)) ||
+       (y_tile_mode_ == TileMode::kDecal && (uv.y < 0.0 || uv.y >= 1.0)))) {
     return Color_TRANSPARENT;
   }
 
