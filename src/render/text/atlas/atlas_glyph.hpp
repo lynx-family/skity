@@ -87,8 +87,17 @@ struct GlyphKey {
   // Physical texel radii distinguish atlas masks that share a scaler context.
   const Vec2 blur_radius;
 
-  GlyphKey(PackedGlyphID id, const ScalerContextDesc& desc, Vec2 radius = {})
-      : packed_glyph_id(id), scaler_context_desc(desc), blur_radius(radius) {}
+  // So does the interior removal of an adjusted stroke
+  // (Paint::IsAdjustStroke): the scaler rasterizes the same stroke with and
+  // without it, but the atlas stores different masks.
+  const uint32_t adjusted_stroke;
+
+  GlyphKey(PackedGlyphID id, const ScalerContextDesc& desc, Vec2 radius = {},
+           bool adjusted = false)
+      : packed_glyph_id(id),
+        scaler_context_desc(desc),
+        blur_radius(radius),
+        adjusted_stroke(adjusted ? 1u : 0u) {}
 
   GlyphKey(GlyphID id, const ScalerContextDesc& desc)
       : GlyphKey(PackedGlyphID(id), desc) {}
@@ -108,7 +117,8 @@ struct GlyphKey {
 
 static_assert(sizeof(GlyphKey) == sizeof(GlyphKey::packed_glyph_id) +
                                       sizeof(GlyphKey::scaler_context_desc) +
-                                      sizeof(GlyphKey::blur_radius),
+                                      sizeof(GlyphKey::blur_radius) +
+                                      sizeof(GlyphKey::adjusted_stroke),
               "GlyphKey must have no padding");
 
 }  // namespace skity
