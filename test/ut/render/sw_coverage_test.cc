@@ -4,10 +4,15 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdint>
+#include <skity/geometry/matrix.hpp>
+#include <skity/geometry/rect.hpp>
+#include <skity/graphic/path.hpp>
 #include <vector>
 
 #include "src/render/sw/sw_coverage_row_buffer.hpp"
+#include "src/render/sw/sw_raster.hpp"
 
 namespace {
 
@@ -143,4 +148,97 @@ TEST(SWCoverageRowBuffer, EmptyTakeSpans) {
   EXPECT_TRUE(buffer.TakeSpans().empty());
   buffer.AddRun(6, 6, 2, 10);
   EXPECT_EQ(1u, buffer.TakeSpans().size());
+}
+
+namespace {
+
+struct PolygonPoint {
+  double x;
+  double y;
+};
+
+// Clips a convex polygon to one side of an axis-aligned line (Sutherland-
+// Hodgman). Keeps the points where `axis` (0 for x, 1 for y) is >= `value`
+// if `keep_greater`, else the points where it is <= `value`.
+std::vector<PolygonPoint> ClipPolygon(const std::vector<PolygonPoint>& polygon,
+                                      int axis, double value,
+                                      bool keep_greater) {
+  auto coord = [axis](const PolygonPoint& p) { return axis == 0 ? p.x : p.y; };
+  auto inside = [&](const PolygonPoint& p) {
+    return keep_greater ? coord(p) >= value : coord(p) <= value;
+  };
+  std::vector<PolygonPoint> result;
+  for (size_t i = 0; i < polygon.size(); i++) {
+    const PolygonPoint& a = polygon[i];
+    const PolygonPoint& b = polygon[(i + 1) % polygon.size()];
+    if (inside(a)) {
+      result.push_back(a);
+    }
+    if (inside(a) != inside(b)) {
+      double t = (value - coord(a)) / (coord(b) - coord(a));
+      result.push_back({a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t});
+    }
+  }
+  return result;
+}
+
+// Exact area of a convex polygon inside the pixel [x, x + 1) x [y, y + 1).
+double PixelArea(const std::vector<PolygonPoint>& polygon, int x, int y) {
+  std::vector<PolygonPoint> p = ClipPolygon(polygon, 0, x, true);
+  p = ClipPolygon(p, 0, x + 1, false);
+  p = ClipPolygon(p, 1, y, true);
+  p = ClipPolygon(p, 1, y + 1, false);
+  double area = 0;
+  for (size_t i = 0; i < p.size(); i++) {
+    const PolygonPoint& a = p[i];
+    const PolygonPoint& b = p[(i + 1) % p.size()];
+    area += a.x * b.y - b.x * a.y;
+  }
+  return std::abs(area) / 2;
+}
+
+}  // namespace
+
+TEST(SWRasterCoverage, EdgeCrossingTwoPixelsInPartialRowKeepsItsCoverage) {
+  // The top of this parallelogram lies a quarter pixel into row 2 and its
+  // bottom a quarter pixel into row 10, so the rasterizer walks those rows in
+  // partial sub-rows. In the first sub-row, both slanted sides cross a pixel
+  // boundary, so their coverage goes through the two-pixel case of the
+  // trapezoid walker.
+  const std::vector<PolygonPoint> polygon = {
+      {4.875, 2.25}, {30.875, 2.25}, {42.875, 10.25}, {16.875, 10.25}};
+  constexpr int kWidth = 48;
+  constexpr int kHeight = 12;
+
+  skity::Path path;
+  path.MoveTo(polygon[0].x, polygon[0].y);
+  for (size_t i = 1; i < polygon.size(); i++) {
+    path.LineTo(polygon[i].x, polygon[i].y);
+  }
+  path.Close();
+
+  skity::SWRaster raster;
+  raster.RastePath(path, skity::Matrix{}, skity::Rect::MakeWH(kWidth, kHeight));
+  std::vector<int> coverage(kWidth * kHeight, 0);
+  for (const Span& span : raster.CurrentSpans()) {
+    ASSERT_GE(span.y, 0);
+    ASSERT_LT(span.y, kHeight);
+    for (int x = span.x; x < span.x + span.len; x++) {
+      ASSERT_GE(x, 0);
+      ASSERT_LT(x, kWidth);
+      coverage[span.y * kWidth + x] += span.cover;
+    }
+  }
+
+  // Each pixel's coverage must match the exact area of the polygon inside it.
+  // The trapezoid walker approximates its triangle areas, so allow a small
+  // error; dropping part of a sub-row's coverage costs far more than this.
+  constexpr int kTolerance = 2;
+  for (int y = 0; y < kHeight; y++) {
+    for (int x = 0; x < kWidth; x++) {
+      double expected = PixelArea(polygon, x, y) * 255;
+      EXPECT_NEAR(coverage[y * kWidth + x], expected, kTolerance)
+          << "pixel (" << x << ", " << y << ")";
+    }
+  }
 }
