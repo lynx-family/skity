@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
 #include <skity/effect/color_filter.hpp>
 #include <skity/effect/image_filter.hpp>
 #include <skity/effect/shader.hpp>
@@ -18,6 +19,7 @@
 #include <skity/text/font_manager.hpp>
 #include <skity/text/text_blob.hpp>
 #include <skity/text/typeface.hpp>
+#include <string>
 
 #include "src/graphic/color_priv.hpp"
 #include "src/graphic/path_priv.hpp"
@@ -748,6 +750,58 @@ TEST(SWCanvas, ErasingPreservesStraightRGB) {
       }
       EXPECT_EQ(bitmap.GetPixel(0, 0), ColorSetA(color, 191));
       EXPECT_EQ(bitmap.GetPixel(0, 1), ColorSetA(color, 191));
+    }
+  }
+}
+
+// A clip path keeps one or more spans per pixel row. Clipping a drawn span
+// looks up the clip spans of that span's row, for an intersect and for a
+// difference clip; every row of a clip of 128 stripes must still clip to the
+// stripes and the gaps between them. The two draws' time is recorded as
+// "clip_ms"; it grew with the square of the rows while each drawn span
+// scanned the whole clip.
+TEST(SWCanvas, TallStripedClipPathClipsEachRow) {
+  constexpr uint32_t kRows = 1024;
+  constexpr uint32_t kStripes = 128;
+  skity::Bitmap bitmap(kStripes * 4, kRows,
+                       skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  ASSERT_TRUE(canvas);
+
+  skity::Path clip;
+  for (uint32_t k = 0; k < kStripes; ++k) {
+    clip.AddRect(skity::Rect::MakeLTRB(k * 4 + 1, 0, k * 4 + 3, kRows));
+  }
+  const auto whole = skity::Rect::MakeWH(kStripes * 4, kRows);
+
+  skity::Paint paint;
+  const auto start = std::chrono::steady_clock::now();
+  paint.SetColor(skity::Color_RED);
+  canvas->Save();
+  canvas->ClipPath(clip);
+  canvas->DrawRect(whole, paint);
+  canvas->Restore();
+  paint.SetColor(skity::Color_BLUE);
+  canvas->Save();
+  canvas->ClipPath(clip, skity::Canvas::ClipOp::kDifference);
+  canvas->DrawRect(whole, paint);
+  canvas->Restore();
+  canvas->Flush();
+  RecordProperty("clip_ms",
+                 std::to_string(std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - start)
+                                    .count()));
+
+  for (uint32_t y : {0u, 1u, kRows / 2, kRows - 1}) {
+    for (uint32_t k = 0; k < kStripes; k += 17) {
+      EXPECT_EQ(bitmap.GetPixel(k * 4 + 1, y), skity::Color_RED)
+          << "row " << y << " stripe " << k;
+      EXPECT_EQ(bitmap.GetPixel(k * 4 + 2, y), skity::Color_RED)
+          << "row " << y << " stripe " << k;
+      EXPECT_EQ(bitmap.GetPixel(k * 4, y), skity::Color_BLUE)
+          << "row " << y << " gap before stripe " << k;
+      EXPECT_EQ(bitmap.GetPixel(k * 4 + 3, y), skity::Color_BLUE)
+          << "row " << y << " gap after stripe " << k;
     }
   }
 }
