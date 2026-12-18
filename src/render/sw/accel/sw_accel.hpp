@@ -195,6 +195,31 @@ SW_ACCEL_ENTRY_API bool FillImageSpans(const ImageParams& params,
                                        int32_t height, const Span* spans,
                                        size_t span_count);
 
+// Returns true when BlendMaskRect supports the blend mode (kSrc/kSrcOver).
+SW_ACCEL_ENTRY_API bool SupportsMaskMode(BlendMode mode);
+
+// Blends a dense A8 glyph mask (one coverage byte per pixel, mask_stride
+// bytes between rows) with a constant premul color the way the scalar path
+// pipeline blends a solid fill: every pixel gets
+//   ApplyCoverage(PorterDuffBlend(src_pm, dst, mode), dst, mask)
+// so text and a shape of the same color round identically, and a zero mask
+// byte leaves the destination untouched. src_pm is the fill color with the
+// paint alpha already folded in (PMColor word 0xAARRGGBB); the destination
+// is premul ColorType::kRGBA memory.
+//
+// The rect is clipped to the destination surface and the mask pointer
+// follows the clip, so the caller may pass the unclipped rect with the mask
+// covering it. kSrc / kSrcOver only. Like FillSolidSpans, the caller must
+// check IsEnabled() first. Returns false (without touching pixels) when the
+// configuration is unsupported or the accelerator is unavailable (Validate
+// fuse), in which case the caller must use the scalar mask blend.
+SW_ACCEL_ENTRY_API bool BlendMaskRect(BlendMode mode, uint32_t src_pm,
+                                      uint8_t* dst_base, size_t row_bytes,
+                                      int32_t dst_width, int32_t dst_height,
+                                      int32_t x, int32_t y, const uint8_t* mask,
+                                      size_t mask_stride, int32_t width,
+                                      int32_t height);
+
 }  // namespace sw_accel
 }  // namespace skity
 

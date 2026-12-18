@@ -13,6 +13,8 @@
 #include <skity/graphic/bitmap.hpp>
 #include <skity/graphic/paint.hpp>
 #include <skity/render/canvas.hpp>
+#include <skity/text/font.hpp>
+#include <skity/text/text_blob.hpp>
 #include <vector>
 
 #include "src/graphic/bitmap_sampler.hpp"
@@ -20,6 +22,9 @@
 #include "src/graphic/color_priv.hpp"
 #include "src/render/sw/accel/sw_accel.hpp"
 #include "src/render/sw/accel/sw_accel_blend.hpp"
+#include "src/render/sw/sw_glyph_atlas.hpp"
+#include "src/render/sw/sw_render_target.hpp"
+#include "src/text/scaler_context_desc.hpp"
 
 namespace {
 
@@ -938,6 +943,140 @@ TEST(SWAccel, ImageCanvasAccelMatchesLegacy) {
   skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
   auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
   DrawImageScene(accel_canvas.get());
+
+  const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
+  const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
+  for (size_t i = 0; i < static_cast<size_t>(kW) * kH; i++) {
+    ASSERT_EQ(lp[i], ap[i])
+        << "pixel " << i << " (x " << (i % kW) << ", y " << (i / kW) << ")"
+        << std::hex << ": legacy " << lp[i] << " accel " << ap[i];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Glyph masks
+// ---------------------------------------------------------------------------
+
+// The contract both mask blends implement, spelled out once: the scalar
+// path pipeline's destination-coverage chain for a solid fill, with the
+// mask byte as the pixel coverage. Over memory words (0xAABBGGRR).
+uint32_t MaskPixelRef(skity::BlendMode mode, uint32_t src_pm, uint8_t coverage,
+                      uint32_t dst_mem) {
+  const uint32_t dst_pm = skity::PMColorSwapRB(dst_mem);
+  return skity::PMColorSwapRB(skity::ApplyCoverage(
+      skity::PorterDuffBlend(src_pm, dst_pm, mode), dst_pm, coverage));
+}
+
+// The mask kernels must agree to the bit with BlendGlyphMaskRect, and both
+// with the contract above: both supported modes, an opaque and a translucent
+// source (the paint alpha is part of the premul color), coverage edges on
+// rows longer than any vector plus a tail, and a rect extending past the
+// surface with negative offsets.
+TEST(SWAccel, MaskRectMatchesScalarChain) {
+  constexpr int32_t kMaskW = 37;
+  constexpr int32_t kMaskH = 9;
+  constexpr int32_t kDstW = 64;
+  constexpr int32_t kDstH = 24;
+  std::vector<uint8_t> mask(kMaskW * kMaskH);
+  uint32_t state = 0x9e3779b9u;
+  for (auto& value : mask) {
+    static const uint8_t kEdges[] = {0, 1, 64, 128, 200, 254, 255};
+    value = kEdges[(NextRandom(state)) % 7];
+  }
+
+  for (skity::BlendMode mode :
+       {skity::BlendMode::kSrc, skity::BlendMode::kSrcOver}) {
+    for (uint32_t src_pm : {0xff204060u, 0x80304050u, 0x01010203u}) {
+      for (int32_t x0 : {0, -4}) {
+        std::vector<uint32_t> initial(kDstW * kDstH);
+        for (auto& px : initial) {
+          px = RandomColor(state);
+        }
+        // The contract, pixel by pixel, where the clipped rect lands.
+        std::vector<uint32_t> expect = initial;
+        for (int32_t y = std::max(-2, 0); y < std::min(kMaskH - 2, kDstH);
+             y++) {
+          for (int32_t x = std::max(x0, 0); x < std::min(x0 + kMaskW, kDstW);
+               x++) {
+            const uint8_t coverage =
+                mask[static_cast<size_t>(y + 2) * kMaskW + (x - x0)];
+            expect[static_cast<size_t>(y) * kDstW + x] =
+                MaskPixelRef(mode, src_pm, coverage,
+                             initial[static_cast<size_t>(y) * kDstW + x]);
+          }
+        }
+        std::vector<uint32_t> scalar = initial;
+        skity::BlendGlyphMaskRect(mask.data(), kMaskW, x0, -2, kMaskW, kMaskH,
+                                  reinterpret_cast<uint8_t*>(scalar.data()),
+                                  kDstW * 4, kDstW, kDstH, src_pm, mode);
+        std::vector<uint32_t> kernel = initial;
+        ASSERT_TRUE(skity::sw_accel::BlendMaskRect(
+            mode, src_pm, reinterpret_cast<uint8_t*>(kernel.data()), kDstW * 4,
+            kDstW, kDstH, x0, -2, mask.data(), kMaskW, kMaskW, kMaskH));
+        for (size_t i = 0; i < expect.size(); i++) {
+          ASSERT_EQ(expect[i], scalar[i])
+              << "scalar mode " << static_cast<int>(mode) << " src " << std::hex
+              << src_pm << std::dec << " x0 " << x0 << " pixel " << i;
+          ASSERT_EQ(expect[i], kernel[i])
+              << "kernel mode " << static_cast<int>(mode) << " src " << std::hex
+              << src_pm << std::dec << " x0 " << x0 << " pixel " << i;
+        }
+      }
+    }
+  }
+}
+
+void DrawTextScene(skity::Canvas* canvas) {
+  skity::Paint paint;
+  paint.SetTypeface(skity::Typeface::GetDefaultTypeface());
+  paint.SetTextSize(24.f);
+  paint.SetAntiAlias(true);
+  paint.SetColor(skity::Color_BLACK);
+  auto blob =
+      skity::TextBlobBuilder().BuildTextBlob("Hello glyph atlas", paint);
+  ASSERT_TRUE(blob);
+  // Solid fill through the mask atlas.
+  canvas->DrawTextBlob(blob.get(), 4.f, 28.f, paint);
+  // Translucent fill: the paint alpha is part of the premul color.
+  paint.SetAlphaF(0.5f);
+  canvas->DrawTextBlob(blob.get(), 4.f, 56.f, paint);
+  paint.SetAlphaF(1.f);
+}
+
+// Canvas-level A/B: the same text scene with the SIMD mask blend on and off
+// must be pixel-identical (both arms take the glyph atlas; only the blend
+// kernel differs). The glyph atlas is process-wide, so both arms share the
+// cached masks.
+TEST(SWAccel, TextCanvasAccelMatchesLegacy) {
+  auto typeface = skity::Typeface::GetDefaultTypeface();
+  if (typeface == nullptr) {
+    GTEST_SKIP() << "no default typeface on this host";
+  }
+  constexpr int32_t kW = 128;
+  constexpr int32_t kH = 72;
+
+  skity::sw_accel::SetEnabled(false);
+  skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto legacy_canvas = skity::Canvas::MakeSoftwareCanvas(&legacy);
+  legacy_canvas->DrawColor(skity::ColorSetARGB(255, 240, 240, 240));
+  DrawTextScene(legacy_canvas.get());
+  skity::sw_accel::SetEnabled(true);
+
+  skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
+  accel_canvas->DrawColor(skity::ColorSetARGB(255, 240, 240, 240));
+  DrawTextScene(accel_canvas.get());
+
+  // Anti-degenerate: the atlas must have actually served the glyphs (a
+  // broken eligibility gate would silently run both arms through the path
+  // pipeline and the test would still pass).
+  skity::Font font(typeface, 24.f);
+  const skity::GlyphID glyph = typeface->UnicharToGlyph('H');
+  const auto desc =
+      skity::ScalerContextDesc::MakeCanonicalized(font, skity::Paint());
+  const auto cached = skity::SWGlyphAtlas::GetInstance()->GetGlyphMask(
+      font, skity::Paint(), desc, skity::PackedGlyphID(glyph));
+  ASSERT_TRUE(cached.IsReady()) << "the glyph atlas did not serve the scene";
 
   const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
   const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
