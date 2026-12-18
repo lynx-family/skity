@@ -225,9 +225,7 @@ bool SWQuadEdge::SetQuad(const Point pts[3]) {
   snapped_x = qx;
   snapped_y = qy;
 
-  UpdateQuad();
-
-  return true;
+  return UpdateQuad();
 }
 
 bool SWQuadEdge::UpdateQuad() {
@@ -242,6 +240,7 @@ bool SWQuadEdge::UpdateQuad() {
 
   do {
     SWFixed slope;
+    bool walk_saturated = false;
     if (--count > 0) {
       // newx = oldx + v * t
       newx = oldx + (dx >> shift);
@@ -271,9 +270,14 @@ bool SWQuadEdge::UpdateQuad() {
       new_snapped_x = newx;
       SWFDot6 diffY = (newy - snapped_y) >> 10;
       slope = diffY ? SWFDot6Div((newx - snapped_x) >> 10, diffY) : SW_MaxS32;
+      // A segment whose slope saturates is merged into the next one, but the
+      // last segment has no next one. Unless it has no height, walk it with
+      // the saturated slope, as SetLine does for a line, so the edge keeps its
+      // winding down to its end.
+      walk_saturated = diffY != 0;
     }
 
-    if (slope < SW_MaxS32) {
+    if (slope < SW_MaxS32 || walk_saturated) {
       success = this->UpdateLine(snapped_x, snapped_y, new_snapped_x,
                                  new_snapped_y, slope);
     }
