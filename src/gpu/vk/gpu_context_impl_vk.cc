@@ -359,6 +359,9 @@ bool LoadVulkanInstanceFns(PFN_vkGetInstanceProcAddr get_instance_proc_addr,
   fns->vkGetPhysicalDeviceProperties =
       reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
           get_instance_proc_addr(instance, "vkGetPhysicalDeviceProperties"));
+  fns->vkGetPhysicalDeviceProperties2 =
+      reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+          get_instance_proc_addr(instance, "vkGetPhysicalDeviceProperties2"));
   fns->vkGetPhysicalDeviceFormatProperties =
       reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
           get_instance_proc_addr(instance,
@@ -403,6 +406,7 @@ bool LoadVulkanInstanceFns(PFN_vkGetInstanceProcAddr get_instance_proc_addr,
   if (fns->vkDestroyInstance == nullptr ||
       fns->vkEnumeratePhysicalDevices == nullptr ||
       fns->vkGetPhysicalDeviceProperties == nullptr ||
+      fns->vkGetPhysicalDeviceProperties2 == nullptr ||
       fns->vkGetPhysicalDeviceFormatProperties == nullptr ||
       fns->vkGetPhysicalDeviceMemoryProperties == nullptr ||
       fns->vkGetPhysicalDeviceImageFormatProperties == nullptr ||

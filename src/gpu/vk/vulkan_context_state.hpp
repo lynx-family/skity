@@ -35,6 +35,8 @@ class VulkanContextState {
 
   VkPhysicalDevice GetPhysicalDevice() const { return physical_device_; }
 
+  uint32_t GetApiVersion() const { return api_version_; }
+
   VkDevice GetLogicalDevice() const { return logical_device_; }
 
   VkQueue GetGraphicsQueue() const { return graphics_queue_; }

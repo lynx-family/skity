@@ -46,6 +46,8 @@ class GPUDeviceVK : public GPUDevice {
   uint32_t GetMaxTextureSize() override { return max_texture_size_; }
 
  private:
+  void InitDeviceProperties(GPUCaps& gpu_caps);
+
   std::shared_ptr<GPUShaderFunction> CreateShaderFunctionFromModule(
       const GPUShaderFunctionDescriptor& desc);
   std::unique_ptr<GPURenderPipelineVK> CreateRenderPipelineInternal(

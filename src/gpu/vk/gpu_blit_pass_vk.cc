@@ -233,23 +233,25 @@ void GPUBlitPassVK::UploadBufferData(GPUBuffer* buffer, void* data,
   }
 
   const VkCommandBuffer cmd_buf = command_buffer_->GetCommandBuffer();
+  constexpr VkPipelineStageFlags kDrawStages =
+      VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+  VkAccessFlags draw_reads = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
+                             VK_ACCESS_INDEX_READ_BIT |
+                             VK_ACCESS_UNIFORM_READ_BIT;
+  if ((destination_buffer->GetUsage() & GPUBufferUsage::kStorageBuffer) != 0) {
+    draw_reads |= VK_ACCESS_SHADER_READ_BIT;
+  }
 
-  // The destination is a persistent buffer whose vertex/index/uniform ranges
-  // are rewritten every frame. Barrier scopes follow submission order across
-  // vkQueueSubmit calls, so this orders the copy after draws of
-  // still-executing earlier submissions (write-after-read).
+  // Persistent draw buffers can still be read by earlier submissions on
+  // this queue. Order the copy after those reads.
   VkMemoryBarrier wait_pending_reads = {};
   wait_pending_reads.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-  wait_pending_reads.srcAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
-                                     VK_ACCESS_INDEX_READ_BIT |
-                                     VK_ACCESS_UNIFORM_READ_BIT;
+  wait_pending_reads.srcAccessMask = draw_reads;
   wait_pending_reads.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
   state_->DeviceFns().vkCmdPipelineBarrier(
-      cmd_buf,
-      VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
-          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-      VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &wait_pending_reads, 0, nullptr, 0,
-      nullptr);
+      cmd_buf, kDrawStages, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
+      &wait_pending_reads, 0, nullptr, 0, nullptr);
 
   VkBufferCopy copy_region = {};
   copy_region.size = size;
@@ -263,14 +265,10 @@ void GPUBlitPassVK::UploadBufferData(GPUBuffer* buffer, void* data,
   VkMemoryBarrier expose_copied_ranges = {};
   expose_copied_ranges.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
   expose_copied_ranges.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-  expose_copied_ranges.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
-                                       VK_ACCESS_INDEX_READ_BIT |
-                                       VK_ACCESS_UNIFORM_READ_BIT;
+  expose_copied_ranges.dstAccessMask = draw_reads;
   state_->DeviceFns().vkCmdPipelineBarrier(
-      cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
-      VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
-          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-      0, 1, &expose_copied_ranges, 0, nullptr, 0, nullptr);
+      cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, kDrawStages, 0, 1,
+      &expose_copied_ranges, 0, nullptr, 0, nullptr);
 
   command_buffer_->RecordStageBuffer(std::move(staging_buffer));
 }

@@ -24,6 +24,8 @@ struct GPUCaps {
   // A buffer can be larger than the range exposed by one storage binding.
   uint32_t max_buffer_size = 0;
   uint32_t max_storage_buffer_binding_size = 0;
+  // Byte alignment required in addition to the shader element's alignment.
+  uint32_t min_storage_buffer_offset_alignment = 1;
   bool supports_vertex_storage_buffer = false;
   bool supports_fragment_storage_buffer = false;
 };
