@@ -86,39 +86,40 @@ static bool TryAccelerateSolidFill(std::vector<Span> const& spans,
 }
 #endif
 
-static std::vector<Span> find_span_y(std::vector<Span> const& spans,
-                                     int32_t y) {
-  std::vector<Span> ret;
-
-  for (Span const& span : spans) {
-    if (span.y == y) {
-      ret.emplace_back(span);
-    }
-  }
-
-  return ret;
-}
-
 static std::vector<Span> spans_subtraction(std::vector<Span> const& subtrahend,
                                            std::vector<Span> const& minuend) {
   std::vector<Span> ret;
 
+  // Group the minuend's rows once instead of scanning all of it for every
+  // subtrahend span. The stable sort keeps each row in its stored order, so
+  // sorting a row by x below gives the same order as sorting it alone.
+  std::vector<Span> rows = minuend;
+  std::stable_sort(rows.begin(), rows.end(),
+                   [](Span const& a, Span const& b) { return a.y < b.y; });
+  for (auto row = rows.begin(); row != rows.end();) {
+    auto row_end = std::find_if(
+        row, rows.end(), [y = row->y](Span const& m) { return m.y != y; });
+    std::sort(row, row_end,
+              [](Span const& a, Span const& b) { return a.x < b.x; });
+    row = row_end;
+  }
+
   for (Span const& span : subtrahend) {
-    auto ms = find_span_y(minuend, span.y);
+    auto ms =
+        std::lower_bound(rows.begin(), rows.end(), span.y,
+                         [](Span const& m, int32_t y) { return m.y < y; });
 
     // no spans in this line means minus zero
-    if (ms.empty()) {
+    if (ms == rows.end() || ms->y != span.y) {
       ret.emplace_back(span);
       continue;
     }
 
-    std::sort(ms.begin(), ms.end(),
-              [](Span const& a, Span const& b) { return a.x < b.x; });
-
     int32_t curr_x = span.x;
     int32_t curr_len = span.len;
 
-    for (Span const& m : ms) {
+    for (; ms != rows.end() && ms->y == span.y; ++ms) {
+      Span const& m = *ms;
       if (m.x + m.len < curr_x || m.x > curr_x + curr_len) {
         continue;
       }
@@ -252,13 +253,26 @@ std::vector<Span> SWCanvas::State::PerformMerge(
   return ret;
 }
 
+void SWCanvas::State::IndexClipRows() {
+  clip_row_indices_.resize(clip_spans_.size());
+  for (size_t i = 0; i < clip_row_indices_.size(); ++i) {
+    clip_row_indices_[i] = i;
+  }
+  std::stable_sort(clip_row_indices_.begin(), clip_row_indices_.end(),
+                   [this](size_t a, size_t b) {
+                     return clip_spans_[a].y < clip_spans_[b].y;
+                   });
+}
+
 std::vector<Span> SWCanvas::State::FindSpan(Span const& span) {
   std::vector<Span> ret;
 
-  for (Span clip : clip_spans_) {
-    if (clip.y != span.y) {
-      continue;
-    }
+  // Visit only the clip spans of this row, in their stored order.
+  auto it = std::lower_bound(
+      clip_row_indices_.begin(), clip_row_indices_.end(), span.y,
+      [this](size_t index, int32_t y) { return clip_spans_[index].y < y; });
+  for (; it != clip_row_indices_.end() && clip_spans_[*it].y == span.y; ++it) {
+    Span clip = clip_spans_[*it];
 
     if (clip.x < span.x) {
       if (clip.x + clip.len < span.x) {
@@ -369,6 +383,7 @@ void SWCanvas::OnClipPath(const Path& path, ClipOp op) {
     state_stack_.back().clip_spans_ = raster.CurrentSpans();
     state_stack_.back().op = op;
   }
+  state_stack_.back().IndexClipRows();
 }
 
 void SWCanvas::DoBrush(const SWRaster& raster, const Paint& paint,

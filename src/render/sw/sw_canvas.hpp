@@ -25,6 +25,8 @@ class SWRaster;
 class SWCanvas : public Canvas {
   struct State {
     std::vector<Span> clip_spans_ = {};
+    // Indices of clip_spans_ grouped by row, each row in its stored order.
+    std::vector<size_t> clip_row_indices_ = {};
     ClipOp op = ClipOp::kIntersect;
 
     bool has_layer = false;
@@ -34,6 +36,8 @@ class SWCanvas : public Canvas {
     State& operator=(State const&) = default;
 
     bool HasClip() const { return !clip_spans_.empty(); }
+
+    void IndexClipRows();
 
     std::vector<Span> PerformClip(std::vector<Span> const& spans);
 
