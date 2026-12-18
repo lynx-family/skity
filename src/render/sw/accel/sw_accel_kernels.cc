@@ -29,6 +29,9 @@
 // HWY_BEFORE_NAMESPACE covers function definitions only. GCC's #pragma GCC
 // target region already covers lambdas and older GCC misplaces the attribute
 // on them, so this stays clang-only. MSVC and NEON expand HWY_ATTR to nothing.
+// Every lambda inside a target region carries it, including new ones: recent
+// clang builds do inherit the attribute and accept the lambda without it, so
+// a host build cannot tell - older Windows clang-cl toolchains fail.
 #if HWY_COMPILER_CLANG
 #define SKITY_LAMBDA_ATTR HWY_ATTR
 #else
@@ -1054,7 +1057,7 @@ static void MaskRunKernelT(uint8_t* HWY_RESTRICT dst_row,
   const auto k127 = hn::Set(d16, uint16_t{127});
   const auto k1 = hn::Set(d16, uint16_t{1});
   const auto apply_coverage = [&](const auto& s, const auto& d,
-                                  const auto& cov) {
+                                  const auto& cov) SKITY_LAMBDA_ATTR {
     const auto n =
         hn::Add(hn::Add(hn::Mul(hn::Sub(s, d), cov), hn::Mul(d, k255)), k127);
     const auto n1 = hn::Add(n, k1);
