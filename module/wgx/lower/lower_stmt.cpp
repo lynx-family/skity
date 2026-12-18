@@ -104,7 +104,10 @@ bool Lowerer::LowerReturnStatement(const ast::ReturnStatement* ret,
     return false;
   }
 
-  ir::Value return_value = EnsureValue(expr_result, block);
+  // Buffer layout can give a loaded struct a different IR type from the
+  // declared return type. SPIR-V requires an exact match for OpReturnValue.
+  ir::Value return_value = ConvertValueToType(EnsureValue(expr_result, block),
+                                              ir_function_->return_type, block);
   if (!return_value.IsValue()) {
     return false;
   }

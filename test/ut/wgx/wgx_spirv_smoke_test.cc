@@ -2960,6 +2960,51 @@ fn vs_main() -> @builtin(position) vec4<f32> {
   EXPECT_TRUE(ContainsBuiltInDecoration(words, SpvBuiltInPosition));
 }
 
+TEST(WgxSpirvSmokeTest, ReturningStorageRecordUsesDeclaredStructType) {
+  auto program = wgx::Program::Parse(R"(
+struct Record { linear: vec4<f32>, params: vec4<f32>, color: vec4<f32>, };
+@group(0) @binding(2) var<storage, read> records: array<Record>;
+fn load_record(index: u32) -> Record {
+  return records[index];
+}
+@vertex fn vs_main(@location(0) index: u32) -> @builtin(position) vec4<f32> {
+  let record: Record = load_record(index);
+  return record.linear;
+})");
+  ASSERT_FALSE(program->GetDiagnosis().has_value());
+  const auto result = program->WriteToSpirv("vs_main", {});
+  ASSERT_TRUE(result.success);
+  const auto& words = result.spirv;
+  DumpSpirvBinary("wgx_storage_record_return.spv", words);
+  EXPECT_TRUE(ContainsDecorationValue(words, SpvDecorationArrayStride, 48));
+
+  // A storage struct carries member offsets. Its type ID can differ from
+  // the plain struct returned by the helper even when the fields match.
+  std::unordered_map<uint32_t, uint32_t> value_types;
+  uint32_t return_type = 0;
+  for (size_t i = 5; i < words.size();) {
+    const auto count = words[i] >> SpvWordCountShift;
+    ASSERT_GT(count, 0u);
+    ASSERT_LE(i + count, words.size());
+    const auto op = static_cast<SpvOp>(words[i] & SpvOpCodeMask);
+    if (op == SpvOpFunction) {
+      ASSERT_GE(count, 2u);
+      return_type = words[i + 1];
+    } else if (op == SpvOpLoad || op == SpvOpCompositeConstruct) {
+      ASSERT_GE(count, 3u);
+      value_types[words[i + 2]] = words[i + 1];
+    } else if (op == SpvOpReturnValue) {
+      ASSERT_EQ(count, 2u);
+      const auto value = value_types.find(words[i + 1]);
+      ASSERT_NE(value, value_types.end());
+      EXPECT_EQ(value->second, return_type);
+      return;
+    }
+    i += count;
+  }
+  FAIL() << "Missing helper return";
+}
+
 TEST(WgxSpirvSmokeTest, ReadOnlyRuntimeMatricesHaveStorageLayout) {
   for (bool record : {false, true}) {
     std::string source =
