@@ -1,15 +1,24 @@
 name: publish release
 
 permissions:
-  contents: write
+  contents: read
 
 on:
     release:
-        types: [created]
+        types: [published]
     workflow_dispatch:
+        inputs:
+            tag:
+                description: 'Index an existing GitHub release in Lynx Specs only (e.g. v1.1.0-alpha.8)'
+                required: true
+                type: string
+
+env:
+    TAG_NAME: ${{ github.event.release.tag_name || inputs.tag }}
 
 jobs:
     build-android-aar:
+        if: github.event_name == 'release'
         runs-on: lynx-ubuntu-22.04-medium
         steps:
           - name: Python Setup
@@ -31,15 +40,14 @@ jobs:
           - name: Build Android Release Artifact
             if: ${{ !github.event.release.prerelease }}
             run: |
-              TAG_NAME=${{ github.event.release.tag_name }}
               VERSION=${TAG_NAME#v}
               cd platform/android
               ./gradlew publish \
-              -Pversion=${VERSION} \
+              -Pversion="${VERSION}" \
               -Psigning.keyId=${{ secrets.SIGNING_KEY_ID }} \
               -Psigning.password=${{ secrets.SIGNING_PASSWORD }} \
               -Psigning.secretKey=${{ secrets.SIGNING_SECRET_KEY }}
-              ./gradlew zipArtifacts -Pversion=${VERSION} getArtifactList
+              ./gradlew zipArtifacts -Pversion="${VERSION}" getArtifactList
               pushd build/
               artifact_list=$(<artifact-list)
               echo "artifact_list=$artifact_list" >> $GITHUB_OUTPUT;
@@ -60,117 +68,153 @@ jobs:
               CENTRAL_TOKEN_USERNAME: ${{ secrets.MAVEN_CENTRAL_TOKEN_USERNAME }}
               CENTRAL_TOKEN_PASSWORD: ${{ secrets.MAVEN_CENTRAL_TOKEN_PASSWORD }}
             run: |
-              TAG_NAME=${{ github.event.release.tag_name }}
               VERSION=${TAG_NAME#v}
               cd platform/android
-              ./gradlew publish -Pversion=${VERSION}-SNAPSHOT
+              ./gradlew publish -Pversion="${VERSION}-SNAPSHOT"
 
     build-xcframework:
         runs-on: lynx-darwin-15.6.1-medium
+        permissions:
+            contents: write
+        outputs:
+            podspec: ${{ steps.validate.outputs.podspec }}
         steps:
           - name: Download Source
             uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-          - name: Sync Dependencies
-            run: |
-                ./tools/hab sync -f
+            with:
+                persist-credentials: false
           - name: Setup ruby
             uses: ruby/setup-ruby@824c0e29fdfc7d689c191c27acc969d2d04b7dd8 # v1
             with:
                 ruby-version: '3.0'
                 bundler-cache: true
                 working-directory: platform/darwin
-          - name: Generate XCFramework
-            run: |
-                TAG_NAME=${{ github.event.release.tag_name }}
-                VERSION=${TAG_NAME#v}
-                PODSPEC_URL="https://github.com/lynx-family/skity/releases/download/${TAG_NAME}/skity.framework-${TAG_NAME}.zip"
-                echo "podspec url: $PODSPEC_URL"
-                echo "version string: $VERSION"
-                echo "VERSION=$VERSION" >> $GITHUB_ENV
-                echo "PODSPEC_URL=$PODSPEC_URL" >> $GITHUB_ENV
-                tools/pack_skity_framework.py $VERSION
-          - name: Copy XCFramework
-            run: |
-                mkdir -p out/release
-                cp -r out/skity.framework.zip out/release/skity.framework-${{ github.event.release.tag_name }}.zip
           - name: Generate Podspec
             run: |
-                ruby -rerb -e 'puts ERB.new(File.read("platform/darwin/skity.podspec.erb")).result' > ./out/skity.podspec
+                if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+                    echo "::error::Expected a version tag such as v1.1.0-alpha.8"
+                    exit 1
+                fi
+                export VERSION="${TAG_NAME#v}"
+                export PODSPEC_URL="https://github.com/lynx-family/skity/releases/download/$TAG_NAME/skity.framework-$TAG_NAME.zip"
+                echo "PODSPEC_URL=$PODSPEC_URL" >> "$GITHUB_ENV"
+                mkdir -p out/release
+                ruby -rerb -e 'puts ERB.new(File.read("platform/darwin/skity.podspec.erb")).result' > out/skity.podspec
+          - name: Build XCFramework
+            if: github.event_name == 'release'
+            run: |
+                ./tools/hab sync -f
+                tools/pack_skity_framework.py "${TAG_NAME#v}"
+                cp out/skity.framework.zip "out/release/skity.framework-$TAG_NAME.zip"
           - name: Upload Assets
+            if: github.event_name == 'release'
             uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
             with:
                 token: ${{ secrets.GITHUB_TOKEN }}
+                fail_on_unmatched_files: true
                 files: |
                     out/release/skity.framework-${{ github.event.release.tag_name }}.zip
                     out/skity.podspec
-          - name: Publish Podspec to CocoaPods Trunk
+          - name: Validate published podspec and XCFramework
+            id: validate
             working-directory: platform/darwin
             run: |
-              PODSPEC_PATH=$GITHUB_WORKSPACE/out/skity.podspec
-              # require inside -e: a command-line -r require runs before the
-              # bundler setup injected via RUBYOPT, so the bundle's vendor
-              # gems are not on the load path yet
-              POD_NAME=$(bundle exec ruby -e 'require "cocoapods-core"; puts Pod::Specification.from_file(ARGV[0]).name' "$PODSPEC_PATH")
-              POD_VERSION=$(bundle exec ruby -e 'require "cocoapods-core"; puts Pod::Specification.from_file(ARGV[0]).version' "$PODSPEC_PATH")
-              echo "publishing $POD_NAME $POD_VERSION to the CocoaPods trunk"
-
-              # trunk may accept the push server-side while the client times out
-              # polling the commit URL; verify against the trunk API instead of
-              # trusting the client exit code
-              version_on_trunk() {
-                curl -sf --max-time 30 "https://trunk.cocoapods.org/api/v1/pods/${POD_NAME}" \
-                  | jq -e --arg v "$POD_VERSION" '.versions[] | select(.name == $v)' > /dev/null
-              }
-
-              if version_on_trunk; then
-                echo "$POD_NAME $POD_VERSION already exists on trunk, skipping push"
-                exit 0
-              fi
-
-              for attempt in 1 2 3; do
-                echo "::group::pod trunk push attempt ${attempt}"
-                if COCOAPODS_TRUNK_TOKEN=${{ secrets.REPO_SKITY_COCOAPODS_TRUNK_TOKEN }} \
-                  bundle exec pod trunk push "$PODSPEC_PATH" --allow-warnings --verbose; then
-                  echo "::endgroup::"
-                  exit 0
+                set -euo pipefail
+                spec="$GITHUB_WORKSPACE/out/skity.podspec"
+                # Only evaluate the checked-in template, including on manual runs.
+                if ! curl -fsSL --retry 3 "https://github.com/lynx-family/skity/releases/download/$TAG_NAME/skity.podspec" \
+                    | cmp - "$spec"; then
+                    echo "::error::The skity.podspec asset for $TAG_NAME is missing or differs from the template"
+                    exit 1
                 fi
-                echo "::endgroup::"
-                sleep 60
-                if version_on_trunk; then
-                  echo "attempt ${attempt} timed out client-side but the version is on trunk; publish succeeded"
-                  exit 0
-                fi
-                echo "attempt ${attempt} failed and the version is not on trunk yet, retrying"
-              done
+                bundle exec pod ipc spec "$spec" > "$spec.json"
+                json=$(jq -ce --arg url "$PODSPEC_URL" 'select(.source.http == $url)' "$spec.json")
+                bundle exec pod spec lint "$spec.json" --allow-warnings \
+                    --sources=https://github.com/lynx-family/Specs.git,https://cdn.cocoapods.org/
+                echo "podspec=$json" >> "$GITHUB_OUTPUT"
 
-              echo "::error::pod trunk push failed after 3 attempts"
-              exit 1
+    publish-podspec:
+        needs: build-xcframework
+        runs-on: ubuntu-latest
+        permissions: {}
+        steps:
+          - name: Check Lynx Specs configuration
+            env:
+                CONFIGURED: ${{ vars.SPECS_REPO_APP_ID != '' && secrets.SPECS_REPO_APP_PRIVATE_KEY != '' }}
+            run: |
+                if [ "$CONFIGURED" != "true" ]; then
+                    echo "::error::Make the SPECS_REPO_APP_ID variable and SPECS_REPO_APP_PRIVATE_KEY secret available to Skity"
+                    exit 1
+                fi
+          - name: Create Lynx Specs GitHub App token
+            id: specs-token
+            uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+            with:
+                app-id: ${{ vars.SPECS_REPO_APP_ID }}
+                private-key: ${{ secrets.SPECS_REPO_APP_PRIVATE_KEY }}
+                owner: lynx-family
+                repositories: Specs
+                permission-contents: write
+          - name: Check out Lynx Specs
+            uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+            with:
+                repository: lynx-family/Specs
+                ref: master
+                token: ${{ steps.specs-token.outputs.token }}
+          - name: Publish and verify skity in Lynx Specs
+            env:
+                PODSPEC: ${{ needs.build-xcframework.outputs.podspec }}
+            run: |
+                set -euo pipefail
+                version=$(jq -er --arg version "${TAG_NAME#v}" \
+                    'select(.name == "skity" and .version == $version) | .version' <<< "$PODSPEC")
+                path="skity/$version/skity.podspec.json"
+                git config user.name "lynx.authors"
+                git config user.email "lynx.authors@users.noreply.github.com"
+
+                # Other pods publish to master concurrently. Recreate the single
+                # addition on the latest tip after a rejected push.
+                for attempt in 1 2 3; do
+                    if [[ -e "$path" || -e "${path%.json}" ]]; then
+                        break
+                    fi
+                    mkdir -p "$(dirname "$path")"
+                    jq . <<< "$PODSPEC" > "$path"
+                    git add -- "$path"
+                    git commit -m "[Update] skity ($version)"
+                    if git push origin HEAD:master; then
+                        break
+                    fi
+                    echo "Push attempt $attempt failed, refreshing Lynx Specs"
+                    git fetch origin master
+                    git switch --detach FETCH_HEAD
+                done
+
+                # Read back the remote version. An identical retry is a no-op.
+                git fetch origin master
+                if ! git show "FETCH_HEAD:$path" | jq -e --argjson spec "$PODSPEC" '. == $spec' > /dev/null; then
+                    echo "::error::Lynx Specs $path is missing or differs from the release podspec"
+                    exit 1
+                fi
 
     verify-release:
-        needs: [build-android-aar, build-xcframework]
+        needs: [build-android-aar, build-xcframework, publish-podspec]
         if: ${{ !cancelled() }}
         runs-on: ubuntu-latest
         steps:
           - name: Summarize release channel status
             env:
                 GH_TOKEN: ${{ github.token }}
-                TAG_NAME: ${{ github.event.release.tag_name || github.ref_name }}
                 PRERELEASE: ${{ github.event.release.prerelease }}
                 ANDROID_JOB_RESULT: ${{ needs.build-android-aar.result }}
                 XCFRAMEWORK_JOB_RESULT: ${{ needs.build-xcframework.result }}
+                SPECS_JOB_RESULT: ${{ needs.publish-podspec.result }}
             run: |
                 SUMMARY=$GITHUB_STEP_SUMMARY
 
                 note() {
                     echo "$1" >> "$SUMMARY"
                 }
-
-                if [ "${GITHUB_REF#refs/tags/}" = "$GITHUB_REF" ]; then
-                    note "## Release status: skipped"
-                    note ""
-                    note "not a tag release run (\`${TAG_NAME}\`); nothing to verify"
-                    exit 0
-                fi
 
                 VERSION=${TAG_NAME#v}
                 FAILED=0
@@ -179,22 +223,28 @@ jobs:
                 note ""
                 note "| channel | state |"
                 note "| --- | --- |"
-                note "| build-xcframework → release assets + trunk | job ${XCFRAMEWORK_JOB_RESULT} |"
-                if [ "${PRERELEASE}" = "true" ]; then
-                    ANDROID_CHANNEL="sonatype snapshots"
+                note "| Apple release assets and validation | $XCFRAMEWORK_JOB_RESULT |"
+                note "| [Lynx Specs](https://github.com/lynx-family/Specs/blob/master/skity/$VERSION/skity.podspec.json) publication and verification | $SPECS_JOB_RESULT |"
+                if [ "$XCFRAMEWORK_JOB_RESULT" != "success" ] || [ "$SPECS_JOB_RESULT" != "success" ]; then
+                    FAILED=1
+                fi
+
+                if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+                    note "| Android | skipped (Specs only) |"
                 else
                     ANDROID_CHANNEL="maven portal"
-                fi
-                if [ "${ANDROID_JOB_RESULT}" = "success" ]; then
-                    note "| build-android-aar → ${ANDROID_CHANNEL} | job success |"
-                else
-                    note "| build-android-aar → ${ANDROID_CHANNEL} | job ${ANDROID_JOB_RESULT} |"
-                    FAILED=1
+                    if [ "$PRERELEASE" = "true" ]; then
+                        ANDROID_CHANNEL="sonatype snapshots"
+                    fi
+                    note "| build-android-aar → $ANDROID_CHANNEL | $ANDROID_JOB_RESULT |"
+                    if [ "$ANDROID_JOB_RESULT" != "success" ]; then
+                        FAILED=1
+                    fi
                 fi
 
                 ASSETS=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG_NAME}" --jq '.assets[].name' 2>/dev/null || true)
                 for asset in "skity.framework-${TAG_NAME}.zip" "skity.podspec"; do
-                    if echo "$ASSETS" | grep -qx "$asset"; then
+                    if echo "$ASSETS" | grep -Fqx "$asset"; then
                         note "| release asset \`${asset}\` | ✅ uploaded |"
                     else
                         note "| release asset \`${asset}\` | ❌ missing |"
@@ -207,7 +257,7 @@ jobs:
                     SNAPSHOT_OK=0
                     for attempt in 1 2 3 4 5; do
                         if curl -sf --max-time 30 "$SNAPSHOT_METADATA_URL" \
-                            | grep -q "<version>${VERSION}-SNAPSHOT</version>"; then
+                            | grep -Fq "<version>${VERSION}-SNAPSHOT</version>"; then
                             SNAPSHOT_OK=1
                             break
                         fi
@@ -221,20 +271,12 @@ jobs:
                     fi
                 fi
 
-                if curl -sf --max-time 30 "https://trunk.cocoapods.org/api/v1/pods/skity" \
-                    | jq -e --arg v "$VERSION" '.versions[] | select(.name == $v)' > /dev/null; then
-                    note "| CocoaPods trunk: \`skity ${VERSION}\` | ✅ published |"
-                else
-                    note "| CocoaPods trunk: \`skity ${VERSION}\` | ❌ not found |"
-                    FAILED=1
-                fi
-
                 if [ "${FAILED}" -ne 0 ]; then
                     note ""
-                    note "❌ release incomplete — see the ❌ rows above for the missing channels"
+                    note "❌ release incomplete — check the job results and missing assets above"
                     echo "::error::release ${TAG_NAME} is incomplete, see the job summary for channel status"
                     exit 1
                 fi
 
                 note ""
-                note "✅ all release channels verified"
+                note "✅ all requested channels verified"
