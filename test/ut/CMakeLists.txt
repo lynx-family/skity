@@ -102,6 +102,7 @@ add_executable(skity_unit_test
     io/data_test.cc
     io/pixmap_test.cc
     render/canvas_state_test.cc
+    render/sw_scan_walk_test.cc
     render/sw_canvas_test.cc
     render/sw_accel_test.cc
     render/sw_coverage_test.cc
