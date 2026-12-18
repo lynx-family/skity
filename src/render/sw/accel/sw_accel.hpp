@@ -14,28 +14,10 @@
 
 #include "src/render/sw/sw_subpixel.hpp"
 
-// Two export levels:
-//
-// - SW_ACCEL_API (the runtime switch): exported from every shared build -
-//   dev tooling such as the examples toggles it through libskity, and the
-//   accelerator TU itself compiles with hidden visibility, so the symbol
-//   needs an explicit visibility attribute to leave the library.
-// - SW_ACCEL_ENTRY_API (everything else): needed only where the dll import
-//   machinery requires it - MSVC shared builds, where consumers that call
-//   into the accelerator cannot link the static archive next to the skity
-//   import library (LNK2005: sw_accel.obj defines the exported symbols a
-//   second time). On other platforms the entry points stay internal and
-//   in-tree consumers link skity_sw_accel directly.
-//
-// On Windows both reuse SKITY_API: SKITY_DLL / SKITY_WIN are self-defined
-// by macros.hpp in every TU, so the macro expands to __declspec(dllexport)
-// while compiling sw_accel.cpp too. That is what lifts the symbols out of
-// the statically linked skity_sw_accel into the skity.dll export table -
-// the dllexport directive travels with the archive member, whereas
-// CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS only scans the target's own objects and
-// never sees symbols coming from static archives. Consumers bind through
-// the skity.lib import library exactly like every other skity symbol.
-// Unified C-ABI-only builds export nothing here (SKITY_HIDE_CXX_API).
+// Shared builds expose the runtime switch to examples, tests and benchmarks.
+// Windows also exports the kernel entry points through skity.dll. On other
+// platforms in-tree callers link the hidden kernel objects directly.
+// Unified builds keep both sets of C++ symbols private.
 #if defined(SKITY_HIDE_CXX_API)
 #define SW_ACCEL_API
 #define SW_ACCEL_ENTRY_API
@@ -61,15 +43,10 @@ SW_ACCEL_ENTRY_API bool Validate();
 // when this returns false.
 SW_ACCEL_ENTRY_API bool Available();
 
-// Dev/testing facility: process-global runtime switch for the accelerated
-// path, on by default. Defined in the skity target itself (one mirror per
-// process), not in the skity_sw_accel archive: test and benchmark
-// executables link the archive statically, and a switch defined there would
-// shadow the shared library's copy, making A/B arms toggle a state the
-// renderer never read. When off, the brush layer falls back to the legacy
-// scalar path within the same binary - for A/B comparisons of rendering
-// results and performance. Compile-time exclusion (SKITY_SW_ACCEL=OFF)
-// remains the packaging knob.
+// The runtime switch lives in skity so tests and benchmarks that also link
+// the kernel objects toggle the same state as the renderer. It defaults to
+// enabled. Disable it to compare against the scalar path within one binary.
+// SKITY_SW_ACCEL=OFF excludes the accelerator at build time.
 SW_ACCEL_API void SetEnabled(bool enabled);
 SW_ACCEL_API bool IsEnabled();
 

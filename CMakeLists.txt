@@ -183,14 +183,14 @@ if(${SKITY_SW_RENDERER})
   target_compile_definitions(skity PUBLIC -DSKITY_CPU)
 endif()
 
-# Highway-backed SIMD accelerator for the software renderer. Kept as its own
-# static library so size-sensitive packagings can exclude it entirely; the
-# renderer falls back to the scalar path when it is absent. Only the three
-# Highway runtime sources are compiled (targets/per_target/abort); the
-# optional utility objects (timer, stats, profiler, ...) are not needed.
+# Keep the Highway accelerator in a separate target so size-sensitive builds
+# can omit it and use the scalar renderer. Only the three Highway runtime
+# sources (targets/per_target/abort) are needed.
 if(${SKITY_SW_ACCEL})
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/highway/hwy/highway.h")
-    add_library(skity_sw_accel STATIC
+    # Direct consumers, including the static Apple framework, need both the
+    # SIMD kernels and their Highway runtime in the same binary.
+    add_library(skity_sw_accel OBJECT
       third_party/highway/hwy/targets.cc
       third_party/highway/hwy/per_target.cc
       third_party/highway/hwy/abort.cc
@@ -206,17 +206,13 @@ if(${SKITY_SW_ACCEL})
       CXX_STANDARD 17
       POSITION_INDEPENDENT_CODE ON
     )
-    # Keep the Highway namespace internal to the library; only skity entry
-    # points should remain visible in dynamic symbol tables.
+    # Object libraries compile separately from skity. Use the same DLL
+    # export annotations when compiling the accelerator entry points.
+    target_compile_definitions(skity_sw_accel PRIVATE SKITY_IMPLEMENTATION=1)
     if(NOT MSVC)
       target_compile_options(skity_sw_accel PRIVATE -fvisibility=hidden)
     endif()
     if(${SKITY_UNIFIED_LIB})
-      # Same export policy as the skity target in the unified shape: only
-      # the skity_* C ABI may be exported. SW_ACCEL_API reuses SKITY_API,
-      # which must expand to nothing here as well, otherwise MSVC unified
-      # builds export the two C++ runtime-switch symbols from libskity.dll
-      # (GCC unified builds are already covered by the version script).
       target_compile_definitions(skity_sw_accel PRIVATE SKITY_HIDE_CXX_API=1)
     endif()
     # clang-cl also sets MSVC, but it compiles each target copy at its own ISA
@@ -241,10 +237,8 @@ if(${SKITY_SW_ACCEL})
       target_compile_definitions(skity_sw_accel PRIVATE HWY_DISABLED_TARGETS=512)
     endif()
     target_link_libraries(skity PRIVATE skity_sw_accel)
-    # The runtime switch must live in the skity target, not the archive (see
-    # sw_accel_switch.cc): skity_unit_test / skity_micro_bench link the
-    # archive statically and would otherwise own a second, divergent copy of
-    # the state their A/B arms toggle.
+    # Tests and benchmarks can also link the kernel objects directly.
+    # Keep the runtime switch in skity so they toggle the renderer's state.
     target_sources(skity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/render/sw/accel/sw_accel_switch.cc)
     target_compile_definitions(skity PUBLIC -DSKITY_SW_ACCEL=1)
   else()

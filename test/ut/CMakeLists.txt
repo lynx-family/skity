@@ -191,13 +191,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR (CMAKE_SYSTEM_NAME STREQUAL "Darwin" AN
   endif()
 endif()
 
-if(TARGET skity_sw_accel)
-  # On MSVC the accelerator entry points (SW_ACCEL_API) are exported from
-  # skity.dll; linking the static archive here too would define them twice
-  # (LNK2005). The dll provides everything the tests consume.
-  if(NOT MSVC)
-    target_link_libraries(skity_unit_test PRIVATE skity_sw_accel)
-  endif()
+# Windows consumers import the accelerator entry points from skity.dll.
+# Other shared builds hide them, so tests need the kernel objects directly.
+if(TARGET skity_sw_accel AND NOT WIN32)
+  target_link_libraries(skity_unit_test PRIVATE skity_sw_accel)
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND SKITY_CT_FONT)
