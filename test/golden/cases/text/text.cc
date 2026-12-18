@@ -34,6 +34,16 @@ static const char* kGoldenTestImageDir = CASE_DIR;
 static const char* kRobotoRegular =
     SKITY_FONT_DIR "fonts/resources/Roboto-Regular.ttf";
 
+#if SKITY_TEST_CT_FONT
+// CoreText masks come from the system rasterizer and vary between macOS
+// releases, so software text goldens built from them take the default
+// tolerance like the GPU ones. FreeType is bundled and bit-stable, so its
+// software text goldens are compared exactly.
+constexpr bool kExactSoftwareTextMatch = false;
+#else
+constexpr bool kExactSoftwareTextMatch = true;
+#endif
+
 static std::shared_ptr<skity::TextBlob> MakeSubpixelTextBlob(
     const char* text, const std::shared_ptr<skity::Typeface>& typeface,
     float text_size) {
@@ -114,8 +124,9 @@ TEST(TextGolden, BlobRunPositions) {
                     "text_blob_run_positions.png";
   skity::testing::GoldenTestEnvConfig config;
   config.require_exact_pixel_match =
+      kExactSoftwareTextMatch &&
       skity::testing::GoldenTestEnv::GetInstance()->GetBackend() ==
-      skity::testing::Backend::kSoftware;
+          skity::testing::Backend::kSoftware;
   for (bool use_blob : {false, true}) {
     SCOPED_TRACE(use_blob ? "DrawTextBlob" : "DrawGlyphs");
     EXPECT_TRUE(skity::testing::CompareGoldenTexture(
@@ -152,7 +163,8 @@ TEST(SoftwareTextGolden, ClipRect) {
       std::filesystem::path(kGoldenTestImageDir) / "text_clip_rect.png";
   EXPECT_TRUE(skity::testing::CompareGoldenTexture(
       2 * kPanelSize, 2 * kPanelSize, path.c_str(),
-      {.require_exact_pixel_match = true}, [&](Canvas* canvas) {
+      {.require_exact_pixel_match = kExactSoftwareTextMatch},
+      [&](Canvas* canvas) {
         canvas->Clear(Color_WHITE);
         Paint clip_paint;
         clip_paint.SetColor(ColorSetARGB(255, 222, 238, 255));
