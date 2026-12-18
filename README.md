@@ -12,6 +12,8 @@ Meanwhile, it offers a functional working software rendering backend as a fallba
 
 ## Getting Started
 
+For iOS and macOS, follow the [CocoaPods installation guide](./platform/darwin/README.md#install-with-cocoapods).
+
 ### Environment Setup
 
 The project use [habitat](https://github.com/lynx-family/habitat) to manage dependencies.
