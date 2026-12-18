@@ -19,10 +19,17 @@
 #include "src/graphic/color_priv.hpp"
 #include "src/tracing.hpp"
 
+// The SIMD nearest-sampling fast path below is the only image fast lane on
+// accelerator-less builds (Android/iOS today); accelerator builds unify image
+// sampling on the scalar chain instead, the semantics the accelerated image
+// kernels are anchored to (same reasoning as the row blenders in
+// blend_mode.cc).
+#ifndef SKITY_SW_ACCEL
 #ifdef SKITY_ARM_NEON
 #include "src/graphic/color_priv_neon.hpp"
 #elif defined(SKITY_X86_SSE2)
 #include "src/graphic/color_priv_sse2.hpp"
+#endif
 #endif
 
 namespace skity {
@@ -40,7 +47,6 @@ float RemapFloatTile(float t, TileMode tile_mode) {
   }
   return t;
 }
-
 }  // namespace
 
 void SWSpanBrush::Brush() {
@@ -705,7 +711,8 @@ PixmapBrush::PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
     : SWSpanBrush(spans, bitmap, color_filter, blend, global_alpha),
       texture_(new Bitmap(std::move(pixmap))),
       points_to_unit_(points_to_unit),
-#if defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2)
+#if !defined(SKITY_SW_ACCEL) && \
+    (defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2))
       use_fast_nearest_(
           !sampling.UseCubic() && sampling.filter == FilterMode::kNearest &&
           !color_filter && texture_->GetPixelAddr() && texture_->Width() &&
@@ -721,6 +728,47 @@ PixmapBrush::PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
       y_tile_mode_(y_tile_mode),
       bitmap_sampler_(*texture_.get(), sampling, x_tile_mode, y_tile_mode,
                       target_space) {
+#ifdef SKITY_SW_ACCEL
+  // Accelerated configurations: kRGBA textures without a color transform,
+  // nearest/linear filtering, kSrc/kSrcOver, a finite transform and a
+  // texture whose byte offsets fit the kernel's u32 math. Cubic sampling,
+  // color filters, other blend modes, exotic texture formats and
+  // degenerate textures keep the scalar sampler path.
+  const bool offsets_fit =
+      texture_->RowBytes() >= static_cast<size_t>(texture_->Width()) * 4 &&
+      texture_->RowBytes() * texture_->Height() <= 0xffffffffull;
+  const float matrix[6] = {
+      points_to_unit.GetScaleX(),     points_to_unit.GetSkewX(),
+      points_to_unit.GetTranslateX(), points_to_unit.GetSkewY(),
+      points_to_unit.GetScaleY(),     points_to_unit.GetTranslateY()};
+  bool finite = true;
+  for (float entry : matrix) {
+    finite = finite && std::isfinite(entry);
+  }
+  accel_ok_ = color_filter == nullptr && sw_accel::SupportsImageMode(blend) &&
+              texture_->Width() >= 1 && texture_->Height() >= 1 &&
+              offsets_fit && finite && !sampling.UseCubic() &&
+              texture_->GetColorType() == ColorType::kRGBA &&
+              bitmap_sampler_.ColorTransformIsNoop();
+  if (accel_ok_) {
+    accel_params_.texels = texture_->GetPixelAddr();
+    accel_params_.tex_row_bytes = texture_->RowBytes();
+    accel_params_.tex_width = static_cast<int32_t>(texture_->Width());
+    accel_params_.tex_height = static_cast<int32_t>(texture_->Height());
+    accel_params_.m00 = matrix[0];
+    accel_params_.m01 = matrix[1];
+    accel_params_.m02 = matrix[2];
+    accel_params_.m10 = matrix[3];
+    accel_params_.m11 = matrix[4];
+    accel_params_.m12 = matrix[5];
+    accel_params_.x_tile_mode = static_cast<int32_t>(x_tile_mode);
+    accel_params_.y_tile_mode = static_cast<int32_t>(y_tile_mode);
+    accel_params_.bilinear = sampling.filter == FilterMode::kLinear;
+    accel_params_.src_premul =
+        texture_->GetAlphaType() == AlphaType::kPremul_AlphaType;
+    accel_params_.global_alpha = static_cast<uint8_t>(255 * global_alpha);
+  }
+#endif
 }
 
 Color PixmapBrush::CalculateColor(int32_t x, int32_t y) {
@@ -735,7 +783,8 @@ Color PixmapBrush::CalculateColor(int32_t x, int32_t y) {
   return color;
 }
 
-#if defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2)
+#if !defined(SKITY_SW_ACCEL) && \
+    (defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2))
 namespace {
 
 #ifdef SKITY_ARM_NEON
@@ -888,7 +937,8 @@ void PixmapBrush::BrushH(int32_t x, int32_t y, int32_t length,
                          uint8_t coverage) {
   SKITY_TRACE_EVENT(PixmapBrush_BrushH);
 
-#if defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2)
+#if !defined(SKITY_SW_ACCEL) && \
+    (defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2))
   if (use_fast_nearest_) {
     PMColor colors[kNearestBatch];
     while (length >= kNearestBatch) {
@@ -907,6 +957,33 @@ void PixmapBrush::BrushH(int32_t x, int32_t y, int32_t length,
   if (length > 0) {
     SWSpanBrush::BrushH(x, y, length, coverage);
   }
+}
+
+void PixmapBrush::Brush() {
+#ifdef SKITY_SW_ACCEL
+  // The whole span list goes through the SIMD fetch + blend kernels in one
+  // pass when the draw matches the accelerated configurations built by the
+  // constructor; the kernel reproduces the scalar chain bit-exactly. The
+  // scalar fallback (including the accelerator-less builds' NEON/SSE2
+  // nearest fast lane in BrushH) keeps the draw when the switch is off or
+  // the kernel rejects the configuration at draw time.
+  if (accel_ok_ && sw_accel::IsEnabled() && sw_accel::Available()) {
+    Bitmap* bitmap = CurrentBitmap();
+    // The kernels write premul RGBA memory directly; other target formats
+    // go through BlendPixelH's format-aware scalar path.
+    if (bitmap->GetColorType() == ColorType::kRGBA &&
+        bitmap->GetAlphaType() == AlphaType::kPremul_AlphaType &&
+        sw_accel::FillImageSpans(accel_params_, GetBlendMode(),
+                                 bitmap->GetPixelAddr(), bitmap->RowBytes(),
+                                 static_cast<int32_t>(bitmap->Width()),
+                                 static_cast<int32_t>(bitmap->Height()),
+                                 GetSpans(), GetSpanSize())) {
+      return;
+    }
+    // Disabled or unavailable at draw time; nothing has been written yet.
+  }
+#endif
+  SWSpanBrush::Brush();
 }
 
 }  // namespace skity
