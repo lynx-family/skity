@@ -4,6 +4,8 @@
 
 #include "src/render/sw/sw_render_target.hpp"
 
+#include <algorithm>
+
 #include "src/graphic/blend_mode_priv.hpp"
 #include "src/graphic/color_priv.hpp"
 
@@ -153,6 +155,46 @@ bool SWRenderTarget::FastBlend(uint32_t x, uint32_t y, Color color,
          (blend == BlendMode::kSrcOver && alpha == 0) ||
          (blend == BlendMode::kDstIn && alpha == 255) ||
          (blend == BlendMode::kDstOut && alpha == 0);
+}
+
+void BlendGlyphMaskRect(const uint8_t* mask, size_t mask_stride, int32_t x,
+                        int32_t y, int32_t width, int32_t height,
+                        uint8_t* dst_base, size_t row_bytes, int32_t dst_width,
+                        int32_t dst_height, PMColor src_pm, BlendMode blend) {
+  if (mask == nullptr || dst_base == nullptr || width <= 0 || height <= 0) {
+    return;
+  }
+  // Clip to the destination surface, shifting the mask pointer along - the
+  // same bounds handling the accelerated BlendMaskRect applies.
+  const int32_t x0 = std::max(x, 0);
+  const int32_t y0 = std::max(y, 0);
+  const int32_t x1 = std::min(x + width, dst_width);
+  const int32_t y1 = std::min(y + height, dst_height);
+  if (x0 >= x1 || y0 >= y1) {
+    return;
+  }
+  mask +=
+      static_cast<size_t>(y0 - y) * mask_stride + static_cast<size_t>(x0 - x);
+  const size_t count = static_cast<size_t>(x1 - x0);
+  for (int32_t row = y0; row < y1; row++) {
+    uint32_t* dst32 = reinterpret_cast<uint32_t*>(
+        dst_base + static_cast<size_t>(row) * row_bytes +
+        static_cast<size_t>(x0) * 4);
+    const uint8_t* mask_row =
+        mask + static_cast<size_t>(row - y0) * mask_stride;
+    for (size_t i = 0; i < count; i++) {
+      const uint8_t coverage = mask_row[i];
+      if (coverage == 0) {
+        continue;
+      }
+      const uint32_t dst_pm = PMColorSwapRB(dst32[i]);
+      const uint32_t result = ApplyCoverage(
+          PorterDuffBlend(src_pm, dst_pm, blend), dst_pm, coverage);
+      if (result != dst_pm) {
+        dst32[i] = PMColorSwapRB(result);
+      }
+    }
+  }
 }
 
 }  // namespace skity

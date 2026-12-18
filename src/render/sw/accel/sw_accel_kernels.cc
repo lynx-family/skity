@@ -1013,6 +1013,118 @@ void ImageRunLinearSrcOverKernel(uint8_t* HWY_RESTRICT dst,
   ImageRunKernelT<true, true>(dst, ip, x, y, count, alpha);
 }
 
+// ---------------------------------------------------------------------------
+// Glyph mask blend kernels
+// ---------------------------------------------------------------------------
+
+// Blends one row of A8 glyph coverage with a constant premul color, with the
+// scalar path pipeline's destination-coverage semantics: every pixel gets
+//   r = ApplyCoverage(PorterDuffBlend(src, dst, mode), dst, mask)
+// so text and a shape of the same color round identically, and a zero mask
+// byte leaves the destination alone.
+//
+// Per-channel, with s the full-coverage blend and d the destination byte:
+//   r = (s * cov + d * (255 - cov) + 127) / 255
+// The numerator rewrites as (s - d) * cov + 255 * d + 127. Its true value is
+// at most 65152, so u16 lanes evaluate it exactly through the wraparound of
+// (s - d), and (n + 1 + ((n + 1) >> 8)) >> 8 divides it by 255 exactly (no
+// intermediate exceeds 65407).
+//
+// The mask is one byte per pixel while a dst pixel is four, so the per-pixel
+// coverage is expanded into a stack buffer four bytes at a time before the
+// lane math. Width-independent on purpose: a TableLookupBytes broadcast
+// depends on the table lookup staying inside 128-bit lanes, which only holds
+// for the x86 shuffles (vpermb on AVX-512 crosses the whole vector).
+template <bool kBlendSrcOver>
+static void MaskRunKernelT(uint8_t* HWY_RESTRICT dst_row,
+                           const uint8_t* HWY_RESTRICT mask_row, size_t count,
+                           uint32_t src_pm) {
+  const hn::ScalableTag<uint8_t> d8;
+  const hn::Half<decltype(d8)> d8h;
+  const hn::Rebind<uint16_t, decltype(d8h)> d16;
+  const size_t vl = hn::Lanes(d8);
+  const size_t group = vl / 4;
+
+  alignas(64) uint8_t color_bytes[64];
+  FillSrcBytes(color_bytes, src_pm, group);
+  const auto color8 = hn::LoadU(d8, color_bytes);
+  const auto color_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, color8));
+  const auto color_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, color8));
+  const auto k255 = hn::Set(d16, uint16_t{255});
+  const auto k127 = hn::Set(d16, uint16_t{127});
+  const auto k1 = hn::Set(d16, uint16_t{1});
+  const auto apply_coverage = [&](const auto& s, const auto& d,
+                                  const auto& cov) {
+    const auto n =
+        hn::Add(hn::Add(hn::Mul(hn::Sub(s, d), cov), hn::Mul(d, k255)), k127);
+    const auto n1 = hn::Add(n, k1);
+    return hn::ShiftRight<8>(hn::Add(n1, hn::ShiftRight<8>(n1)));
+  };
+
+  size_t px = 0;
+  for (; px + group <= count; px += group) {
+    alignas(64) uint8_t mask_buf[64];
+    for (size_t j = 0; j < group; j++) {
+      const uint8_t m = mask_row[px + j];
+      mask_buf[j * 4 + 0] = m;
+      mask_buf[j * 4 + 1] = m;
+      mask_buf[j * 4 + 2] = m;
+      mask_buf[j * 4 + 3] = m;
+    }
+    const auto mask8 = hn::LoadU(d8, mask_buf);
+    const auto mask_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, mask8));
+    const auto mask_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, mask8));
+    const auto d8v = hn::LoadU(d8, dst_row + px * 4);
+    const auto d_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, d8v));
+    const auto d_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v));
+    hn::VFromD<decltype(d16)> s_lo;
+    hn::VFromD<decltype(d16)> s_hi;
+    if constexpr (!kBlendSrcOver) {
+      // kSrc: the source color, exactly what PorterDuffBlend returns.
+      s_lo = color_lo;
+      s_hi = color_hi;
+    } else {
+      // PorterDuffBlend's kSrcOver: s + MulDiv255Round(d, 255 - sa), the
+      // scalar chain's rounding - not the coeff engine's truncating
+      // s + ((d * (256 - sa)) >> 8).
+      const auto sa8 = BroadcastLaneByte(d8, color8, 3);
+      const auto sa_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, sa8));
+      const auto sa_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, sa8));
+      s_lo = hn::Add(color_lo, RoundMul(d_lo, hn::Sub(k255, sa_lo)));
+      s_hi = hn::Add(color_hi, RoundMul(d_hi, hn::Sub(k255, sa_hi)));
+    }
+    const auto r_lo = apply_coverage(s_lo, d_lo, mask_lo);
+    const auto r_hi = apply_coverage(s_hi, d_hi, mask_hi);
+    hn::StoreU(
+        hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo)),
+        d8, dst_row + px * 4);
+  }
+  uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst_row);
+  for (; px < count; px++) {
+    const uint8_t coverage = mask_row[px];
+    if (coverage == 0) {
+      continue;
+    }
+    const uint32_t dst_pm = PMColorSwapRB(dst32[px]);
+    const BlendMode mode =
+        kBlendSrcOver ? BlendMode::kSrcOver : BlendMode::kSrc;
+    dst32[px] = PMColorSwapRB(
+        ApplyCoverage(PorterDuffBlend(src_pm, dst_pm, mode), dst_pm, coverage));
+  }
+}
+
+void MaskRunSrcKernel(uint8_t* HWY_RESTRICT dst_row,
+                      const uint8_t* HWY_RESTRICT mask_row, size_t count,
+                      uint32_t src_pm) {
+  MaskRunKernelT<false>(dst_row, mask_row, count, src_pm);
+}
+
+void MaskRunSrcOverKernel(uint8_t* HWY_RESTRICT dst_row,
+                          const uint8_t* HWY_RESTRICT mask_row, size_t count,
+                          uint32_t src_pm) {
+  MaskRunKernelT<true>(dst_row, mask_row, count, src_pm);
+}
+
 }  // namespace HWY_NAMESPACE
 }  // namespace sw_accel
 }  // namespace skity

@@ -49,6 +49,8 @@ HWY_EXPORT(ImageRunNearestSrcKernel);
 HWY_EXPORT(ImageRunLinearSrcKernel);
 HWY_EXPORT(ImageRunNearestSrcOverKernel);
 HWY_EXPORT(ImageRunLinearSrcOverKernel);
+HWY_EXPORT(MaskRunSrcKernel);
+HWY_EXPORT(MaskRunSrcOverKernel);
 
 namespace {
 
@@ -434,6 +436,57 @@ void ValidateImages() {
   }
 }
 
+using MaskKernelFn = void (*)(uint8_t*, const uint8_t*, size_t, uint32_t);
+
+MaskKernelFn SelectMaskKernel(BlendMode mode) {
+  if (mode == BlendMode::kSrc) {
+    return HWY_DYNAMIC_DISPATCH(MaskRunSrcKernel);
+  }
+  if (mode == BlendMode::kSrcOver) {
+    return HWY_DYNAMIC_DISPATCH(MaskRunSrcOverKernel);
+  }
+  return nullptr;
+}
+
+// Scalar mirror of the glyph-mask blend chain: the real PorterDuffBlend on
+// the full-coverage color, then the real ApplyCoverage weighted sum with
+// the mask byte. Zero coverage is the identity. Over memory words.
+uint32_t ReferenceMaskBlend(BlendMode mode, uint32_t src_pm, uint8_t coverage,
+                            uint32_t dst_mem) {
+  const uint32_t dst_pm = PMColorSwapRB(dst_mem);
+  return PMColorSwapRB(
+      ApplyCoverage(PorterDuffBlend(src_pm, dst_pm, mode), dst_pm, coverage));
+}
+
+void ValidateMasks() {
+  // Mask kernels against the scalar chain: both supported modes, a
+  // translucent and an opaque source, and rows with every coverage edge
+  // (0, 1, 64, 128, 200, 254, 255) longer than any vector plus a tail.
+  // Bit-exact.
+  uint8_t mask[71];
+  for (size_t i = 0; i < sizeof(mask); i++) {
+    static const uint8_t kEdgeValues[] = {0, 1, 64, 128, 200, 254, 255};
+    mask[i] = kEdgeValues[(i * 5) % 7];
+  }
+  for (BlendMode mode : {BlendMode::kSrc, BlendMode::kSrcOver}) {
+    MaskKernelFn kernel = SelectMaskKernel(mode);
+    for (uint32_t src_pm : {0xff204060u, 0x80304050u}) {
+      uint32_t dst[71];
+      uint32_t expect[71];
+      for (size_t i = 0; i < 71; i++) {
+        dst[i] = ColorToPMColor(static_cast<uint32_t>(i * 2654435761u));
+        expect[i] = ReferenceMaskBlend(mode, src_pm, mask[i], dst[i]);
+      }
+      kernel(reinterpret_cast<uint8_t*>(dst), mask, 71, src_pm);
+      for (size_t i = 0; i < 71; i++) {
+        if (dst[i] != expect[i]) {
+          return;
+        }
+      }
+    }
+  }
+}
+
 std::once_flag g_validate_once;
 bool g_available = false;
 
@@ -494,6 +547,7 @@ void ValidateOnce() {
   }
   ValidateGradients();
   ValidateImages();
+  ValidateMasks();
   g_available = true;
 }
 
@@ -881,6 +935,43 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
     kernel(dst_base + static_cast<size_t>(y) * row_bytes +
                static_cast<size_t>(x) * 4,
            &params, x, y, static_cast<size_t>(len), cover);
+  }
+  return true;
+}
+
+bool SupportsMaskMode(BlendMode mode) {
+  return mode == BlendMode::kSrc || mode == BlendMode::kSrcOver;
+}
+
+bool BlendMaskRect(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
+                   size_t row_bytes, int32_t dst_width, int32_t dst_height,
+                   int32_t x, int32_t y, const uint8_t* mask,
+                   size_t mask_stride, int32_t width, int32_t height) {
+  // Same contract as FillSolidSpans: the caller checked IsEnabled().
+  if (!Available()) {
+    return false;
+  }
+  MaskKernelFn kernel = SelectMaskKernel(mode);
+  if (kernel == nullptr || mask == nullptr || width < 0 || height < 0) {
+    return false;
+  }
+  // Clip the rect to the destination surface; the mask pointer follows the
+  // clip so the caller can pass an unclipped rect with a full mask.
+  const int32_t x0 = std::max(x, 0);
+  const int32_t y0 = std::max(y, 0);
+  const int32_t x1 = std::min(x + width, dst_width);
+  const int32_t y1 = std::min(y + height, dst_height);
+  if (x0 >= x1 || y0 >= y1) {
+    return true;  // Fully outside; nothing to blend.
+  }
+  mask +=
+      static_cast<size_t>(y0 - y) * mask_stride + static_cast<size_t>(x0 - x);
+  const size_t count = static_cast<size_t>(x1 - x0);
+  for (int32_t row = y0; row < y1; row++) {
+    kernel(dst_base + static_cast<size_t>(row) * row_bytes +
+               static_cast<size_t>(x0) * 4,
+           mask, count, src_pm);
+    mask += mask_stride;
   }
   return true;
 }

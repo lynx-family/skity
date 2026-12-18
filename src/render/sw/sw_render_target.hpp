@@ -47,6 +47,18 @@ class SWRenderTarget {
   uint8_t* pixel_addr_;
 };
 
+// Scalar glyph-mask blend: one coverage byte per pixel applied through the
+// chain BlendPixel uses for a solid fill - ApplyCoverage(PorterDuffBlend(src,
+// dst, blend), dst, coverage) - so text and shapes of one color round
+// identically; a zero mask byte leaves the destination untouched. Supports
+// every blend mode and is the reference the accelerated BlendMaskRect must
+// match bit-exactly. The rect is clipped to the surface, and the surface
+// must be premul ColorType::kRGBA (the caller gates eligibility).
+void BlendGlyphMaskRect(const uint8_t* mask, size_t mask_stride, int32_t x,
+                        int32_t y, int32_t width, int32_t height,
+                        uint8_t* dst_base, size_t row_bytes, int32_t dst_width,
+                        int32_t dst_height, PMColor src_pm, BlendMode blend);
+
 }  // namespace skity
 
 #endif  // SRC_RENDER_SW_SW_RENDER_TARGET_HPP
