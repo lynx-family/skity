@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
 #include <skity/effect/color_filter.hpp>
 #include <skity/effect/image_filter.hpp>
 #include <skity/effect/shader.hpp>
@@ -18,6 +19,7 @@
 #include <skity/text/font_manager.hpp>
 #include <skity/text/text_blob.hpp>
 #include <skity/text/typeface.hpp>
+#include <string>
 
 #include "src/graphic/color_priv.hpp"
 #include "src/graphic/path_priv.hpp"
@@ -749,5 +751,56 @@ TEST(SWCanvas, ErasingPreservesStraightRGB) {
       EXPECT_EQ(bitmap.GetPixel(0, 0), ColorSetA(color, 191));
       EXPECT_EQ(bitmap.GetPixel(0, 1), ColorSetA(color, 191));
     }
+  }
+}
+
+// A straight-alpha target has no row blender, so an opaque fill blended each
+// pixel on its own through BlendPixel and SetPixel. An opaque source over
+// whole pixels only replaces them, so its rows are written directly; the
+// bytes must be the ones SetPixel writes, for both byte orders and for a span
+// that ends at the right edge. The fills' time is recorded for each color
+// type as "fill_ms_rgba" and "fill_ms_bgra".
+TEST(SWCanvas, OpaqueFillOfStraightAlphaTargetWritesRows) {
+  using namespace skity;
+  constexpr uint32_t kSize = 1024;
+  constexpr int kFills = 4;
+  for (ColorType type : {ColorType::kRGBA, ColorType::kBGRA}) {
+    Bitmap bitmap(kSize, kSize, kUnpremul_AlphaType, type);
+    auto canvas = Canvas::MakeSoftwareCanvas(&bitmap);
+    ASSERT_TRUE(canvas);
+
+    const Color fill = ColorSetARGB(255, 18, 52, 86);
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < kFills; ++i) {
+      canvas->DrawColor(fill, BlendMode::kSrcOver);
+    }
+    RecordProperty(type == ColorType::kRGBA ? "fill_ms_rgba" : "fill_ms_bgra",
+                   std::to_string(std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - start)
+                                      .count()));
+
+    Paint paint;
+    paint.SetColor(ColorSetARGB(255, 200, 100, 50));
+    paint.SetBlendMode(BlendMode::kSrc);
+    canvas->DrawRect(Rect::MakeLTRB(kSize - 3, 1, kSize, 2), paint);
+    canvas->Flush();
+
+    EXPECT_EQ(bitmap.GetPixel(0, 0), fill);
+    EXPECT_EQ(bitmap.GetPixel(kSize - 1, kSize - 1), fill);
+    EXPECT_EQ(bitmap.GetPixel(kSize - 4, 1), fill);
+    EXPECT_EQ(bitmap.GetPixel(kSize - 3, 1), ColorSetARGB(255, 200, 100, 50));
+    EXPECT_EQ(bitmap.GetPixel(kSize - 1, 1), ColorSetARGB(255, 200, 100, 50));
+    EXPECT_EQ(bitmap.GetPixel(kSize - 1, 2), fill);
+    const uint8_t* bytes = static_cast<const uint8_t*>(bitmap.GetPixelAddr()) +
+                           bitmap.RowBytes() + (kSize - 2) * 4;
+    if (type == ColorType::kRGBA) {
+      EXPECT_EQ(bytes[0], 200);
+      EXPECT_EQ(bytes[2], 50);
+    } else {
+      EXPECT_EQ(bytes[0], 50);
+      EXPECT_EQ(bytes[2], 200);
+    }
+    EXPECT_EQ(bytes[1], 100);
+    EXPECT_EQ(bytes[3], 255);
   }
 }

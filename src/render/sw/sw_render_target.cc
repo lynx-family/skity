@@ -5,6 +5,7 @@
 #include "src/render/sw/sw_render_target.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 #include "src/graphic/blend_mode_priv.hpp"
 #include "src/graphic/color_priv.hpp"
@@ -107,9 +108,43 @@ void SWRenderTarget::BlendPixelH(uint32_t x, uint32_t y, PMColor pm_color,
   }
 #endif
 
+  if (FillOpaqueRow(x, y, pm_color, len, blend, coverage)) {
+    return;
+  }
+
   for (uint32_t i = 0; i < len; i++) {
     BlendPixel(x + i, y, pm_color, blend, coverage);
   }
+}
+
+// An opaque source that covers whole pixels replaces them in kSrc and
+// kSrcOver, whatever the destination holds, and its premultiplied and
+// straight forms are the same color. BlendPixel would write it pixel by pixel
+// through SetPixel; write the first pixel that way and copy its bytes along
+// the row instead. This is the path for straight-alpha targets, which the row
+// blender above does not take.
+bool SWRenderTarget::FillOpaqueRow(uint32_t x, uint32_t y, PMColor pm_color,
+                                   uint32_t len, BlendMode blend,
+                                   uint8_t coverage) {
+  if (!pixel_addr_ || len == 0 || coverage != 255 ||
+      ColorGetA(pm_color) != 255 ||
+      (blend != BlendMode::kSrcOver && blend != BlendMode::kSrc) ||
+      (bitmap_->GetColorType() != ColorType::kRGBA &&
+       bitmap_->GetColorType() != ColorType::kBGRA) ||
+      y >= bitmap_->Height() || x >= bitmap_->Width() ||
+      len > bitmap_->Width() - x) {
+    return false;
+  }
+
+  bitmap_->SetPixel(x, y, pm_color);
+  uint8_t* row = pixel_addr_ + static_cast<size_t>(y) * bitmap_->RowBytes() +
+                 static_cast<size_t>(x) * 4;
+  uint32_t pixel;
+  std::memcpy(&pixel, row, sizeof(pixel));
+  for (uint32_t i = 1; i < len; i++) {
+    std::memcpy(row + static_cast<size_t>(i) * 4, &pixel, sizeof(pixel));
+  }
+  return true;
 }
 
 #if !defined(SKITY_SW_ACCEL) && \
