@@ -37,6 +37,9 @@ class SWRenderTarget {
  private:
   bool FastBlend(uint32_t x, uint32_t y, Color color, BlendMode blend);
 
+  bool FillOpaqueRow(uint32_t x, uint32_t y, PMColor pm_color, uint32_t len,
+                     BlendMode blend, uint8_t coverage);
+
 #if !defined(SKITY_SW_ACCEL) && \
     (defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2))
   uint32_t* GetBlendDestination(uint32_t x, uint32_t y, uint32_t len,
