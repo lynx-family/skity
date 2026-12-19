@@ -84,11 +84,11 @@ struct GlyphKey {
   const PackedGlyphID packed_glyph_id;
   const ScalerContextDesc scaler_context_desc;
 
-  // Physical texel radii distinguish atlas masks that share a scaler context.
-  const Vec2 blur_radius;
+  // Physical texel sigmas distinguish atlas masks that share a scaler context.
+  const Vec2 blur_sigma;
 
-  GlyphKey(PackedGlyphID id, const ScalerContextDesc& desc, Vec2 radius = {})
-      : packed_glyph_id(id), scaler_context_desc(desc), blur_radius(radius) {}
+  GlyphKey(PackedGlyphID id, const ScalerContextDesc& desc, Vec2 sigma = {})
+      : packed_glyph_id(id), scaler_context_desc(desc), blur_sigma(sigma) {}
 
   GlyphKey(GlyphID id, const ScalerContextDesc& desc)
       : GlyphKey(PackedGlyphID(id), desc) {}
@@ -108,7 +108,7 @@ struct GlyphKey {
 
 static_assert(sizeof(GlyphKey) == sizeof(GlyphKey::packed_glyph_id) +
                                       sizeof(GlyphKey::scaler_context_desc) +
-                                      sizeof(GlyphKey::blur_radius),
+                                      sizeof(GlyphKey::blur_sigma),
               "GlyphKey must have no padding");
 
 }  // namespace skity
