@@ -5,13 +5,16 @@
 
 #include "src/render/sw/sw_edge.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <utility>
 
 #include "src/geometry/geometry.hpp"
 #include "src/geometry/math.hpp"
 #include "src/graphic/path_priv.hpp"
+#include "src/render/sw/sw_raster.hpp"
 
 namespace skity {
 
@@ -39,6 +42,44 @@ bool SWEdge::SetLine(const Point& p0, const Point& p1) {
   curve_count = 0;
   curve_shift = 0;
   return UpdateLine(x0, y0, x1, y1, slope);
+}
+
+bool SWEdge::SetLineOnLine(double ox0, double oy0, double ox1, double oy1,
+                           float ya, float yb) {
+  const int accuracy = kDefaultAccuracy;
+  const int multiplier = (1 << kDefaultAccuracy);
+  SWFixed y0 =
+      SnapY(SWFDot6ToFixed(SkScalarToFDot6(ya * multiplier)) >> accuracy);
+  SWFixed y1 =
+      SnapY(SWFDot6ToFixed(SkScalarToFDot6(yb * multiplier)) >> accuracy);
+  winding = 1;
+  if (y0 == y1) {
+    return false;
+  }
+  if (y0 > y1) {
+    std::swap(y0, y1);
+    winding = -1;
+  }
+  const double slope = (ox1 - ox0) / (oy1 - oy0);
+  const double top = static_cast<double>(y0) / SW_Fixed1;
+  const double bottom = static_cast<double>(y1) / SW_Fixed1;
+  const double x_top = std::fma(top - oy0, slope, ox0);
+  const double x_bottom = std::fma(bottom - oy0, slope, ox0);
+  auto to_fixed = [](double v) {
+    return static_cast<SWFixed>(std::clamp(std::round(v * SW_Fixed1),
+                                           static_cast<double>(SW_MinS32),
+                                           static_cast<double>(SW_MaxS32)));
+  };
+  curve_count = 0;
+  curve_shift = 0;
+  x = upper_x = to_fixed(x_top);
+  y = upper_y = y0;
+  lower_y = y1;
+  dx = to_fixed(slope);
+  const SWFDot6 x0x1 = SkFixedToFDot6(to_fixed(x_bottom) - upper_x);
+  const SWFDot6 y0y1 = SkFixedToFDot6(y1 - y0);
+  dy = (x0x1 == 0 || dx == 0) ? SW_MaxS32 : std::abs(SWFDot6Div(y0y1, x0x1));
+  return true;
 }
 
 bool SWEdge::UpdateLine(SWFixed x0, SWFixed y0, SWFixed x1, SWFixed y1,
@@ -296,13 +337,179 @@ void SWQuadEdge::KeepContinuous() {
   snapped_y = y;
 }
 
+namespace {
+
+// Each halving shrinks a curve by about half, so this many bring any curve
+// that reaches the scan bounds into the fixed-point range unless it is more
+// than 65536 times larger than the room between those bounds and the range.
+constexpr int kMaxQuadSplits = 16;
+
+bool PointInside(const Point& point, const Rect& bounds) {
+  return point.x >= bounds.Left() && point.x <= bounds.Right() &&
+         point.y >= bounds.Top() && point.y <= bounds.Bottom();
+}
+
+// SWQuadEdge::SetQuad shifts each control point, and the step from one control
+// point to the next, by the same 18 bits as SWEdge::SetLine.
+bool QuadFits(const Point pts[3]) {
+  for (int i = 0; i < 3; ++i) {
+    if (!PointInside(pts[i], kFixedPointSafeBounds)) {
+      return false;
+    }
+  }
+  for (int i = 0; i < 2; ++i) {
+    if (std::abs(pts[i + 1].x - pts[i].x) > kFixedPointSafeLimit ||
+        std::abs(pts[i + 1].y - pts[i].y) > kFixedPointSafeLimit) {
+      return false;
+    }
+  }
+  return true;
+}
+
+Point PointAt(const Point& like, float x, float y) {
+  Point point = like;
+  point.x = x;
+  point.y = y;
+  return point;
+}
+
+// The ratio and the result are computed in double: in float, the point found
+// on a line whose ends are 1e9 px away can be pixels off.
+Point InterpolateAtY(const Point& a, const Point& b, float y) {
+  const double t =
+      (static_cast<double>(y) - a.y) / (static_cast<double>(b.y) - a.y);
+  return PointAt(
+      a, static_cast<float>(std::fma(static_cast<double>(b.x) - a.x, t, a.x)),
+      y);
+}
+
+Point InterpolateAtX(const Point& a, const Point& b, float x) {
+  const double t =
+      (static_cast<double>(x) - a.x) / (static_cast<double>(b.x) - a.x);
+  return PointAt(
+      a, x,
+      static_cast<float>(std::fma(static_cast<double>(b.y) - a.y, t, a.y)));
+}
+
+// Chop the segment to the vertical range of `bounds`. Portions above or below
+// the scan range never produce coverage, so dropping them preserves winding.
+bool ClipLineToScanRows(Point* p0, Point* p1, const Rect& bounds) {
+  const float top = bounds.Top();
+  const float bottom = bounds.Bottom();
+  if ((p0->y <= top && p1->y <= top) || (p0->y >= bottom && p1->y >= bottom)) {
+    return false;
+  }
+  if (p0->y < top) {
+    *p0 = InterpolateAtY(*p0, *p1, top);
+  } else if (p0->y > bottom) {
+    *p0 = InterpolateAtY(*p0, *p1, bottom);
+  }
+  if (p1->y < top) {
+    *p1 = InterpolateAtY(*p0, *p1, top);
+  } else if (p1->y > bottom) {
+    *p1 = InterpolateAtY(*p0, *p1, bottom);
+  }
+  return true;
+}
+
+}  // namespace
+
+// Only lines the fixed-point walk cannot represent are clipped. A line that
+// merely crosses the scan bounds stays whole, so the rows it covers do not
+// depend on where the clip falls. A clipped line keeps its part inside the
+// scan rows, split at the left and right edges. Pieces beyond those edges
+// become vertical edges pinned to them, which keeps the winding of the
+// clipped-away geometry for every scanline it spans while guaranteeing that no
+// edge coordinate leaves the scan bounds.
+void SWEdgeBuilder::AddClippedLine(Point p0, Point p1, const Rect& bounds) {
+  if (PointInside(p0, kFixedPointSafeBounds) &&
+      PointInside(p1, kFixedPointSafeBounds)) {
+    const Point line[2] = {p0, p1};
+    AddLine(line, bounds);
+    return;
+  }
+  const double ox0 = p0.x, oy0 = p0.y, ox1 = p1.x, oy1 = p1.y;
+  if (!ClipLineToScanRows(&p0, &p1, bounds)) {
+    return;
+  }
+  const float left = bounds.Left();
+  const float right = bounds.Right();
+  if ((p0.x <= left && p1.x <= left) || (p0.x >= right && p1.x >= right)) {
+    const float pinned = p0.x <= left ? left : right;
+    const Point pinned_points[2] = {PointAt(p0, pinned, p0.y),
+                                    PointAt(p1, pinned, p1.y)};
+    AddLine(pinned_points, bounds);
+    return;
+  }
+  const bool swapped = p0.x > p1.x;
+  const Point a = swapped ? p1 : p0;
+  const Point b = swapped ? p0 : p1;
+  Point pieces[4];
+  int count = 0;
+  pieces[count++] = a;
+  if (a.x < left && b.x > left) {
+    pieces[count++] = InterpolateAtX(a, b, left);
+  }
+  if (a.x < right && b.x > right) {
+    pieces[count++] = InterpolateAtX(a, b, right);
+  }
+  pieces[count++] = b;
+  for (int i = 0; i + 1 < count; ++i) {
+    Point u = pieces[i];
+    Point v = pieces[i + 1];
+    if (v.x <= left) {
+      u.x = left;
+      v.x = left;
+    } else if (u.x >= right) {
+      u.x = right;
+      v.x = right;
+    }
+    const Point segment[2] = {swapped ? v : u, swapped ? u : v};
+    if (u.x == v.x) {
+      AddLine(segment, bounds);
+    } else {
+      AddLineOnLine(segment, ox0, oy0, ox1, oy1, bounds);
+    }
+  }
+}
+
+// Adds a y-monotonic quad. As with lines, a quad the fixed-point walk can
+// represent stays whole. Any other quad is halved until each piece either can
+// be represented, and keeps the exact quad walk, or lies wholly above, below
+// or beside the scan bounds. A piece above or below adds nothing. A piece
+// beside them adds its chord, which AddClippedLine pins to that side: being
+// y-monotonic, the piece spans the same rows as its chord with the same
+// winding. A piece that still crosses a bound after kMaxQuadSplits halvings
+// also adds its chord.
+void SWEdgeBuilder::AddClippedQuad(const Point pts[], const Rect& bounds,
+                                   int splits) {
+  if (QuadFits(pts)) {
+    AddQuad(pts, bounds);
+    return;
+  }
+  Rect box;
+  if (!box.SetBoundsCheck(pts, 3) ||
+      !(box.Bottom() > bounds.Top() && box.Top() < bounds.Bottom())) {
+    return;
+  }
+  if (splits == kMaxQuadSplits || box.Right() <= bounds.Left() ||
+      box.Left() >= bounds.Right()) {
+    AddClippedLine(pts[0], pts[2], bounds);
+    return;
+  }
+  Point halves[5];
+  QuadCoeff::ChopQuadAt(pts, halves, 0.5f);
+  AddClippedQuad(halves, bounds, splits + 1);
+  AddClippedQuad(&halves[2], bounds, splits + 1);
+}
+
 int SWEdgeBuilder::BuildEdges(const Path& path, const Rect& scan_bounds) {
   PathEdgeIter iter(path);
   while (auto e = iter.next()) {
     switch (e.edge) {
       case PathEdgeIter::Edge::kLine: {
         Point line[2] = {ToPoint(e.GetPoint2D(0)), ToPoint(e.GetPoint2D(1))};
-        AddLine(line, scan_bounds);
+        AddClippedLine(line[0], line[1], scan_bounds);
         break;
       }
       case PathEdgeIter::Edge::kQuad: {
@@ -311,7 +518,7 @@ int SWEdgeBuilder::BuildEdges(const Path& path, const Rect& scan_bounds) {
         Point mono_x[5];
         int n = ChopQuadAtYExtrema(quad, mono_x);
         for (int i = 0; i <= n; i++) {
-          this->AddQuad(&mono_x[i * 2], scan_bounds);
+          this->AddClippedQuad(&mono_x[i * 2], scan_bounds);
         }
         break;
       }
@@ -325,6 +532,16 @@ int SWEdgeBuilder::BuildEdges(const Path& path, const Rect& scan_bounds) {
 void SWEdgeBuilder::AddLine(const Point pts[], const Rect& scan_bounds) {
   auto edge = std::make_unique<SWEdge>();
   if (edge->SetLine(pts[0], pts[1]) &&
+      !edge->CanBeIgnored(scan_bounds, edge->upper_y, edge->lower_y)) {
+    edges_.push_back(std::move(edge));
+  }
+}
+
+void SWEdgeBuilder::AddLineOnLine(const Point pts[], double ox0, double oy0,
+                                  double ox1, double oy1,
+                                  const Rect& scan_bounds) {
+  auto edge = std::make_unique<SWEdge>();
+  if (edge->SetLineOnLine(ox0, oy0, ox1, oy1, pts[0].y, pts[1].y) &&
       !edge->CanBeIgnored(scan_bounds, edge->upper_y, edge->lower_y)) {
     edges_.push_back(std::move(edge));
   }

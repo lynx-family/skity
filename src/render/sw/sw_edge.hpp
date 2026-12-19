@@ -58,6 +58,12 @@ struct SWEdge {
   }
 
   bool SetLine(const Point& p0, const Point& p1);
+  // Sets a line piece spanning [ya, yb] that lies on the line through
+  // (ox0, oy0) and (ox1, oy1). The slope and the x at the snapped top come
+  // from that line in double precision, so a piece does not depend on where
+  // it was clipped.
+  bool SetLineOnLine(double ox0, double oy0, double ox1, double oy1, float ya,
+                     float yb);
   bool UpdateLine(SWFixed x0, SWFixed y0, SWFixed x1, SWFixed y1, SWFixed slop);
   bool CanBeIgnored(const Rect& scan_bounds, SWFixed y0, SWFixed y1) const;
 };
@@ -87,7 +93,11 @@ class SWEdgeBuilder {
 
  private:
   void AddLine(const Point pts[], const Rect& scan_bounds);
+  void AddLineOnLine(const Point pts[], double ox0, double oy0, double ox1,
+                     double oy1, const Rect& scan_bounds);
   void AddQuad(const Point pts[], const Rect& scan_bounds);
+  void AddClippedLine(Point p0, Point p1, const Rect& bounds);
+  void AddClippedQuad(const Point pts[], const Rect& bounds, int splits = 0);
 
   std::vector<std::unique_ptr<SWEdge>> edges_;
 };

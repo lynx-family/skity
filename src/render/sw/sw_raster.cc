@@ -602,8 +602,17 @@ void SWRaster::RastePath(Path const& path, Matrix const& transform,
       std::floor(scan_bounds.Left()), std::floor(scan_bounds.Top()),
       std::ceil(scan_bounds.Right()), std::ceil(scan_bounds.Bottom()));
 
-  if (!scan_bounds.Intersect(clip_bounds)) {
+  // Edge construction shifts scalar coordinates by 18 bits and the scanline
+  // walker works in 16.16 fixed point, so any device coordinate beyond this
+  // magnitude wraps. Everything the raster touches is kept inside it: the
+  // scan range, the coverage row, and (through BuildEdges) every edge.
+  if (!scan_bounds.Intersect(clip_bounds) ||
+      !scan_bounds.Intersect(kFixedPointSafeBounds)) {
     scan_bounds.SetEmpty();
+  }
+  if (!bounds_.Intersect(kFixedPointSafeBounds)) {
+    bounds_.SetEmpty();
+    return;
   }
   scan_bounds = Rect::MakeLTRB(
       std::floor(scan_bounds.Left()), std::floor(scan_bounds.Top()),
@@ -636,8 +645,8 @@ void SWRaster::RastePath(Path const& path, Matrix const& transform,
   // also needs to be modified.
   start_y = bounds_.Top();
   stop_y = scan_bounds.Bottom();
-  left_bound = static_cast<uint32_t>(scan_bounds.Left()) << 16;
-  right_bound = static_cast<uint32_t>(scan_bounds.Right()) << 16;
+  left_bound = SWIntToFixed(static_cast<int32_t>(scan_bounds.Left()));
+  right_bound = SWIntToFixed(static_cast<int32_t>(scan_bounds.Right()));
 
   WalkEdges(&head, &tail, path.GetFillType(), &coverage_buffer, start_y, stop_y,
             left_bound, right_bound);
