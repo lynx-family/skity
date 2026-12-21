@@ -388,11 +388,15 @@ if(${SKITY_CMAKE_TO_GN})
   # normal shape is folded into skity.gni instead of getting a gni of its own.
   # codec and io reach the core through those skity_* entry points, so without
   # this the GN build would have nothing that defines them.
-  if (TARGET skity-capi)
-    cmake_to_gni(skity MERGE skity-capi)
-  else()
-    cmake_to_gni(skity)
-  endif()
+  # The software accelerator also needs its kernels and Highway sources in
+  # skity.gni when enabled. GN consumers do not link the CMake target.
+  set(skity_gn_targets)
+  foreach(dep IN ITEMS skity-capi skity_sw_accel)
+    if(TARGET ${dep})
+      list(APPEND skity_gn_targets ${dep})
+    endif()
+  endforeach()
+  cmake_to_gni(skity MERGE ${skity_gn_targets})
 
   if (${SKITY_CODEC_MODULE})
     cmake_to_gni(skity-codec)
