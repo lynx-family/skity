@@ -14,6 +14,8 @@ GPUBufferGL::GPUBufferGL(const GPUBufferDescriptor& desc) : GPUBuffer(desc) {
 
   if (desc.usage & GPUBufferUsage::kIndexBuffer) {
     target_ = GL_ELEMENT_ARRAY_BUFFER;
+  } else if (desc.usage & GPUBufferUsage::kStorageBuffer) {
+    target_ = GL_SHADER_STORAGE_BUFFER;
   } else {
     target_ = GL_ARRAY_BUFFER;
   }
