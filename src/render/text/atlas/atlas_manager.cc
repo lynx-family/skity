@@ -296,9 +296,14 @@ AtlasGlyphResult Atlas::GetGlyphRegion(const Font& font,
     scaler_context_desc.scaler_flags |=
         ScalerContextDesc::kGenerateRawA8MaskFlag;
   }
+  // GenerateGlyphRegion removes the fill's interior from an adjusted stroke
+  // that it rasterizes without a distance field or a blur.
+  const bool adjusted_stroke = !load_sdf && !(blur_radius.x > 0.f) &&
+                               paint.GetStyle() == Paint::kStroke_Style &&
+                               paint.IsAdjustStroke();
   GlyphKey key(
       load_sdf ? PackedGlyphID(packed_glyph_id.GetGlyphID()) : packed_glyph_id,
-      scaler_context_desc, blur_radius);
+      scaler_context_desc, blur_radius, adjusted_stroke);
 
   const auto hit = glyph_cache_.find(key);
   if (hit != glyph_cache_.end()) {

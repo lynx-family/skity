@@ -643,6 +643,36 @@ TEST(AtlasManagerTest, SDFSameBucketUsesRequestScaleOnHit) {
   EXPECT_EQ(face->state->image_requests[0], 1u);
 }
 
+TEST(AtlasManagerTest, AdjustedStrokeKeepsItsOwnRegion) {
+  // An adjusted stroke has the fill's interior removed from the stroke mask,
+  // so it cannot share a region with the plain stroke of the same glyph.
+  TestGlyphSpec spec{20, 20};
+  spec.stroke_width = 24;
+  auto face =
+      std::make_shared<GlyphTestTypeface>(std::vector<TestGlyphSpec>{spec});
+  Atlas atlas(AtlasFormat::A8, nullptr, false);
+  const Font font(face, 20);
+  Paint stroke;
+  stroke.SetStyle(Paint::kStroke_Style);
+  stroke.SetStrokeWidth(2.f);
+  Paint adjusted = stroke;
+  adjusted.SetAdjustStroke(true);
+  const auto lookup = [&](const Paint& paint) {
+    return atlas.GetGlyphRegion(font, PackedGlyphID(0), paint, false, 1.f,
+                                Matrix{});
+  };
+  const auto plain_region = lookup(stroke);
+  const auto adjusted_region = lookup(adjusted);
+  ASSERT_TRUE(plain_region.IsReady());
+  ASSERT_TRUE(adjusted_region.IsReady());
+  EXPECT_NE(plain_region.region.loc, adjusted_region.region.loc);
+  EXPECT_EQ(atlas.GetStats().glyph_misses, 2u);
+  EXPECT_EQ(atlas.GetStats().glyph_hits, 0u);
+  EXPECT_EQ(lookup(adjusted).region.loc, adjusted_region.region.loc);
+  EXPECT_EQ(lookup(stroke).region.loc, plain_region.region.loc);
+  EXPECT_EQ(atlas.GetStats().glyph_hits, 2u);
+}
+
 TEST(AtlasManagerTest, FrameTTLExpiresAt60Or4) {
   for (bool burst : {false, true}) {
     SCOPED_TRACE(burst);
