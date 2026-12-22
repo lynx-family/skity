@@ -5,6 +5,8 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <functional>
+#include <initializer_list>
 #include <skity/text/text_blob.hpp>
 #include <vector>
 
@@ -107,6 +109,22 @@ TEST_F(PreparedTextCacheTest, DefaultBudgetIsLazyAndBounded) {
   EXPECT_EQ(cache->BytesUsed(), used);
 }
 
+TEST_F(PreparedTextCacheTest, ChargesOneGlyphArrayAndOnlyTouchedBuckets) {
+  Frame();
+  const auto index = cache->BytesUsed();
+  EXPECT_GT(index, 0u);
+  EXPECT_LT(index, 8u * 1024);
+  Frame();
+  const auto prepared = cache->BytesUsed();
+  EXPECT_GT(prepared, index);
+  // Two quads, two placements and one allocation allowance.
+  EXPECT_LE(prepared - index,
+            2 * (sizeof(GlyphRect) + sizeof(DirectGlyphPlacement)) + 32);
+  Frame(12.f);
+  EXPECT_EQ(cache->BytesUsed(), prepared);
+  EXPECT_EQ(Lookups(), 4u);
+}
+
 TEST_F(PreparedTextCacheTest, ReplaysAtExactPositionAndDensity) {
   for (float scale : {1.f, 1.25f, 1.5f, 2.f, 3.f}) {
     SCOPED_TRACE(scale);
@@ -123,14 +141,19 @@ TEST_F(PreparedTextCacheTest, ReplaysAtExactPositionAndDensity) {
     EXPECT_EQ(Lookups() - before, 4u);
     EXPECT_EQ(atlas->GetStats().upload_calls, uploads);
     EXPECT_EQ(gpu.device()->last_instance_counts(), std::vector<uint32_t>{2});
-    Frame(std::nextafter(8.f, 9.f));
-    EXPECT_EQ(Lookups() - before, 6u);
-    Frame(9.f, -.625f);
-    EXPECT_EQ(Lookups() - before, 8u);
+    // Once captured, the original and shifted placements can share a flush.
+    auto* canvas = surface->LockCanvas();
+    Draw(canvas, std::nextafter(8.f, 9.f));
+    Draw(canvas, 12.f);
+    Draw(canvas);
+    Draw(canvas, 9.f, -.625f);
+    Finish(canvas, *surface);
+    EXPECT_EQ(Lookups() - before, 4u);
+    EXPECT_EQ(gpu.device()->last_instance_counts(), std::vector<uint32_t>{8});
   }
 }
 
-TEST_F(PreparedTextCacheTest, OnlyUpgradesBetweenFlushesAndChecksOwner) {
+TEST_F(PreparedTextCacheTest, OnlyCapturesBetweenFlushesAndChecksOwner) {
   auto* canvas = surface->LockCanvas();
   Draw(canvas);
   const size_t index = cache->BytesUsed();
@@ -155,11 +178,74 @@ TEST_F(PreparedTextCacheTest, OnlyUpgradesBetweenFlushesAndChecksOwner) {
   EXPECT_EQ(Lookups(), count + 6);
 }
 
+TEST_F(PreparedTextCacheTest, GrowsBeforeEvictingLiveEntriesAfterIdleFrame) {
+  cache->SetBudget(4096);  // Force the five labels into one bucket.
+  std::vector<std::shared_ptr<TextBlob>> labels;
+  for (int i = 0; i < 5; ++i) {
+    labels.push_back(MakeBlob({0}));
+  }
+  auto frame = [&](std::initializer_list<int> order) {
+    const auto before = Lookups();
+    auto* canvas = surface->LockCanvas();
+    for (int i : order) {
+      canvas->DrawTextBlob(labels[i], 10.f * i, 40, paint);
+    }
+    Finish(canvas, *surface);
+    return Lookups() - before;
+  };
+
+  EXPECT_EQ(frame({0, 1, 2, 3}), 4u);
+  EXPECT_EQ(frame({0, 1, 2, 3}), 4u);
+  EXPECT_EQ(frame({0, 1, 2, 3}), 0u);
+  manager->ClearExtraRes();  // One frame without text.
+
+  // Only the new leading label should need admission and capture.
+  EXPECT_EQ(frame({4, 0, 1, 2, 3}), 1u);
+  EXPECT_EQ(frame({4, 0, 1, 2, 3}), 1u);
+  EXPECT_EQ(frame({4, 0, 1, 2, 3}), 0u);
+}
+
+TEST_F(PreparedTextCacheTest, OneTimeLabelsDoNotGrowAnActiveBucket) {
+  cache->SetBudget(4096);
+  Frame();
+  Frame();
+  const auto prepared = cache->BytesUsed();
+
+  // Keep every owner alive, but draw each new label just once.
+  std::vector<std::shared_ptr<TextBlob>> labels;
+  for (int i = 0; i < 32; ++i) {
+    auto* canvas = surface->LockCanvas();
+    Draw(canvas);
+    labels.push_back(MakeBlob({0}));
+    canvas->DrawTextBlob(labels.back(), 40, 40, paint);
+    Finish(canvas, *surface);
+    ASSERT_EQ(cache->BytesUsed(), prepared) << i;
+  }
+  EXPECT_EQ(Lookups(), 4u + labels.size());
+}
+
+TEST_F(PreparedTextCacheTest, ReleasesExpandedBucketAfterOwnersExpire) {
+  cache->SetBudget(4096);
+  std::vector<std::shared_ptr<TextBlob>> labels;
+  auto* canvas = surface->LockCanvas();
+  for (int i = 0; i < 5; ++i) {
+    labels.push_back(MakeBlob({0}));
+    canvas->DrawTextBlob(labels.back(), 10.f * i, 40, paint);
+  }
+  Finish(canvas, *surface);
+  const auto expanded = cache->BytesUsed();  // Registrations only.
+  labels.clear();
+  manager->ClearExtraRes();
+  EXPECT_LT(cache->BytesUsed(), expanded);
+  Frame();
+  EXPECT_LT(cache->BytesUsed(), expanded);
+}
+
 TEST_F(PreparedTextCacheTest, ReclaimsNewerExpiredEntryBeforeOlderLiveEntries) {
-  // A single eight-way bucket fills from the last empty slot down to way 0.
-  cache->SetBudget(3 * 1024);
+  // Fill every way of a single bucket.
+  cache->SetBudget(6 * 1024);
   std::vector<std::shared_ptr<TextBlob>> live;
-  for (int i = 0; i < 7; ++i) {
+  for (int i = 0; i < 15; ++i) {
     live.push_back(MakeBlob({0}));
   }
   auto draw_live = [&](Canvas* canvas) {
@@ -177,7 +263,7 @@ TEST_F(PreparedTextCacheTest, ReclaimsNewerExpiredEntryBeforeOlderLiveEntries) {
   }
   ASSERT_GT(cache->BytesUsed(), live_bytes);
 
-  // Refresh only way 0, then drop its owner after the frame-end sweep.
+  // Refresh only the last slot, then drop its owner after the sweep.
   Frame();
   blob = MakeBlob({1});
   auto* canvas = surface->LockCanvas();
@@ -192,7 +278,7 @@ TEST_F(PreparedTextCacheTest, ReclaimsNewerExpiredEntryBeforeOlderLiveEntries) {
 TEST_F(PreparedTextCacheTest, ReclaimsExpiredEntryBeforeEmptySlot) {
   cache->SetBudget(3 * 1024);
   auto* canvas = surface->LockCanvas();
-  // Leave a hole after the blob in scan order once the first owner expires.
+  // An early hole must not hide the later expired payload.
   auto first = MakeBlob({0});
   canvas->DrawTextBlob(first, 8, 40, paint);
   Draw(canvas);
@@ -485,8 +571,6 @@ TEST_F(PreparedTextCacheTest, PurgeDuringSubmissionCannotRepublishOldData) {
   } target(*manager);
 
   ArenaAllocator arena;
-  GlyphRunBuildContext build{*manager, arena, 1.f, Matrix{}};
-  GlyphDrawContext draw{arena, {}, {}, false};
   const auto& run = blob->GetTextRun().front();
   GlyphRunInput input{2,
                       run.GetGlyphInfo().data(),
@@ -494,19 +578,25 @@ TEST_F(PreparedTextCacheTest, PurgeDuringSubmissionCannotRepublishOldData) {
                       run.GetPosX().data(),
                       run.GetPosY().data(),
                       font};
-  for (bool hot : {false, true}) {
+  enum class Mode { kCapture, kReplay, kTranslatedReplay };
+  for (auto mode : {Mode::kCapture, Mode::kReplay, Mode::kTranslatedReplay}) {
     auto* canvas = surface->LockCanvas();
     canvas->DrawTextBlob(blob, 0, 0, paint);
     Finish(canvas, *surface);
-    if (hot) {
+    if (mode != Mode::kCapture) {
       canvas = surface->LockCanvas();
       canvas->DrawTextBlob(blob, 0, 0, paint);
       Finish(canvas, *surface);
     }
+    const auto matrix = mode == Mode::kTranslatedReplay
+                            ? Matrix::Translate(0.f, 10.f)
+                            : Matrix{};
+    GlyphRunBuildContext build{*manager, arena, 1.f, matrix};
+    GlyphDrawContext draw{arena, {}, matrix, false};
     PreparedTextCapture capture;
     bool recorded =
         cache->TryRecord(blob, 0, 0, paint, build, draw, target, capture);
-    ASSERT_EQ(recorded, hot);
+    ASSERT_EQ(recorded, mode != Mode::kCapture);
     if (!recorded) {
       ASSERT_EQ(capture.count, 2u);
       cache->BuildAndRecord(input, paint, build, draw, target, capture);
@@ -516,7 +606,244 @@ TEST_F(PreparedTextCacheTest, PurgeDuringSubmissionCannotRepublishOldData) {
     arena.Reset();
     EXPECT_EQ(atlas->TilePinCount(0), 0u);
   }
-  EXPECT_EQ(target.atlas_draws.size(), 2u);
+  EXPECT_EQ(target.atlas_draws.size(), 3u);
+}
+
+TEST_F(PreparedTextCacheTest, NestedReplayCannotOverwriteBorrowedQuads) {
+  cache->SetBudget(4096);  // A single bucket.
+  Frame();
+  Frame();
+  const auto before = cache->BytesUsed();
+  ArenaAllocator arena;
+  const auto matrix = Matrix::Translate(.375f, -.25f);
+  GlyphRunBuildContext build{*manager, arena, 1.f, matrix};
+  GlyphDrawContext draw{arena, {}, matrix, false};
+  class Target final : public RecordingGlyphDrawTarget {
+   public:
+    bool TryAppendDirect(const DirectGlyphDraw& incoming) override {
+      const auto original = incoming.quads;
+      nested();
+      EXPECT_EQ(original.size(), incoming.quads.size());
+      EXPECT_EQ(original.front().vertex_coord,
+                incoming.quads.front().vertex_coord);
+      return true;
+    }
+    std::function<void()> nested;
+  } target;
+  target.nested = [&] {
+    RecordingGlyphDrawTarget inner;
+    // Grow the bucket while the outer draw is using its quads.
+    std::vector<std::shared_ptr<TextBlob>> labels;
+    for (int i = 0; i < 4; ++i) {
+      labels.push_back(MakeBlob({0}));
+      PreparedTextCapture first;
+      EXPECT_FALSE(cache->TryRecord(labels.back(), 0, 0, paint, build, draw,
+                                    inner, first));
+    }
+    EXPECT_GT(cache->BytesUsed(), before);
+    PreparedTextCapture capture;
+    EXPECT_TRUE(
+        cache->TryRecord(blob, 16, 40, paint, build, draw, inner, capture));
+    EXPECT_EQ(inner.atlas_draws.size(), 1u);
+  };
+  PreparedTextCapture capture;
+  EXPECT_TRUE(
+      cache->TryRecord(blob, 12, 40, paint, build, draw, target, capture));
+  const auto grown = cache->BytesUsed();
+  EXPECT_TRUE(
+      cache->TryRecord(blob, 8, 40, paint, build, draw, target, capture));
+  EXPECT_EQ(Lookups(), 4u);
+  EXPECT_EQ(cache->BytesUsed(), grown);
+}
+
+TEST_F(PreparedTextCacheTest, RequantizesMovedVerticesLikeAColdDraw) {
+  for (bool subpixel : {false, true}) {
+    font.SetSubpixel(subpixel);
+    const float offset = subpixel ? .06249999f : .24999997f;
+    blob = std::make_shared<TextBlob>(
+        std::vector<TextRun>{TextRun(font, {0}, {offset}, {0.f})});
+    for (float scale : {1.f, 1.25f, 1.5f, 2.f, 3.f}) {
+      SCOPED_TRACE(::testing::Message() << scale << " / " << subpixel);
+      cache->Clear();
+      surface = Surface(scale);
+      Frame(1.f, 0.f);
+      Frame(0.f, 0.f);
+      ArenaAllocator arena;
+      const auto matrix = Matrix::Translate(0.f, -.25f);
+      GlyphRunBuildContext build{*manager, arena, scale, matrix};
+      GlyphDrawContext draw{arena, {}, matrix, false};
+      RecordingGlyphDrawTarget target;
+      PreparedTextCapture capture;
+      const bool hit = cache->TryRecord(blob, 64.5f, 40.f, paint, build, draw,
+                                        target, capture);
+      // At 2x, adding 64.5 before scaling changes the X rounding decision.
+      if (!subpixel) {
+        EXPECT_TRUE(hit);
+      } else if (scale == 2.f) {
+        EXPECT_FALSE(hit);
+      }
+      if (!hit) {
+        EXPECT_TRUE(target.atlas_draws.empty());
+        continue;
+      }
+      const GlyphID id = 0;
+      const float x = 64.5f + offset;
+      const float y = 40.f;
+      const GlyphRunInput input{1, &id, {0, 0, 0, 1}, &x, &y, font};
+      auto cold = GlyphRunBuilder::Build(input, paint, build);
+      ASSERT_EQ(cold.size(), 1u);
+      auto expected = RecordAtlasGlyphRun(*cold.front(), draw);
+      ASSERT_EQ(target.atlas_draws.size(), 1u);
+      EXPECT_EQ(target.atlas_draws.front().layer_bounds, expected.layer_bounds);
+    }
+  }
+}
+
+TEST_F(PreparedTextCacheTest, LastGlyphPhaseChangeRejectsTheWholeRun) {
+  surface = Surface(2.f);
+  // The first two glyphs keep their phase. Only the last crosses a tie.
+  blob = std::make_shared<TextBlob>(std::vector<TextRun>{
+      TextRun(font, {0, 1, 0}, {12.f, 6.f, .06249999f}, {0.f, 0.f, 0.f})});
+  Frame(1.f, 0.f);
+  Frame(0.f, 0.f);
+  const auto before = Lookups();
+  Frame(64.5f, 0.f);
+  EXPECT_EQ(Lookups(), before + 3);
+  EXPECT_EQ(gpu.device()->last_instance_counts(), std::vector<uint32_t>{3});
+}
+
+TEST_F(PreparedTextCacheTest, TranslationsKeepOriginalPlacementAndPins) {
+  Frame(1.f, 0.f);
+  Frame(0.f, 0.f);
+  const auto count = Lookups();
+  const auto charged = cache->BytesUsed();
+  auto other = Surface(1.f);
+  // The original batch must stay valid on another surface while the shifted
+  // draw is still pending.
+  auto* first = surface->LockCanvas();
+  Draw(first, 16.f, -1.f);
+  auto* second = other->LockCanvas();
+  Draw(second, 0.f, 0.f);
+  EXPECT_EQ(Lookups(), count);
+  EXPECT_EQ(atlas->TilePinCount(0), 2u);
+  Finish(second, *other);
+  Finish(first, *surface);
+  EXPECT_EQ(atlas->TilePinCount(0), 0u);
+  Frame(-1.f, 2.f);
+  EXPECT_EQ(Lookups(), count);
+  EXPECT_EQ(cache->BytesUsed(), charged);
+  // A new phase must fall back without emitting a partial draw.
+  Frame(8.25f, 0.f);
+  EXPECT_EQ(Lookups(), count + 2);
+  EXPECT_EQ(gpu.device()->last_instance_counts(), std::vector<uint32_t>{2});
+  atlas->PurgeIdleRes(0, true);
+  Frame(12.f, 0.f);
+  EXPECT_EQ(Lookups(), count + 4);
+  cache->SetBudget(0);
+  EXPECT_EQ(cache->BytesUsed(), 0u);
+}
+
+TEST_F(PreparedTextCacheTest, StartsScrollingAfterStaticFrames) {
+  cache->SetBudget(4096);
+  auto draw_frame = [&](float y) {
+    auto* canvas = surface->LockCanvas();
+    canvas->DrawTextBlob(blob, 10.f, y, paint);
+    Finish(canvas, *surface);
+  };
+  for (int frames : {2, 10}) {
+    SCOPED_TRACE(frames);
+    cache->Clear();
+    const auto before = Lookups();
+    draw_frame(100.f);
+    const auto index = cache->BytesUsed();
+    for (int i = 1; i < frames; ++i) {
+      draw_frame(100.f);
+    }
+    ASSERT_EQ(Lookups() - before, 4u);
+    const auto stationary = cache->BytesUsed();
+    ASSERT_GT(stationary, index);
+    for (float y : {90.f, 80.f, 70.25f, 100.f}) {
+      SCOPED_TRACE(y);
+      draw_frame(y);
+      EXPECT_TRUE(cache->Enabled());
+      EXPECT_EQ(Lookups() - before, 4u);
+      EXPECT_EQ(cache->BytesUsed(), stationary);
+      EXPECT_EQ(gpu.device()->last_instance_counts(), std::vector<uint32_t>{2});
+    }
+    // A full sweep must release the entire glyph array.
+    atlas->PurgeIdleRes(0, true);
+    manager->ClearExtraRes();
+    EXPECT_EQ(cache->BytesUsed(), index);
+  }
+}
+
+TEST_F(PreparedTextCacheTest, StrayPhaseChangeKeepsStaticEntry) {
+  Frame();
+  Frame();
+  const auto stationary = cache->BytesUsed();
+  Frame(8.25f);
+  EXPECT_EQ(Lookups(), 6u);
+  EXPECT_EQ(cache->BytesUsed(), stationary);
+  Frame();
+  EXPECT_EQ(Lookups(), 6u);
+  EXPECT_TRUE(cache->Enabled());
+
+  // Rejected moves must not keep refreshing a now unused static entry.
+  Frame(8.25f);
+  Frame(9.25f);
+  Frame(10.25f);
+  EXPECT_EQ(Lookups(), 10u);
+}
+
+TEST_F(PreparedTextCacheTest, RejectsIncompleteEntryWhenPlacementsDoNotFit) {
+  // A full run cannot fit in the remaining budget. Never cache a prefix.
+  constexpr size_t kGlyphs = 60;
+  cache->SetBudget(3 * 1024);
+  blob = MakeBlob(std::vector<GlyphID>(kGlyphs, 0));
+  Frame();
+  const auto index = cache->BytesUsed();
+  for (float x : {8.f, 9.f, 8.f}) {
+    Frame(x);
+    EXPECT_EQ(cache->BytesUsed(), index);
+    EXPECT_EQ(gpu.device()->last_instance_counts(),
+              std::vector<uint32_t>{kGlyphs});
+  }
+  EXPECT_EQ(Lookups(), 4 * kGlyphs);
+}
+
+TEST_F(PreparedTextCacheTest, MovingBatchesRespectPhaseBudgetAndSnap) {
+  for (bool snap : {true, false}) {
+    font.SetBaselineSnap(snap);
+    blob = MakeBlob({0, 1});
+    cache->Clear();
+    auto before = Lookups();
+    for (float y : {39.f, 40.f, 40.25f}) {
+      auto* canvas = surface->LockCanvas();
+      canvas->DrawTextBlob(blob, 10.f, y, paint);
+      Finish(canvas, *surface);
+    }
+    EXPECT_EQ(Lookups() - before, snap ? 4u : 6u);
+  }
+  cache->SetBudget(4096);
+  std::vector<std::shared_ptr<TextBlob>> blobs;
+  for (int i = 0; i < 40; ++i) {
+    blobs.push_back(MakeBlob(std::vector<GlyphID>(32, 0)));
+  }
+  for (int frame = 0; frame < 4; ++frame) {
+    auto* canvas = surface->LockCanvas();
+    for (const auto& item : blobs) {
+      canvas->DrawTextBlob(item, 20.f + frame, 40.f, paint);
+      EXPECT_LE(cache->BytesUsed(), 4096u);
+    }
+    Finish(canvas, *surface);
+    uint32_t total = 0;
+    for (auto n : gpu.device()->last_instance_counts()) {
+      total += n;
+    }
+    EXPECT_EQ(total, 1280u);
+  }
+  cache->SetBudget(0);
+  EXPECT_EQ(cache->BytesUsed(), 0u);
 }
 
 TEST_F(PreparedTextCacheTest, BoundedAdmissionCooldownAndIdlePurge) {
@@ -528,7 +855,8 @@ TEST_F(PreparedTextCacheTest, BoundedAdmissionCooldownAndIdlePurge) {
   EXPECT_EQ(cache->BytesUsed(), 0u);
   cache->SetBudget(4096);
   for (int i = 0; i < 4; ++i) {
-    Frame(10.f + i);
+    // Force a different X phase on each frame, even with translation reuse.
+    Frame(10.f + 1.25f * i);
   }
   EXPECT_FALSE(cache->Enabled());
   for (int i = 0; i < 24; ++i) {

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace skity {
 
@@ -15,9 +16,16 @@ class AtlasGlyphRun;
 class GlyphDrawTarget;
 class Paint;
 class TextBlob;
+struct GlyphRect;
 struct GlyphDrawContext;
 struct GlyphRunBuildContext;
 struct GlyphRunInput;
+
+// Logical bearings and the subpixel phases of one A8 atlas image.
+struct DirectGlyphPlacement {
+  float origin_x, origin_y;
+  uint8_t x_phase, y_phase;
+};
 
 // Valid for one synchronous Build/Record only. No run or arena escapes it.
 struct PreparedTextCapture {
@@ -27,6 +35,7 @@ struct PreparedTextCapture {
   uint64_t generation = 0;
   uint64_t tiles = 0;
   AtlasGlyphRun* run = nullptr;
+  DirectGlyphPlacement* placements = nullptr;
 };
 
 // Owned by the context's atlas manager, on the same thread as atlas mutation.
@@ -56,12 +65,13 @@ class PreparedTextCache {
   static constexpr size_t kMaxBytes = 256 * 1024;
 
   struct Slot;
-  struct Entry;
+  struct Bucket;
+  Slot* SelectSlot(Bucket& bucket);
   void ResetSlot(Slot& slot);
-  void Publish(const PreparedTextCapture& capture,
-               std::unique_ptr<Entry> entry);
+  Slot* FindSlot(const PreparedTextCapture& capture);
 
-  std::unique_ptr<Slot[]> slots_;
+  std::unique_ptr<Bucket[]> buckets_;
+  std::vector<GlyphRect> scratch_;
   size_t bucket_count_ = 0;
   size_t cursor_ = 0;
   size_t budget_ = kMaxBytes;
