@@ -1,6 +1,6 @@
-# Web Harness (wasm geometry smoke test)
+# Web Harness (wasm smoke tests)
 
-Renders a small set of geometry-only cases through the skity WebGPU backend
+Renders Canvas and GPU cases through the skity WebGPU backend
 compiled to WebAssembly, inside a headless Chromium (SwiftShader WebGPU), and
 compares the rendered pixels against checked-in baselines. This is the only
 CI coverage that actually *runs* the wasm artifact - `wasm_build_check` only
@@ -15,8 +15,8 @@ option, `skity-web` target, `--suite=web-harness` in `tools/test-runner.py`).
 
 ```
 harness/web/
-  cases.cc/.hpp     geometry case table (draw logic extracted from test/golden
-                    cases; no text, no image files, no codec)
+  cases.cc/.hpp     case table and Canvas drawing callbacks
+  storage_buffer.cc direct GPU draw with two views of a shared storage buffer
   main.cc           wasm entry; exports the smoke_* C API
   runner.html/.js   browser driver: preinitializes the WebGPU device, renders
                     every case offscreen, reads pixels back, hands them to
@@ -62,9 +62,10 @@ baselines (the comparison tolerances absorb small drift).
 
 ## Adding a case
 
-1. Add an entry to the `kGeometryCases` table in `cases.cc` - copy the draw
-   logic between `BeginRecording`/`FinishRecording` of the source golden case
-   and keep the golden case name for traceability.
+1. Add an entry to the `kGeometryCases` table in `cases.cc`. For Canvas cases,
+   copy the draw logic between `BeginRecording` and `FinishRecording` of the
+   source golden case and keep its name for traceability. For GPU cases, set
+   `render` to `nullptr` and use `render_gpu` to draw into the supplied texture.
 2. Rebuild and generate the baseline with `SKITY_UPDATE_MISSING_GOLDEN=1`,
    review the PNG, commit it.
 

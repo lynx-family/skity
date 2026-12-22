@@ -478,6 +478,7 @@ const GeometryCase kGeometryCases[] = {
      &DrawColorSpaceP3StopsIntoSRGBTarget},
     {"ColorSpaceP3TargetBlendFilter", 64, 64,
      &DrawColorSpaceP3TargetBlendFilter, ColorSpace::DisplayP3()},
+    {"StorageBuffer", 2, 1, nullptr, nullptr, &DrawStorageBuffer},
 };
 
 }  // namespace

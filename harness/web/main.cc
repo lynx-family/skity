@@ -2,12 +2,12 @@
 // Licensed under the Apache License Version 2.0 that can be found in the
 // LICENSE file in the root directory of this source tree.
 
-// Web harness entry for the wasm geometry smoke tests.
+// Web harness entry for the wasm smoke tests.
 //
 // The harness is compiled with emcc and loaded by harness/web/runner.html.
 // The browser side creates the WebGPU device
 // (Module.preinitializedWebGPUDevice) and drives the flow; the exported C
-// interface below renders each geometry case into an offscreen WGPUTexture and
+// interface below renders each case into an offscreen WGPUTexture and
 // copies the pixels back into a MapRead buffer. Pixels are handed to JS through
 // the wasm heap, so the only values crossing the JS/wasm boundary are integers
 // and raw memory.
@@ -76,6 +76,35 @@ void ReleaseCaseResources() {
   delete[] g_pixels;
   g_pixels = nullptr;
   g_pixels_size = 0;
+}
+
+const char* RenderCase(const GeometryCase& test_case) {
+  if (test_case.render_gpu) {
+    return test_case.render_gpu(g_context, g_texture);
+  }
+
+  skity::GPUSurfaceDescriptorWEB surface_desc = {};
+  surface_desc.backend = skity::GPUBackendType::kWebGPU;
+  surface_desc.width = test_case.width;
+  surface_desc.height = test_case.height;
+  // The golden env defaults to sample_count 4, but the WebGPU surface is a
+  // single-sample resolve-less target; the smoke baselines are captured with
+  // sample_count 1.
+  surface_desc.sample_count = 1;
+  // Color-space cases render into a surface tagged with the case's target
+  // space; the default (null, undeclared) keeps the sRGB behavior.
+  surface_desc.render_options.color_space = test_case.target_space;
+  surface_desc.texture = g_texture;
+  g_surface = g_context->CreateSurface(&surface_desc);
+  if (g_surface == nullptr) {
+    return "GPUContext::CreateSurface failed";
+  }
+
+  skity::Canvas* canvas = g_surface->LockCanvas();
+  test_case.render(canvas);
+  canvas->Flush();
+  g_surface->Flush();
+  return nullptr;
 }
 
 void OnReadbackMapped(WGPUMapAsyncStatus status, WGPUStringView message,
@@ -205,29 +234,11 @@ int32_t smoke_render_case(uint32_t index) {
     return -1;
   }
 
-  skity::GPUSurfaceDescriptorWEB surface_desc = {};
-  surface_desc.backend = skity::GPUBackendType::kWebGPU;
-  surface_desc.width = test_case.width;
-  surface_desc.height = test_case.height;
-  // The golden env defaults to sample_count 4, but the WebGPU surface is a
-  // single-sample resolve-less target; the smoke baselines are captured with
-  // sample_count 1.
-  surface_desc.sample_count = 1;
-  // Color-space cases render into a surface tagged with the case's target
-  // space; the default (null, undeclared) keeps the sRGB behavior.
-  surface_desc.render_options.color_space = test_case.target_space;
-  surface_desc.texture = g_texture;
-  g_surface = g_context->CreateSurface(&surface_desc);
-  if (g_surface == nullptr) {
-    SetError("GPUContext::CreateSurface failed");
+  if (const char* error = RenderCase(test_case)) {
+    SetError(error);
     ReleaseCaseResources();
     return -1;
   }
-
-  skity::Canvas* canvas = g_surface->LockCanvas();
-  test_case.render(canvas);
-  canvas->Flush();
-  g_surface->Flush();
 
   const uint32_t bytes_per_row =
       (test_case.width * 4u + 255u) & ~255u;  // WebGPU requires 256 alignment
