@@ -89,6 +89,7 @@ add_executable(skity_unit_test
     graphic/bitmap_sampler_test.cc
     graphic/color_space_decode_review_test.cc
     graphic/bitmap_test.cc
+    graphic/blend_mode_test.cc
     graphic/color_space_test.cc
     graphic/color_test.cc
     graphic/color_transform_test.cc
