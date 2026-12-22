@@ -1041,19 +1041,38 @@ void DrawTextScene(skity::Canvas* canvas) {
   paint.SetAlphaF(0.5f);
   canvas->DrawTextBlob(blob.get(), 4.f, 56.f, paint);
   paint.SetAlphaF(1.f);
+
+  // Under a run-encoded path clip: the glyph coverage composes with the
+  // staged clip row per pixel, so the curve edge cuts through the glyphs.
+  skity::Path clip_path;
+  clip_path.MoveTo(0.f, 104.f);
+  clip_path.QuadTo(64.f, 72.f, 128.f, 104.f);
+  clip_path.Close();
+  canvas->Save();
+  canvas->ClipPath(clip_path, skity::Canvas::ClipOp::kIntersect);
+  canvas->DrawTextBlob(blob.get(), 4.f, 100.f, paint);
+  canvas->Restore();
+
+  // Under a difference clip: a hole straight through the glyph rows.
+  skity::Path hole;
+  hole.AddRect(skity::Rect::MakeXYWH(60.f, 104.f, 24.f, 24.f));
+  canvas->Save();
+  canvas->ClipPath(hole, skity::Canvas::ClipOp::kDifference);
+  canvas->DrawTextBlob(blob.get(), 4.f, 124.f, paint);
+  canvas->Restore();
 }
 
 // Canvas-level A/B: the same text scene with the SIMD mask blend on and off
 // must be pixel-identical (both arms take the glyph atlas; only the blend
-// kernel differs). The glyph atlas is process-wide, so both arms share the
-// cached masks.
+// kernel differs, also for the rows composed with a staged clip). The glyph
+// atlas is process-wide, so both arms share the cached masks.
 TEST(SWAccel, TextCanvasAccelMatchesLegacy) {
   auto typeface = skity::Typeface::GetDefaultTypeface();
   if (typeface == nullptr) {
     GTEST_SKIP() << "no default typeface on this host";
   }
   constexpr int32_t kW = 128;
-  constexpr int32_t kH = 72;
+  constexpr int32_t kH = 128;
 
   skity::sw_accel::SetEnabled(false);
   skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
