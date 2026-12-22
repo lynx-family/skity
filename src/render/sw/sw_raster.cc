@@ -9,6 +9,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <skity/geometry/stroke.hpp>
 
 #include "src/logging.hpp"
@@ -413,6 +414,64 @@ static void blit_trapezoid_row(CoverageRowBuffer* buffer, int y, SWFixed ul,
   }
 }
 
+// The x of the line from x0 at the top of a step of height h to x1 at its
+// bottom, at the distance t below the top (0 <= t <= h).
+static SWFixed interpolate_x(SWFixed x0, SWFixed x1, SWFixed t, SWFixed h) {
+  return x0 + static_cast<SWFixed>((static_cast<int64_t>(x1) - x0) * t / h);
+}
+
+// Blits the part of one step of the span between the left edge (ul at y, ll
+// at next_y) and the right edge (ur, lr) that lies within
+// [left_clip, right_clip]. The edges are not clipped to these bounds, so one
+// can cross a bound within the step. Clamping only the ends of such an edge
+// loses the whole step when the right edge enters from the left (or the left
+// edge from the right), and overstates it when an edge leaves. So the step is
+// cut where an edge crosses a bound, and each piece, inside which every edge
+// stays on one side of each bound, is blitted with its own height.
+static void blit_clipped_trapezoid_row(CoverageRowBuffer* buffer, SWFixed y,
+                                       SWFixed next_y, SWFixed ul, SWFixed ur,
+                                       SWFixed ll, SWFixed lr, SWFixed lDY,
+                                       SWFixed rDY, SWFixed left_clip,
+                                       SWFixed right_clip, Alpha fullAlpha) {
+  SWFixed h = next_y - y;
+  SWFixed cuts[6] = {0};
+  int count = 1;
+  auto add_cut = [&](SWFixed x0, SWFixed x1, SWFixed bound) {
+    if ((x0 < bound && bound < x1) || (x1 < bound && bound < x0)) {
+      cuts[count++] = static_cast<SWFixed>((static_cast<int64_t>(bound) - x0) *
+                                           h / (static_cast<int64_t>(x1) - x0));
+    }
+  };
+  add_cut(ul, ll, left_clip);
+  add_cut(ul, ll, right_clip);
+  add_cut(ur, lr, left_clip);
+  add_cut(ur, lr, right_clip);
+
+  if (count == 1) {
+    blit_trapezoid_row(buffer, y >> 16, std::max(ul, left_clip),
+                       std::min(ur, right_clip), std::max(ll, left_clip),
+                       std::min(lr, right_clip), lDY, rDY, fullAlpha);
+    return;
+  }
+
+  cuts[count++] = h;
+  std::sort(cuts, cuts + count);
+  auto clip_x = [&](SWFixed x0, SWFixed x1, SWFixed t) {
+    return std::clamp(interpolate_x(x0, x1, t, h), left_clip, right_clip);
+  };
+  for (int i = 0; i + 1 < count; ++i) {
+    SWFixed top = cuts[i];
+    SWFixed bottom = cuts[i + 1];
+    Alpha piece_alpha = fixed_to_alpha(bottom - top);
+    if (piece_alpha == 0) {
+      continue;
+    }
+    blit_trapezoid_row(buffer, y >> 16, clip_x(ul, ll, top),
+                       clip_x(ur, lr, top), clip_x(ul, ll, bottom),
+                       clip_x(ur, lr, bottom), lDY, rDY, piece_alpha);
+  }
+}
+
 void WalkEdges(SWEdge* prev_head, SWEdge* next_tail,
                Path::PathFillType fill_type, CoverageRowBuffer* buffer,
                int start_y, int stop_y, SWFixed left_clip, SWFixed right_clip) {
@@ -441,7 +500,7 @@ void WalkEdges(SWEdge* prev_head, SWEdge* next_tail,
     SWFixed next_y = std::min(next_next_y, SWFixedCeilToFixed(y + 1));
     SWEdge* curr_edge = prev_head->next;
     SWEdge* left_edge = prev_head;
-    SWFixed left = left_clip;
+    SWFixed left = left_clip;  // The left edge's x at y, not clamped.
     SWFixed left_dy = 0;
     next_next_y = SW_MaxS32;
     // The y_shift here is used to calculate the x value during GoY(). If
@@ -468,18 +527,16 @@ void WalkEdges(SWEdge* prev_head, SWEdge* next_tail,
       bool is_right = !in_interval && prev_in_interval;
 
       if (is_left) {
-        left = std::max(curr_edge->x, left_clip);
+        left = curr_edge->x;
         left_dy = curr_edge->dy;
         left_edge = curr_edge;
         curr_edge->GoY(next_y, y_shift);
       } else if (is_right) {
-        SWFixed right = std::min(right_clip, curr_edge->x);
+        SWFixed right = curr_edge->x;
         curr_edge->GoY(next_y, y_shift);
-        SWFixed next_left = std::max(left_clip, left_edge->x);
-        SWFixed next_right = std::min(right_clip, curr_edge->x);
-        SWFixed right_dy = curr_edge->dy;
-        blit_trapezoid_row(buffer, y >> 16, left, right, next_left, next_right,
-                           left_dy, right_dy, full_alpha);
+        blit_clipped_trapezoid_row(buffer, y, next_y, left, right, left_edge->x,
+                                   curr_edge->x, left_dy, curr_edge->dy,
+                                   left_clip, right_clip, full_alpha);
       } else {
         curr_edge->GoY(next_y, y_shift);
       }
@@ -520,9 +577,9 @@ void WalkEdges(SWEdge* prev_head, SWEdge* next_tail,
 
     // was our right-edge culled away?
     if (in_interval) {
-      blit_trapezoid_row(buffer, y >> 16, left, right_clip,
-                         std::max(left_clip, left_edge->x), right_clip, left_dy,
-                         0, full_alpha);
+      blit_clipped_trapezoid_row(buffer, y, next_y, left, right_clip,
+                                 left_edge->x, right_clip, left_dy, 0,
+                                 left_clip, right_clip, full_alpha);
     }
 
     y = next_y;
