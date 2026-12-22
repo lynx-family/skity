@@ -2462,10 +2462,11 @@ TEST(ShaderWriter, TextGeometryEffectsProduceDistinctValidShaders) {
       EXPECT_NE(fs.find("color *= text_paint_alpha"), std::string::npos);
     }
 
-    EXPECT_NE(fs.find("textureSampleLevel(uTextAtlas0, uTextSampler, "
-                      "texture_uv, 0.0)"),
-              std::string::npos);
-    EXPECT_EQ(fs.find("textureSample(uTextAtlas"), std::string::npos);
+    // Atlas texels are read by integer coordinate, from the selected atlas
+    // only, so the text group binds no sampler.
+    EXPECT_NE(fs.find("textureLoad(uTextAtlas0,"), std::string::npos);
+    EXPECT_EQ(fs.find("textureSample"), std::string::npos);
+    EXPECT_EQ(fs.find("uTextSampler"), std::string::npos);
 
     auto fs_program = wgx::Program::Parse(fs);
     ASSERT_NE(fs_program, nullptr);
@@ -2479,19 +2480,23 @@ TEST(ShaderWriter, TextGeometryEffectsProduceDistinctValidShaders) {
     ASSERT_FALSE(vs_program->GetDiagnosis().has_value());
     auto fs_msl = fs_program->WriteToMsl("fs_main", wgx::MslOptions{});
     EXPECT_TRUE(fs_msl.success);
-    EXPECT_NE(fs_msl.content.find("metal::level("), std::string::npos);
+    EXPECT_NE(fs_msl.content.find(".read("), std::string::npos);
     EXPECT_TRUE(vs_program->WriteToMsl("vs_main", wgx::MslOptions{}).success);
     auto fs_glsl = fs_program->WriteToGlsl("fs_main", wgx::GlslOptions{});
     EXPECT_TRUE(fs_glsl.success);
-    EXPECT_NE(fs_glsl.content.find("textureLod("), std::string::npos);
+    EXPECT_NE(fs_glsl.content.find("texelFetch("), std::string::npos);
     auto text_group = std::find_if(
         fs_glsl.bind_groups.begin(), fs_glsl.bind_groups.end(),
         [](const wgx::BindGroup& group) { return group.group == 3; });
     ASSERT_NE(text_group, fs_glsl.bind_groups.end());
-    auto* text_sampler = text_group->GetEntry(0);
-    ASSERT_NE(text_sampler, nullptr);
-    ASSERT_TRUE(text_sampler->units.has_value());
-    EXPECT_EQ(text_sampler->units->size(), 4u);
+    auto* text_filter = text_group->GetEntry(0);
+    ASSERT_NE(text_filter, nullptr);
+    EXPECT_EQ(text_filter->type, wgx::BindingType::kUniformBuffer);
+    for (uint32_t binding = 1; binding <= 4; ++binding) {
+      auto* text_atlas = text_group->GetEntry(binding);
+      ASSERT_NE(text_atlas, nullptr) << "atlas binding " << binding;
+      EXPECT_EQ(text_atlas->type, wgx::BindingType::kTexture);
+    }
     EXPECT_TRUE(vs_program->WriteToGlsl("vs_main", wgx::GlslOptions{}).success);
     EXPECT_TRUE(
         fs_program->WriteToSpirv("fs_main", wgx::SpirvOptions{}).success);
