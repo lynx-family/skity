@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <skity/effect/color_filter.hpp>
 #include <skity/effect/image_filter.hpp>
@@ -22,6 +23,7 @@
 #include "src/graphic/color_priv.hpp"
 #include "src/graphic/path_priv.hpp"
 #include "src/render/sw/sw_edge.hpp"
+#include "src/render/sw/sw_raster.hpp"
 #include "src/render/sw/sw_render_target.hpp"
 #include "test/ut/text/emoji_test_glyph.hpp"
 
@@ -323,6 +325,76 @@ TEST(SWCanvas, PathEdgesCloseEachContourAndSkipEmptyEdges) {
     EXPECT_EQ(edges[4]->winding, -1);
     EXPECT_EQ(edges[5]->winding, 1);
     EXPECT_EQ(edges[6]->winding, -1);
+  }
+}
+
+TEST(SWCanvas, QuadWithSaturatedSlopesAddsNoEmptyEdge) {
+  // The top edge rises 1/4 px over 16000 px. The slope of every segment of
+  // the quad saturates, so the edge is walked only as its last segment.
+  skity::Path path;
+  path.MoveTo(-8000, 10)
+      .QuadTo(0, 10.1f, 8000, 10.25f)
+      .LineTo(8000, 20)
+      .LineTo(-8000, 20)
+      .Close();
+  const auto bounds = skity::Rect::MakeWH(96.f, 32.f);
+
+  skity::SWEdgeBuilder builder;
+  builder.BuildEdges(path, bounds);
+  for (const auto& edge : builder.GetEdges()) {
+    EXPECT_LT(edge->upper_y, edge->lower_y);
+  }
+
+  // The walk must not meet an edge without height, and the rows below the
+  // quad are covered. Row 10 holds the quad and is not checked.
+  skity::SWRaster raster;
+  raster.RastePath(path, skity::Matrix{}, bounds);
+  std::array<int32_t, 32> rows{};
+  for (const auto& span : raster.CurrentSpans()) {
+    ASSERT_GE(span.y, 0);
+    ASSERT_LT(span.y, 32);
+    rows[span.y] += span.len * span.cover;
+  }
+  for (int y = 0; y < 32; ++y) {
+    if (y != 10) {
+      EXPECT_EQ(rows[y], y > 10 && y < 20 ? 96 * 255 : 0) << "row " << y;
+    }
+  }
+}
+
+TEST(SWCanvas, QuadWithSaturatedSlopesKeepsItsWinding) {
+  // The top edge rises 1/4 px over 8192 px and ends inside the clip at
+  // x = 32, so the slope of its last segment saturates. The rect does not
+  // reach row 10; it only widens the scan bounds to the right of the quad.
+  for (auto fill_type : {skity::Path::PathFillType::kWinding,
+                         skity::Path::PathFillType::kEvenOdd}) {
+    skity::Path path;
+    path.SetFillType(fill_type);
+    path.MoveTo(-8160, 10)
+        .QuadTo(-4064, 10.1f, 32, 10.25f)
+        .LineTo(32, 20)
+        .LineTo(-8160, 20)
+        .Close();
+    path.AddRect(skity::Rect::MakeLTRB(80, 14, 96, 18));
+
+    skity::SWRaster raster;
+    raster.RastePath(path, skity::Matrix{}, skity::Rect::MakeWH(96.f, 32.f));
+    int32_t inside = 0;
+    int32_t outside = 0;
+    for (const auto& span : raster.CurrentSpans()) {
+      if (span.y != 10) {
+        continue;
+      }
+      const int32_t end = span.x + span.len;
+      const int32_t split = std::clamp(32, span.x, end);
+      inside += (split - span.x) * span.cover;
+      outside += (end - split) * span.cover;
+    }
+    // Left of x = 32 row 10 is covered below the quad; right of it the row
+    // lies outside the contour.
+    EXPECT_EQ(outside, 0) << "fill type " << static_cast<int>(fill_type)
+                          << ", inside " << inside;
+    EXPECT_GT(inside, 0) << "fill type " << static_cast<int>(fill_type);
   }
 }
 
