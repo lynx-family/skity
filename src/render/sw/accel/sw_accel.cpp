@@ -279,7 +279,10 @@ uint32_t ReferenceImageColor(const ImageParams& p, int32_t x, int32_t y) {
     const uint32_t word =
         texel(static_cast<int32_t>(ix), static_cast<int32_t>(iy));
     for (int c = 0; c < 4; c++) {
-      ch[c] = static_cast<float>((word >> (c * 8)) & 0xff) / 255.f;
+      // Bytes, not normalized floats: the scalar nearest sampler returns the
+      // texel bytes directly (no float round-trip), and the trailing
+      // unpremul fold below consumes byte values.
+      ch[c] = static_cast<float>((word >> (c * 8)) & 0xff);
     }
   } else {
     const float tx = uu * p.tex_width;
@@ -350,21 +353,30 @@ uint32_t ReferenceImageColor(const ImageParams& p, int32_t x, int32_t y) {
   return out[0] | (out[1] << 8) | (out[2] << 16) | (out[3] << 24);
 }
 
-// Coverage fold + real PorterDuffBlend over memory words, mirroring the
-// legacy BrushH -> BlendPixelH boundary.
+// The image kernels' chain over memory words: the paint alpha folds into the
+// sampled color (MulDiv255Round), the blend runs at full coverage, and the
+// raw span cover interpolates the result with the destination (write-side,
+// like BlendPixelH).
 uint32_t ReferenceImageBlend(BlendMode mode, uint32_t src_mem, uint32_t dst_mem,
-                             uint8_t alpha) {
+                             uint8_t global_alpha, uint8_t cover) {
   const uint32_t src_pm = PMColorSwapRB(src_mem);
-  const uint32_t src = alpha == 255 ? src_pm : AlphaMulQ(src_pm, alpha);
-  return PMColorSwapRB(PorterDuffBlend(src, PMColorSwapRB(dst_mem), mode));
+  const uint32_t dst_pm = PMColorSwapRB(dst_mem);
+  const uint32_t src =
+      global_alpha == 255
+          ? src_pm
+          : PMColorMul(src_pm, ColorSetARGB(global_alpha, global_alpha,
+                                            global_alpha, global_alpha));
+  return PMColorSwapRB(
+      ApplyCoverage(PorterDuffBlend(src, dst_pm, mode), dst_pm, cover));
 }
 
-void ValidateImages() {
+bool ValidateImages() {
   // Image kernels against the scalar legacy chain: premul and unpremul
   // textures, both filters, every tile-mode pair, both supported blend modes
-  // and two coverage levels. The probe rows sweep across and past the
-  // texture on both axes (negative uv, wrap seams, right/bottom edges) so
-  // every tap branch runs; the bit-exact fuse must not trip on rounding.
+  // and two paint alpha / span coverage levels. The probe rows sweep across
+  // and past the texture on both axes (negative uv, wrap seams, right/bottom
+  // edges) so every tap branch runs; the bit-exact fuse must not trip on
+  // rounding.
   constexpr int32_t kTexW = 7;
   constexpr int32_t kTexH = 5;
   constexpr size_t kRowBytes = static_cast<size_t>(kTexW) * 4;
@@ -410,6 +422,10 @@ void ValidateImages() {
         p.src_premul = alpha_type == 1;
         for (BlendMode mode : {BlendMode::kSrc, BlendMode::kSrcOver}) {
           for (uint32_t alpha : {255u, 128u}) {
+            // One value drives both the paint alpha and the span cover.
+            ImageParams q = p;
+            q.global_alpha = static_cast<uint8_t>(alpha);
+            const uint8_t cover = static_cast<uint8_t>(alpha);
             for (int32_t y : {0, 3, 17}) {
               constexpr int32_t kCount = 37;
               uint32_t dst[kCount];
@@ -418,14 +434,14 @@ void ValidateImages() {
                 dst[i] = ColorToPMColor(
                     static_cast<uint32_t>(i * 2654435761u + 0x40404040u));
                 expect[i] =
-                    ReferenceImageBlend(mode, ReferenceImageColor(p, i, y),
-                                        dst[i], static_cast<uint8_t>(alpha));
+                    ReferenceImageBlend(mode, ReferenceImageColor(q, i, y),
+                                        dst[i], q.global_alpha, cover);
               }
-              ImageKernelFn kernel = SelectImageKernel(p, mode);
-              kernel(reinterpret_cast<uint8_t*>(dst), &p, 0, y, kCount, alpha);
+              ImageKernelFn kernel = SelectImageKernel(q, mode);
+              kernel(reinterpret_cast<uint8_t*>(dst), &q, 0, y, kCount, cover);
               for (int32_t i = 0; i < kCount; i++) {
                 if (dst[i] != expect[i]) {
-                  return;
+                  return false;
                 }
               }
             }
@@ -434,6 +450,7 @@ void ValidateImages() {
       }
     }
   }
+  return true;
 }
 
 using MaskKernelFn = void (*)(uint8_t*, const uint8_t*, size_t, uint32_t);
@@ -458,7 +475,7 @@ uint32_t ReferenceMaskBlend(BlendMode mode, uint32_t src_pm, uint8_t coverage,
       ApplyCoverage(PorterDuffBlend(src_pm, dst_pm, mode), dst_pm, coverage));
 }
 
-void ValidateMasks() {
+bool ValidateMasks() {
   // Mask kernels against the scalar chain: both supported modes, a
   // translucent and an opaque source, and rows with every coverage edge
   // (0, 1, 64, 128, 200, 254, 255) longer than any vector plus a tail.
@@ -480,17 +497,18 @@ void ValidateMasks() {
       kernel(reinterpret_cast<uint8_t*>(dst), mask, 71, src_pm);
       for (size_t i = 0; i < 71; i++) {
         if (dst[i] != expect[i]) {
-          return;
+          return false;
         }
       }
     }
   }
+  return true;
 }
 
 std::once_flag g_validate_once;
 bool g_available = false;
 
-void ValidateGradients();
+bool ValidateGradients();
 
 void ValidateOnce() {
   // Same deterministic pattern shape as the unit tests: rows longer than a
@@ -545,13 +563,16 @@ void ValidateOnce() {
       }
     }
   }
-  ValidateGradients();
-  ValidateImages();
-  ValidateMasks();
+  // Every stage must pass before the accelerator is marked available: a
+  // stage's `return false` keeps g_available false, so the renderer falls
+  // back to the scalar path for the whole process.
+  if (!ValidateGradients() || !ValidateImages() || !ValidateMasks()) {
+    return;
+  }
   g_available = true;
 }
 
-void ValidateGradients() {
+bool ValidateGradients() {
   // Gradient kernels against the scalar legacy chain through the LUT: every
   // tile mode, an offsets fixture and a uniform fixture; the row sweeps t
   // across and past [0, 1] so all remap branches run. The SrcOver variant
@@ -586,7 +607,7 @@ void ValidateGradients() {
     lin.colors = colors4;
     uint32_t lin_lut[512];
     if (!BuildGradientLUT(lin, lin_lut)) {
-      return;
+      return false;
     }
     lin.lut = lin_lut;
     lin.lut_entries = 512;
@@ -607,7 +628,7 @@ void ValidateGradients() {
     rad.colors = colors3;
     uint32_t rad_lut[512];
     if (!BuildGradientLUT(rad, rad_lut)) {
-      return;
+      return false;
     }
     rad.lut = rad_lut;
     rad.lut_entries = 512;
@@ -649,7 +670,7 @@ void ValidateGradients() {
               const int32_t d = static_cast<int32_t>((out[i] >> shift) & 0xff) -
                                 static_cast<int32_t>((expect >> shift) & 0xff);
               if ((d < 0 ? -d : d) > 4) {
-                return;
+                return false;
               }
             }
           }
@@ -657,6 +678,7 @@ void ValidateGradients() {
       }
     }
   }
+  return true;
 }
 
 }  // namespace
