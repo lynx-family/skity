@@ -4,7 +4,9 @@
 
 #include "src/gpu/gl/gpu_device_gl.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <limits>
 #include <string>
 
 #include "src/gpu/gl/gl_interface.hpp"
@@ -70,6 +72,7 @@ GPUDeviceGL::GPUDeviceGL() {
   auto gpu_caps = std::make_unique<GPUCaps>();
   auto* gl_interface = GLInterface::GlobalInterface();
   InitGLVersion();
+  InitStorageBufferCaps(*gpu_caps);
   gpu_caps->supports_framebuffer_fetch =
       gl_interface->ext_shader_framebuffer_fetch;
   gpu_caps->supports_native_advanced_blend =
@@ -322,6 +325,37 @@ void GPUDeviceGL::InitGLVersion() {
                                         "OpenGL ES") != nullptr) {
     is_gles_ = true;
   }
+}
+
+void GPUDeviceGL::InitStorageBufferCaps(GPUCaps& caps) {
+  auto* gl = GLInterface::GlobalInterface();
+  const int version = gl_version_major_ * 10 + gl_version_minor_;
+  // Shader storage buffers are core in GLES 3.1 and desktop GL 4.3.
+  const int min_version = is_gles_ ? 31 : 43;
+  if (version < min_version || !gl->fGetInteger64v || !gl->fBindBufferRange) {
+    return;
+  }
+
+  GLint vertex_blocks = 0, fragment_blocks = 0, alignment = 0;
+  GLint64 block_size = 0;
+  GL_CALL(GetIntegerv, GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS, &vertex_blocks);
+  GL_CALL(GetIntegerv, GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS, &fragment_blocks);
+  GL_CALL(GetIntegerv, GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &alignment);
+  GL_CALL(GetInteger64v, GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &block_size);
+  if (alignment <= 0 || block_size <= 0 ||
+      (vertex_blocks <= 0 && fragment_blocks <= 0)) {
+    return;
+  }
+
+  // GL limits the size of one block independently of the buffer allocation.
+  // BufferData takes a signed GLsizeiptr, while Skity uses 32-bit views.
+  caps.max_buffer_size = static_cast<uint32_t>(
+      std::min<GLint64>(std::numeric_limits<GLsizeiptr>::max(), UINT32_MAX));
+  caps.max_storage_buffer_binding_size = static_cast<uint32_t>(
+      std::min<GLint64>(block_size, caps.max_buffer_size));
+  caps.min_storage_buffer_offset_alignment = alignment;
+  caps.supports_vertex_storage_buffer = vertex_blocks > 0;
+  caps.supports_fragment_storage_buffer = fragment_blocks > 0;
 }
 
 }  // namespace skity

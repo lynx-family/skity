@@ -113,6 +113,7 @@ void GLInterface::InitGlobalInterface(void* proc_loader) {
   GET_PROC(GetAttribLocation);
   GET_PROC(GetError);
   GET_PROC(GetIntegerv);
+  GET_PROC(GetInteger64v);
   GET_PROC(GetProgramInfoLog);
   GET_PROC(GetProgramiv);
   GET_PROC(GetShaderInfoLog);

@@ -108,6 +108,7 @@ struct GLInterface {
   PFNGLGETATTRIBLOCATIONPROC fGetAttribLocation = nullptr;
   PFNGLGETERRORPROC fGetError = nullptr;
   PFNGLGETINTEGERVPROC fGetIntegerv = nullptr;
+  PFNGLGETINTEGER64VPROC fGetInteger64v = nullptr;
   PFNGLGETPROGRAMINFOLOGPROC fGetProgramInfoLog = nullptr;
   PFNGLGETPROGRAMIVPROC fGetProgramiv = nullptr;
   PFNGLGETSHADERINFOLOGPROC fGetShaderInfoLog = nullptr;

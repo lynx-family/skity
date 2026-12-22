@@ -61,6 +61,7 @@ class GPUDeviceGL : public GPUDevice {
 
  private:
   void InitGLVersion();
+  void InitStorageBufferCaps(GPUCaps& caps);
 
  private:
   uint32_t ubo_offset_ = 0;

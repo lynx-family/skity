@@ -161,6 +161,15 @@ void GPURenderPassGL::EncodeCommands(std::optional<GPUViewport> viewport,
               binding.buffer.offset, binding.buffer.range);
     }
 
+    // WGX assigns a flat storage slot across both stages, independently of
+    // UBOs.
+    for (const auto& binding : command->storage_bindings) {
+      const auto& view = binding.buffer;
+      auto* buffer = static_cast<GPUBufferGL*>(view.buffer);
+      GL_CALL(BindBufferRange, GL_SHADER_STORAGE_BUFFER, binding.index,
+              buffer->GetBufferId(), view.offset, view.range);
+    }
+
     // Bind textures and samplers separately
     for (auto& binding : command->texture_bindings) {
       auto texture = static_cast<GPUTextureGL*>(binding.texture.get());
