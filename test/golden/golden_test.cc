@@ -54,6 +54,7 @@ constexpr char kSoftwareGoldenFilter[] =
     "RecorderGolden.DisplayListCullRectClipRestoreToCount:"
     "RecorderGolden.DisplayListSaveLayerSetResetMatrix:"
     "SaveLayerGolden.ResetMatrixDrawColorFillsLayer:"
+    "SaveLayerGolden.FailedSaveLayerPreservesMatrix:"
     "SoftwareTextGolden.PositionedGlyphs:SoftwareTextGolden.ClipRect:"
     "TextGolden.BlobRunPositions";
 
