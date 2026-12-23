@@ -73,32 +73,20 @@ static inline V ScaleMul(V x, V scale) {
   return hn::ShiftRight<8>(hn::Mul(x, scale));
 }
 
-// MulDiv255Round as a per-lane integer op: ((p + 128) + ((p + 128) >> 8)) >> 8.
-// p <= 255 * 255 = 65025, and p + 128 + ((p + 128) >> 8) <= 65407 fits u16
-// (and trivially u32, which the gradient path uses).
+// Division by 255 with the scalar rounding, as a per-lane integer op on
+// p = numerator + 128: (p + (p >> 8)) >> 8, i.e. floor((numerator + 127) /
+// 255). Callers keep numerator <= 255 * 255, so p + (p >> 8) <= 65407 fits
+// u16 (and trivially u32, which the gradient path uses).
+template <class V>
+static inline V Div255Round(V p) {
+  return hn::ShiftRight<8>(hn::Add(p, hn::ShiftRight<8>(p)));
+}
+
+// MulDiv255Round: floor((a * b + 127) / 255).
 template <class V>
 static inline V RoundMul(V a, V b) {
   const hn::DFromV<V> d;
-  const V t = hn::Add(hn::Mul(a, b), hn::Set(d, hn::TFromV<V>{128}));
-  return hn::ShiftRight<8>(hn::Add(t, hn::ShiftRight<8>(t)));
-}
-
-// PMColorWeightedSum's joint round in u16 lanes: (x * w1 + y * w2 + 127) /
-// 255 per channel, with BOTH products rounded together - two separate
-// RoundMul terms floor their own products and can land 1 below the scalar
-// sum. Premultiplied operands keep the sum <= 255 * 255, so it fits u16.
-// floor(p / 255) for the p <= 65152 reached here splits p = 256 * h + l:
-// floor(p / 255) = h + floor((h + l) / 255), and (t + 1 + (t >> 8)) >> 8 is
-// floor(t / 255) for the t <= 508 that h + l reaches.
-template <class V16>
-static inline V16 JointRound(V16 p) {
-  const hn::DFromV<V16> d16;
-  const auto h = hn::ShiftRight<8>(p);
-  const auto l = hn::And(p, hn::Set(d16, uint16_t{255}));
-  const auto t = hn::Add(h, l);
-  const auto q =
-      hn::Add(hn::Add(t, hn::Set(d16, uint16_t{1})), hn::ShiftRight<8>(t));
-  return hn::Add(h, hn::ShiftRight<8>(q));
+  return Div255Round(hn::Add(hn::Mul(a, b), hn::Set(d, hn::TFromV<V>{128})));
 }
 
 // Expands the constant src color into one group (Lanes(d8) / 4 identical
@@ -264,24 +252,28 @@ static void SolidRunCoeffKernel(uint8_t* HWY_RESTRICT dst, size_t count,
 }
 
 // PMColorWeightedSum for the three two-weight Porter-Duff modes in u16
-// lanes; MODE picks the weight pair of the scalar formulas.
+// lanes: (x * w1 + y * w2 + 127) / 255 per channel with BOTH products
+// rounded together - two separate RoundMul terms floor their own products
+// and can land 1 below the scalar sum. The joint round is Div255Round on the
+// sum: premultiplied operands keep it <= 255 * 255, the bound it needs. MODE
+// picks the weight pair of the scalar formulas.
 template <BlendMode MODE, class V16>
 static inline V16 WeightedTerms(V16 s, V16 sa, V16 d, V16 da, V16 k255,
-                                V16 k127) {
+                                V16 k128) {
   const auto inv_sa = hn::Sub(k255, sa);
   const auto inv_da = hn::Sub(k255, da);
   if constexpr (MODE == BlendMode::kSrcATop) {
     // r = (s * da + d * (255 - sa) + 127) / 255
-    return JointRound(
-        hn::Add(hn::Add(hn::Mul(s, da), hn::Mul(d, inv_sa)), k127));
+    return Div255Round(
+        hn::Add(hn::Add(hn::Mul(s, da), hn::Mul(d, inv_sa)), k128));
   } else if constexpr (MODE == BlendMode::kDstATop) {
     // r = (d * sa + s * (255 - da) + 127) / 255
-    return JointRound(
-        hn::Add(hn::Add(hn::Mul(d, sa), hn::Mul(s, inv_da)), k127));
+    return Div255Round(
+        hn::Add(hn::Add(hn::Mul(d, sa), hn::Mul(s, inv_da)), k128));
   } else {
     // kXor: r = (s * (255 - da) + d * (255 - sa) + 127) / 255
-    return JointRound(
-        hn::Add(hn::Add(hn::Mul(s, inv_da), hn::Mul(d, inv_sa)), k127));
+    return Div255Round(
+        hn::Add(hn::Add(hn::Mul(s, inv_da), hn::Mul(d, inv_sa)), k128));
   }
 }
 
@@ -305,7 +297,7 @@ static void SolidWeightedSumKernel(uint8_t* HWY_RESTRICT dst, size_t count,
   const auto s_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, src8));
   const auto sa16 = hn::Set(d16, static_cast<uint16_t>(ColorGetA(src_pm)));
   const auto k255 = hn::Set(d16, uint16_t{255});
-  const auto k127 = hn::Set(d16, uint16_t{127});
+  const auto k128 = hn::Set(d16, uint16_t{128});
 
   uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
   size_t px = 0;
@@ -316,8 +308,8 @@ static void SolidWeightedSumKernel(uint8_t* HWY_RESTRICT dst, size_t count,
     const auto a8 = BroadcastLaneByte(d8, d8v, 3);
     const auto a_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, a8));
     const auto a_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, a8));
-    const auto r_lo = WeightedTerms<MODE>(s_lo, sa16, d_lo, a_lo, k255, k127);
-    const auto r_hi = WeightedTerms<MODE>(s_hi, sa16, d_hi, a_hi, k255, k127);
+    const auto r_lo = WeightedTerms<MODE>(s_lo, sa16, d_lo, a_lo, k255, k128);
+    const auto r_hi = WeightedTerms<MODE>(s_hi, sa16, d_hi, a_hi, k255, k128);
     hn::StoreU(
         hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo)),
         d8, dst + px * 4);
@@ -1118,7 +1110,7 @@ static void VariableWeightedSumT(uint8_t* HWY_RESTRICT dst,
   const hn::Rebind<uint16_t, decltype(d8h)> d16;
   const size_t vl = hn::Lanes(d8);
   const auto k255 = hn::Set(d16, uint16_t{255});
-  const auto k127 = hn::Set(d16, uint16_t{127});
+  const auto k128 = hn::Set(d16, uint16_t{128});
 
   uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
   const uint32_t* src32 = reinterpret_cast<const uint32_t*>(src);
@@ -1136,8 +1128,8 @@ static void VariableWeightedSumT(uint8_t* HWY_RESTRICT dst,
     const auto da8 = BroadcastLaneByte(d8, d8v, 3);
     const auto da_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, da8));
     const auto da_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, da8));
-    const auto r_lo = WeightedTerms<MODE>(s_lo, sa_lo, d_lo, da_lo, k255, k127);
-    const auto r_hi = WeightedTerms<MODE>(s_hi, sa_hi, d_hi, da_hi, k255, k127);
+    const auto r_lo = WeightedTerms<MODE>(s_lo, sa_lo, d_lo, da_lo, k255, k128);
+    const auto r_hi = WeightedTerms<MODE>(s_hi, sa_hi, d_hi, da_hi, k255, k128);
     hn::StoreU(
         hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo)),
         d8, dst + px * 4);
