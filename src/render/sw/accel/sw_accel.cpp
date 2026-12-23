@@ -18,7 +18,6 @@
 
 #include "src/graphic/blend_mode_priv.hpp"
 #include "src/graphic/color_priv.hpp"
-#include "src/render/sw/accel/sw_accel_blend.hpp"
 #include "src/render/sw/accel/sw_accel_kernels.cc"
 
 namespace skity {
@@ -244,13 +243,13 @@ RunKernelFn SelectRunKernel(BlendMode mode) {
   }
 }
 
-// Scalar reference of the legacy solid path: fold coverage into src, then
-// the real PorterDuffBlend. Takes and returns memory words (0xAABBGGRR,
+// Scalar reference of the solid path: fold coverage into src, then the real
+// PorterDuffBlend. Takes and returns memory words (0xAABBGGRR,
 // ColorType::kRGBA); used by Validate() to check the dispatched kernels.
 uint32_t ReferenceBlend(BlendMode mode, uint32_t src_pm, uint32_t dst_mem,
                         uint8_t cover) {
   const uint32_t src = cover == 255 ? src_pm : AlphaMulQ(src_pm, cover);
-  return PMColorSwapRB(CoeffBlendPM(src, PMColorSwapRB(dst_mem), mode));
+  return PMColorSwapRB(PorterDuffBlend(src, PMColorSwapRB(dst_mem), mode));
 }
 
 // Scalar mirror of the legacy gradient chain (GradientColorBrush::

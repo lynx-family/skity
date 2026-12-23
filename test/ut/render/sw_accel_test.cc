@@ -21,7 +21,6 @@
 #include "src/graphic/blend_mode_priv.hpp"
 #include "src/graphic/color_priv.hpp"
 #include "src/render/sw/accel/sw_accel.hpp"
-#include "src/render/sw/accel/sw_accel_blend.hpp"
 #include "src/render/sw/sw_glyph_atlas.hpp"
 #include "src/render/sw/sw_render_target.hpp"
 #include "src/text/scaler_context_desc.hpp"
@@ -47,15 +46,15 @@ uint32_t RandomColor(uint32_t& state) {
   return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
-// Scalar mirror of the legacy SolidColorBrush path: fold coverage into src,
-// then the real PorterDuffBlend (the exact function the legacy brush calls).
-// Takes and returns memory words (0xAABBGGRR, ColorType::kRGBA layout) like
-// the kernels do.
+// Scalar mirror of the solid path: fold coverage into src, then the real
+// PorterDuffBlend (the exact function the scalar brush chain uses). Takes
+// and returns memory words (0xAABBGGRR, ColorType::kRGBA layout) like the
+// kernels do.
 uint32_t ReferenceBlend(BlendMode mode, uint32_t src_pm, uint32_t dst_mem,
                         uint8_t cover) {
   const uint32_t src = cover == 255 ? src_pm : skity::AlphaMulQ(src_pm, cover);
   return skity::PMColorSwapRB(
-      skity::sw_accel::CoeffBlendPM(src, skity::PMColorSwapRB(dst_mem), mode));
+      skity::PorterDuffBlend(src, skity::PMColorSwapRB(dst_mem), mode));
 }
 
 constexpr int32_t kWidth = 64;
@@ -169,6 +168,63 @@ TEST(SWAccel, SolidSpansClampOutOfBounds) {
                              spans.size()));
   FillReference(expect, spans, BlendMode::kSrcOver, 0xffffffffu);
   EXPECT_EQ(expect, actual);
+}
+
+// Solid fills of every coefficient mode through the canvas. Integer-aligned
+// rects without antialiasing hand full-coverage span lists to the
+// accelerator, and the result must be the scalar brush chain's, word for
+// word: the kernels and PorterDuffBlend share one rounding.
+TEST(SWAccel, SolidCanvasAccelMatchesScalarChain) {
+  constexpr int32_t kW = 84;
+  constexpr int32_t kH = 64;
+  const skity::BlendMode modes[] = {
+      skity::BlendMode::kClear,   skity::BlendMode::kSrc,
+      skity::BlendMode::kDst,     skity::BlendMode::kSrcOver,
+      skity::BlendMode::kDstOver, skity::BlendMode::kSrcIn,
+      skity::BlendMode::kDstIn,   skity::BlendMode::kSrcOut,
+      skity::BlendMode::kDstOut,  skity::BlendMode::kSrcATop,
+      skity::BlendMode::kDstATop, skity::BlendMode::kXor,
+      skity::BlendMode::kPlus,    skity::BlendMode::kModulate,
+      skity::BlendMode::kScreen,
+  };
+  auto draw = [&](skity::Canvas* canvas) {
+    // A varied, translucent destination for the blends to act on.
+    skity::Paint paint;
+    for (int i = 0; i < 12; i++) {
+      paint.SetColor(skity::ColorSetARGB(40 + i * 15, 20 + i * 17, 250 - i * 9,
+                                         60 + (i * 53) % 180));
+      canvas->DrawRect(
+          skity::Rect::MakeXYWH((i % 4) * 9.f, (i / 4) * 15.f, 36.f, 30.f),
+          paint);
+    }
+    for (size_t m = 0; m < sizeof(modes) / sizeof(modes[0]); m++) {
+      for (const uint8_t alpha : {255, 140, 60}) {
+        paint.SetBlendMode(modes[m]);
+        paint.SetColor(skity::ColorSetARGB(alpha, 200, 90, 30));
+        canvas->DrawRect(
+            skity::Rect::MakeXYWH(1.f + m * 5.f, 3.f + (alpha % 7) * 7.f, 20.f,
+                                  24.f),
+            paint);
+      }
+    }
+  };
+
+  skity::sw_accel::SetEnabled(false);
+  skity::Bitmap scalar(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  draw(skity::Canvas::MakeSoftwareCanvas(&scalar).get());
+  skity::sw_accel::SetEnabled(true);
+  skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  draw(skity::Canvas::MakeSoftwareCanvas(&accel).get());
+
+  const uint32_t* sp = reinterpret_cast<const uint32_t*>(scalar.GetPixelAddr());
+  const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
+  int64_t painted = 0;
+  for (size_t i = 0; i < static_cast<size_t>(kW) * kH; i++) {
+    ASSERT_EQ(sp[i], ap[i]) << "pixel " << i;
+    painted += sp[i] != 0;
+  }
+  EXPECT_GT(painted, static_cast<int64_t>(kW) * kH / 2)
+      << "the scene did not paint";
 }
 
 TEST(SWAccel, SupportsSolidModeCoversEveryMode) {
@@ -470,9 +526,8 @@ TEST(SWAccel, GradientFetchMatchesScalarReference) {
 // Every mode must blend the very words the fetch produced: a kSrc run
 // captures the staged path's input, so the fused, staged, HSL, kClear and
 // kDst outputs must all equal the scalar reference of those words against
-// the destination - bit-exactly for the integer coeff engines (the
-// accelerator's truncating twin, which rounds a few modes differently from
-// PorterDuffBlend) and the scalar HSL loops, within +/-1 per channel for the
+// the destination - bit-exactly for the coeff engines and the scalar HSL
+// loops, within +/-1 per channel for the
 // f32 advanced modes (the scalar reference contracts into fma while the
 // intrinsics stay uncontracted - final rounding only; see
 // ValidateGradientModes), +/-2 for SoftLight's approximate NEON Sqrt. This

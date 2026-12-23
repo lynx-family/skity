@@ -21,7 +21,6 @@
 #include "src/graphic/blend_mode_priv.hpp"
 #include "src/graphic/color_priv.hpp"
 #include "src/render/sw/accel/sw_accel.hpp"
-#include "src/render/sw/accel/sw_accel_blend.hpp"
 
 // Lambdas inside a target region do not inherit Highway's per-target
 // attribute under clang (Highway's README: "Lambda functions currently
@@ -84,6 +83,24 @@ static inline V RoundMul(V a, V b) {
   return hn::ShiftRight<8>(hn::Add(t, hn::ShiftRight<8>(t)));
 }
 
+// PMColorWeightedSum's joint round in u16 lanes: (x * w1 + y * w2 + 127) /
+// 255 per channel, with BOTH products rounded together - two separate
+// RoundMul terms floor their own products and can land 1 below the scalar
+// sum. Premultiplied operands keep the sum <= 255 * 255, so it fits u16.
+// floor(p / 255) for the p <= 65152 reached here splits p = 256 * h + l:
+// floor(p / 255) = h + floor((h + l) / 255), and (t + 1 + (t >> 8)) >> 8 is
+// floor(t / 255) for the t <= 508 that h + l reaches.
+template <class V16>
+static inline V16 JointRound(V16 p) {
+  const hn::DFromV<V16> d16;
+  const auto h = hn::ShiftRight<8>(p);
+  const auto l = hn::And(p, hn::Set(d16, uint16_t{255}));
+  const auto t = hn::Add(h, l);
+  const auto q =
+      hn::Add(hn::Add(t, hn::Set(d16, uint16_t{1})), hn::ShiftRight<8>(t));
+  return hn::Add(h, hn::ShiftRight<8>(q));
+}
+
 // Expands the constant src color into one group (Lanes(d8) / 4 identical
 // kRGBA pixels) for the vector loops.
 static inline void FillSrcBytes(uint8_t* src_bytes, uint32_t src_pm,
@@ -140,40 +157,55 @@ void SolidRunDstKernel(uint8_t* HWY_RESTRICT dst, size_t count,
 }
 
 // How one blend term (src or dst) is scaled before the two terms are added.
-// Every Porter-Duff coeff mode is "src term + dst term" per channel with an
-// AlphaMulQ-style truncating scale on each term; constant scales derive from
-// the constant src alpha, per-pixel scales from that pixel's dst alpha. The
-// scalar shortcuts in PorterDuffBlend (sa or da at 0/255) are exact special
-// cases of the uniform formula: (c * 256) >> 8 == c and (c * 1) >> 8 == 0.
+// The single-weight Porter-Duff coeff modes are "src term + dst term" per
+// channel with MulDiv255Round on each term, the scalar PorterDuffBlend
+// formulas; constant scales derive from the constant src alpha, per-pixel
+// scales from that pixel's dst alpha. The scalar shortcuts in
+// PorterDuffBlend (sa or da at 0/255) are exact special cases:
+// RoundMul(c, 255) == c and RoundMul(c, 0) == 0.
 enum class ScaleKind : uint8_t {
-  kOne,      // 256, the term passes through unchanged
-  kInvSrcA,  // 256 - sa, constant
-  kSrcA,     // sa + 1, constant
-  kInvDstA,  // 256 - da, per pixel
-  kDstA,     // da + 1, per pixel
+  kOne,      // 255, the term passes through unchanged
+  kInvSrcA,  // 255 - sa, constant
+  kSrcA,     // sa, constant
+  kInvDstA,  // 255 - da, per pixel
+  kDstA,     // da, per pixel
   kZero,     // the term is always zero
 };
 
 template <ScaleKind K, class D16, class V16>
 static inline V16 TermScale(D16 d16, V16 da16, uint32_t sa) {
   if constexpr (K == ScaleKind::kOne) {
-    return hn::Set(d16, uint16_t{256});
+    return hn::Set(d16, uint16_t{255});
   } else if constexpr (K == ScaleKind::kInvSrcA) {
-    return hn::Set(d16, static_cast<uint16_t>(256 - sa));
+    return hn::Set(d16, static_cast<uint16_t>(255 - sa));
   } else if constexpr (K == ScaleKind::kSrcA) {
-    return hn::Set(d16, static_cast<uint16_t>(sa + 1));
+    return hn::Set(d16, static_cast<uint16_t>(sa));
   } else if constexpr (K == ScaleKind::kInvDstA) {
-    return hn::Sub(hn::Set(d16, uint16_t{256}), da16);
+    return hn::Sub(hn::Set(d16, uint16_t{255}), da16);
   } else if constexpr (K == ScaleKind::kDstA) {
-    return hn::Add(da16, hn::Set(d16, uint16_t{1}));
+    return da16;
   } else {
     return hn::Zero(d16);
   }
 }
 
-// Shared engine for the Porter-Duff coeff modes expressible as
-// (s * src_scale) >> 8 + (d * dst_scale) >> 8; MODE names the scalar formula
-// for the tail loop.
+// One scaled term of the single-weight engine: the pass-through and zero
+// kinds need no arithmetic, the others are MulDiv255Round.
+template <ScaleKind K, class D16, class V16>
+static inline V16 Term(D16 d16, V16 value, V16 scale) {
+  if constexpr (K == ScaleKind::kOne) {
+    (void)scale;
+    return value;
+  } else if constexpr (K == ScaleKind::kZero) {
+    (void)scale;
+    return hn::Zero(d16);
+  } else {
+    return RoundMul(value, scale);
+  }
+}
+
+// Shared engine for the single-weight Porter-Duff coeff modes; MODE names
+// the scalar formula for the tail loop.
 template <BlendMode MODE, ScaleKind SRC, ScaleKind DST>
 static void SolidRunCoeffKernel(uint8_t* HWY_RESTRICT dst, size_t count,
                                 uint32_t src_pm) {
@@ -204,8 +236,8 @@ static void SolidRunCoeffKernel(uint8_t* HWY_RESTRICT dst, size_t count,
     const auto d_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v));
     const auto term_add = [&](const auto& src16, const auto& dst16,
                               const auto& da16) SKITY_LAMBDA_ATTR {
-      return hn::Add(ScaleMul(src16, TermScale<SRC>(d16, da16, sa)),
-                     ScaleMul(dst16, TermScale<DST>(d16, da16, sa)));
+      return hn::Add(Term<SRC>(d16, src16, TermScale<SRC>(d16, da16, sa)),
+                     Term<DST>(d16, dst16, TermScale<DST>(d16, da16, sa)));
     };
     if constexpr (kNeedsDstA) {
       const auto a8 = BroadcastLaneByte(d8, d8v, 3);
@@ -227,7 +259,72 @@ static void SolidRunCoeffKernel(uint8_t* HWY_RESTRICT dst, size_t count,
   for (; px < count; px++) {
     // Memory words are 0xAABBGGRR; blend in the PMColor convention.
     dst32[px] =
-        PMColorSwapRB(CoeffBlendPM(src_pm, PMColorSwapRB(dst32[px]), MODE));
+        PMColorSwapRB(PorterDuffBlend(src_pm, PMColorSwapRB(dst32[px]), MODE));
+  }
+}
+
+// PMColorWeightedSum for the three two-weight Porter-Duff modes in u16
+// lanes; MODE picks the weight pair of the scalar formulas.
+template <BlendMode MODE, class V16>
+static inline V16 WeightedTerms(V16 s, V16 sa, V16 d, V16 da, V16 k255,
+                                V16 k127) {
+  const auto inv_sa = hn::Sub(k255, sa);
+  const auto inv_da = hn::Sub(k255, da);
+  if constexpr (MODE == BlendMode::kSrcATop) {
+    // r = (s * da + d * (255 - sa) + 127) / 255
+    return JointRound(
+        hn::Add(hn::Add(hn::Mul(s, da), hn::Mul(d, inv_sa)), k127));
+  } else if constexpr (MODE == BlendMode::kDstATop) {
+    // r = (d * sa + s * (255 - da) + 127) / 255
+    return JointRound(
+        hn::Add(hn::Add(hn::Mul(d, sa), hn::Mul(s, inv_da)), k127));
+  } else {
+    // kXor: r = (s * (255 - da) + d * (255 - sa) + 127) / 255
+    return JointRound(
+        hn::Add(hn::Add(hn::Mul(s, inv_da), hn::Mul(d, inv_sa)), k127));
+  }
+}
+
+// The three WeightedSum modes share one engine, laid out like the
+// single-weight one: the constant src color is promoted once, the dst row per
+// group, and the per-pixel dst alpha (or the constant src alpha) feeds the
+// weights. The tail blends through PorterDuffBlend directly.
+template <BlendMode MODE>
+static void SolidWeightedSumKernel(uint8_t* HWY_RESTRICT dst, size_t count,
+                                   uint32_t src_pm) {
+  alignas(64) uint8_t src_bytes[64];
+
+  const hn::ScalableTag<uint8_t> d8;
+  const hn::Half<decltype(d8)> d8h;
+  const hn::Rebind<uint16_t, decltype(d8h)> d16;
+  const size_t vl = hn::Lanes(d8);  // bytes; one group is vl / 4 pixels
+
+  FillSrcBytes(src_bytes, src_pm, vl / 4);
+  const auto src8 = hn::LoadU(d8, src_bytes);
+  const auto s_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, src8));
+  const auto s_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, src8));
+  const auto sa16 = hn::Set(d16, static_cast<uint16_t>(ColorGetA(src_pm)));
+  const auto k255 = hn::Set(d16, uint16_t{255});
+  const auto k127 = hn::Set(d16, uint16_t{127});
+
+  uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
+  size_t px = 0;
+  for (; px + vl / 4 <= count; px += vl / 4) {
+    const auto d8v = hn::LoadU(d8, dst + px * 4);
+    const auto d_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, d8v));
+    const auto d_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v));
+    const auto a8 = BroadcastLaneByte(d8, d8v, 3);
+    const auto a_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, a8));
+    const auto a_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, a8));
+    const auto r_lo = WeightedTerms<MODE>(s_lo, sa16, d_lo, a_lo, k255, k127);
+    const auto r_hi = WeightedTerms<MODE>(s_hi, sa16, d_hi, a_hi, k255, k127);
+    hn::StoreU(
+        hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo)),
+        d8, dst + px * 4);
+  }
+  for (; px < count; px++) {
+    dst32[px] =
+        PMColorSwapRB(PorterDuffBlend(src_pm, PMColorSwapRB(dst32[px]), MODE));
   }
 }
 
@@ -276,22 +373,19 @@ void SolidRunDstOutKernel(uint8_t* HWY_RESTRICT dst, size_t count,
 // kSrcATop: r = s * da + d * (1 - sa)
 void SolidRunSrcATopKernel(uint8_t* HWY_RESTRICT dst, size_t count,
                            uint32_t src_pm) {
-  SolidRunCoeffKernel<BlendMode::kSrcATop, ScaleKind::kDstA,
-                      ScaleKind::kInvSrcA>(dst, count, src_pm);
+  SolidWeightedSumKernel<BlendMode::kSrcATop>(dst, count, src_pm);
 }
 
 // kDstATop: r = d * sa + s * (1 - da)
 void SolidRunDstATopKernel(uint8_t* HWY_RESTRICT dst, size_t count,
                            uint32_t src_pm) {
-  SolidRunCoeffKernel<BlendMode::kDstATop, ScaleKind::kInvDstA,
-                      ScaleKind::kSrcA>(dst, count, src_pm);
+  SolidWeightedSumKernel<BlendMode::kDstATop>(dst, count, src_pm);
 }
 
 // kXor: r = s * (1 - da) + d * (1 - sa)
 void SolidRunXorKernel(uint8_t* HWY_RESTRICT dst, size_t count,
                        uint32_t src_pm) {
-  SolidRunCoeffKernel<BlendMode::kXor, ScaleKind::kInvDstA,
-                      ScaleKind::kInvSrcA>(dst, count, src_pm);
+  SolidWeightedSumKernel<BlendMode::kXor>(dst, count, src_pm);
 }
 
 // kPlus: r = min(s + d, 255) per channel (saturating add).
@@ -663,61 +757,17 @@ void SolidRunLuminosityKernel(uint8_t* HWY_RESTRICT dst, size_t count,
 // Gradient fetch + blend kernels
 // ---------------------------------------------------------------------------
 
-// Per-pixel-src blend engine, shared by the gradient and image kernels:
+// Per-pixel-src SrcOver store, shared by the gradient and image kernels:
 // blends one group of premul src pixels (carried in the interleaved byte
-// layout) SrcOver onto dst and stores back, masking the store to `rem`
-// pixels. r = s + ((d * (256 - sa)) >> 8) per channel - the same formula the
-// coeff engine uses with a constant src, bit-exact with PorterDuffBlend.
+// layout) onto dst and stores back, masking the store to `rem` pixels.
+// r = s + MulDiv255Round(d, 255 - sa) per channel - PorterDuffBlend's
+// PMColorScale term, so the result is bit-exact with the scalar chain.
 //
 // The destination load is zero-padded into a stack buffer when the group is
 // partial, so a span ending at the buffer end never reads past it; the
 // blended garbage lanes are discarded by the masked store.
 template <class V8>
-static inline void VariableSrcOverStore(V8 s8, uint8_t* HWY_RESTRICT dst,
-                                        size_t rem) {
-  const hn::DFromV<V8> d8;
-  const hn::Half<decltype(d8)> d8h;
-  const hn::Rebind<uint16_t, decltype(d8h)> d16;
-  const size_t vl = hn::Lanes(d8);
-  const size_t group = vl / 4;
-
-  const auto sa8 = BroadcastLaneByte(d8, s8, 3);
-  const auto k256 = hn::Set(d16, uint16_t{256});
-  const auto s_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, s8));
-  const auto s_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, s8));
-  const auto scale_lo =
-      hn::Sub(k256, hn::PromoteTo(d16, hn::LowerHalf(d8h, sa8)));
-  const auto scale_hi =
-      hn::Sub(k256, hn::PromoteTo(d16, hn::UpperHalf(d8h, sa8)));
-
-  alignas(64) uint8_t dst_buf[64];
-  if (rem < group) {
-    memcpy(dst_buf, dst, rem * 4);
-    memset(dst_buf + rem * 4, 0, vl - rem * 4);
-  }
-  const auto d8v = rem >= group ? hn::LoadU(d8, dst) : hn::LoadU(d8, dst_buf);
-  const auto d_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, d8v));
-  const auto d_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v));
-  const auto r_lo = hn::Add(s_lo, hn::ShiftRight<8>(hn::Mul(d_lo, scale_lo)));
-  const auto r_hi = hn::Add(s_hi, hn::ShiftRight<8>(hn::Mul(d_hi, scale_hi)));
-  const auto out8 =
-      hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo));
-  if (rem >= group) {
-    hn::StoreU(out8, d8, dst);
-  } else {
-    hn::BlendedStore(out8, hn::FirstN(d8, rem * 4), d8, dst);
-  }
-}
-
-// The image kernels' SrcOver: the scalar chain's rounding formula
-// s + MulDiv255Round(d, 255 - sa) (PorterDuffBlend's PMColorScale term),
-// NOT the coeff engine's truncating s + ((d * (256 - sa)) >> 8) - the two
-// disagree by 1 on a fraction of (sa, d) combinations, and the image path
-// is locked bit-exact against the scalar chain. Group handling matches
-// VariableSrcOverStore.
-template <class V8>
-static inline void RoundedSrcOverStore(V8 s8, uint8_t* HWY_RESTRICT dst,
-                                       size_t rem) {
+static inline void SrcOverStore(V8 s8, uint8_t* HWY_RESTRICT dst, size_t rem) {
   const hn::DFromV<V8> d8;
   const hn::Half<decltype(d8)> d8h;
   const hn::Rebind<uint16_t, decltype(d8h)> d16;
@@ -927,12 +977,11 @@ static void GradientRunKernelT(uint8_t* HWY_RESTRICT dst,
                          reinterpret_cast<uint32_t*>(dst + px * 4));
       }
     } else {
-      // ---- variable-src SrcOver: d + (d * (256 - sa)) >> 8 -------------
+      // ---- variable-src SrcOver: s + MulDiv255Round(d, 255 - sa) --------
       alignas(64) uint32_t words[16];
       hn::Store(word, u32, words);
-      VariableSrcOverStore(
-          hn::LoadU(d8, reinterpret_cast<const uint8_t*>(words)), dst + px * 4,
-          rem);
+      SrcOverStore(hn::LoadU(d8, reinterpret_cast<const uint8_t*>(words)),
+                   dst + px * 4, rem);
     }
   }
 }
@@ -985,15 +1034,15 @@ void GradientRunRadialSrcOverKernel(uint8_t* HWY_RESTRICT dst,
 template <ScaleKind K, class D16, class V16>
 static inline V16 VarTermScale(D16 d16, V16 da16, V16 sa16) {
   if constexpr (K == ScaleKind::kOne) {
-    return hn::Set(d16, uint16_t{256});
+    return hn::Set(d16, uint16_t{255});
   } else if constexpr (K == ScaleKind::kInvSrcA) {
-    return hn::Sub(hn::Set(d16, uint16_t{256}), sa16);
+    return hn::Sub(hn::Set(d16, uint16_t{255}), sa16);
   } else if constexpr (K == ScaleKind::kSrcA) {
-    return hn::Add(sa16, hn::Set(d16, uint16_t{1}));
+    return sa16;
   } else if constexpr (K == ScaleKind::kInvDstA) {
-    return hn::Sub(hn::Set(d16, uint16_t{256}), da16);
+    return hn::Sub(hn::Set(d16, uint16_t{255}), da16);
   } else if constexpr (K == ScaleKind::kDstA) {
-    return hn::Add(da16, hn::Set(d16, uint16_t{1}));
+    return da16;
   } else {
     return hn::Zero(d16);
   }
@@ -1041,8 +1090,8 @@ static void VariableCoeffRunT(uint8_t* HWY_RESTRICT dst,
     const auto term_add = [&](const auto& src16, const auto& dst16,
                               const auto& sa16,
                               const auto& da16) SKITY_LAMBDA_ATTR {
-      return hn::Add(ScaleMul(src16, VarTermScale<SRC>(d16, da16, sa16)),
-                     ScaleMul(dst16, VarTermScale<DST>(d16, da16, sa16)));
+      return hn::Add(Term<SRC>(d16, src16, VarTermScale<SRC>(d16, da16, sa16)),
+                     Term<DST>(d16, dst16, VarTermScale<DST>(d16, da16, sa16)));
     };
     const auto r_lo = term_add(s_lo, d_lo, sa_lo, da_lo);
     const auto r_hi = term_add(s_hi, d_hi, sa_hi, da_hi);
@@ -1051,10 +1100,51 @@ static void VariableCoeffRunT(uint8_t* HWY_RESTRICT dst,
         d8, dst + px * 4);
   }
   for (; px < count; px++) {
-    // The scalar twin of the truncating coeff formula, like the solid kernel
-    // tails: PorterDuffBlend rounds these modes differently.
-    dst32[px] = PMColorSwapRB(
-        CoeffBlendPM(PMColorSwapRB(src32[px]), PMColorSwapRB(dst32[px]), MODE));
+    // Memory words are 0xAABBGGRR; blend in the PMColor convention.
+    dst32[px] = PMColorSwapRB(PorterDuffBlend(PMColorSwapRB(src32[px]),
+                                              PMColorSwapRB(dst32[px]), MODE));
+  }
+}
+
+// The three WeightedSum modes for the staged per-pixel-src path: like the
+// solid engine, but both weights come from the pixels themselves (src alpha
+// from the staged row, dst alpha from the destination).
+template <BlendMode MODE>
+static void VariableWeightedSumT(uint8_t* HWY_RESTRICT dst,
+                                 const uint8_t* HWY_RESTRICT src,
+                                 size_t count) {
+  const hn::ScalableTag<uint8_t> d8;
+  const hn::Half<decltype(d8)> d8h;
+  const hn::Rebind<uint16_t, decltype(d8h)> d16;
+  const size_t vl = hn::Lanes(d8);
+  const auto k255 = hn::Set(d16, uint16_t{255});
+  const auto k127 = hn::Set(d16, uint16_t{127});
+
+  uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
+  const uint32_t* src32 = reinterpret_cast<const uint32_t*>(src);
+  size_t px = 0;
+  for (; px + vl / 4 <= count; px += vl / 4) {
+    const auto s8 = hn::LoadU(d8, src + px * 4);
+    const auto d8v = hn::LoadU(d8, dst + px * 4);
+    const auto s_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, s8));
+    const auto s_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, s8));
+    const auto d_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, d8v));
+    const auto d_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v));
+    const auto sa8 = BroadcastLaneByte(d8, s8, 3);
+    const auto sa_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, sa8));
+    const auto sa_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, sa8));
+    const auto da8 = BroadcastLaneByte(d8, d8v, 3);
+    const auto da_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, da8));
+    const auto da_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, da8));
+    const auto r_lo = WeightedTerms<MODE>(s_lo, sa_lo, d_lo, da_lo, k255, k127);
+    const auto r_hi = WeightedTerms<MODE>(s_hi, sa_hi, d_hi, da_hi, k255, k127);
+    hn::StoreU(
+        hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo)),
+        d8, dst + px * 4);
+  }
+  for (; px < count; px++) {
+    dst32[px] = PMColorSwapRB(PorterDuffBlend(PMColorSwapRB(src32[px]),
+                                              PMColorSwapRB(dst32[px]), MODE));
   }
 }
 
@@ -1208,22 +1298,19 @@ void VariableRunDstOutKernel(uint8_t* HWY_RESTRICT dst,
 // kSrcATop: r = s * da + d * (1 - sa)
 void VariableRunSrcATopKernel(uint8_t* HWY_RESTRICT dst,
                               const uint8_t* HWY_RESTRICT src, size_t count) {
-  VariableCoeffRunT<BlendMode::kSrcATop, ScaleKind::kDstA, ScaleKind::kInvSrcA>(
-      dst, src, count);
+  VariableWeightedSumT<BlendMode::kSrcATop>(dst, src, count);
 }
 
 // kDstATop: r = d * sa + s * (1 - da)
 void VariableRunDstATopKernel(uint8_t* HWY_RESTRICT dst,
                               const uint8_t* HWY_RESTRICT src, size_t count) {
-  VariableCoeffRunT<BlendMode::kDstATop, ScaleKind::kInvDstA, ScaleKind::kSrcA>(
-      dst, src, count);
+  VariableWeightedSumT<BlendMode::kDstATop>(dst, src, count);
 }
 
 // kXor: r = s * (1 - da) + d * (1 - sa)
 void VariableRunXorKernel(uint8_t* HWY_RESTRICT dst,
                           const uint8_t* HWY_RESTRICT src, size_t count) {
-  VariableCoeffRunT<BlendMode::kXor, ScaleKind::kInvDstA, ScaleKind::kInvSrcA>(
-      dst, src, count);
+  VariableWeightedSumT<BlendMode::kXor>(dst, src, count);
 }
 
 void VariableRunPlusKernel(uint8_t* HWY_RESTRICT dst,
@@ -1571,7 +1658,7 @@ static void ImageRunKernelT(uint8_t* HWY_RESTRICT dst, const ImageParams* ip,
           hn::BlendedStore(out8, hn::FirstN(d8, rem * 4), d8, dst + px * 4);
         }
       } else {
-        RoundedSrcOverStore(out8, dst + px * 4, rem);
+        SrcOverStore(out8, dst + px * 4, rem);
       }
     } else {
       alignas(64) uint8_t src_buf[64];
@@ -1680,8 +1767,7 @@ static void MaskRunKernelT(uint8_t* HWY_RESTRICT dst_row,
       s_hi = color_hi;
     } else {
       // PorterDuffBlend's kSrcOver: s + MulDiv255Round(d, 255 - sa), the
-      // scalar chain's rounding - not the coeff engine's truncating
-      // s + ((d * (256 - sa)) >> 8).
+      // same formula as the coeff engine.
       const auto sa8 = BroadcastLaneByte(d8, color8, 3);
       const auto sa_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, sa8));
       const auto sa_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, sa8));

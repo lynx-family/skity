@@ -51,8 +51,8 @@ SW_ACCEL_API void SetEnabled(bool enabled);
 SW_ACCEL_API bool IsEnabled();
 
 // Fills a span list into a premul destination with a constant premul color,
-// applying each span's coverage exactly like the legacy SolidColorBrush
-// path (coverage folded into src via AlphaMulQ, then the blend mode). The
+// applying each span's coverage by folding it into src (AlphaMulQ) before
+// the blend mode. The
 // destination must be ColorType::kRGBA (memory bytes [R, G, B, A],
 // little-endian u32 0xAABBGGRR); src_pm is a PMColor word (0xAARRGGBB).
 // Spans are clamped to [0, width) x [0, height) like SWSpanBrush::Brush.
