@@ -172,6 +172,8 @@ void RunSolidBlend(benchmark::State& state) {
 SKITY_BENCH_BLEND(SrcOver, kSrcOver, false)
 SKITY_BENCH_BLEND(SrcOverOpaque, kSrcOver, true)
 SKITY_BENCH_BLEND(SrcIn, kSrcIn, false)
+SKITY_BENCH_BLEND(SrcATop, kSrcATop, false)
+SKITY_BENCH_BLEND(Xor, kXor, false)
 SKITY_BENCH_BLEND(Modulate, kModulate, false)
 SKITY_BENCH_BLEND(Overlay, kOverlay, false)
 SKITY_BENCH_BLEND(ColorDodge, kColorDodge, false)
