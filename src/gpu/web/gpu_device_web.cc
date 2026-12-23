@@ -4,6 +4,8 @@
 
 #include "src/gpu/web/gpu_device_web.hpp"
 
+#include <algorithm>
+
 #include "src/gpu/web/gpu_buffer_web.hpp"
 #include "src/gpu/web/gpu_command_buffer_web.hpp"
 #include "src/gpu/web/gpu_render_pipeline_web.hpp"
@@ -16,9 +18,28 @@ namespace skity {
 
 GPUDeviceWEB::GPUDeviceWEB(WGPUDevice device, WGPUQueue queue)
     : device_(device), queue_(queue), limits_() {
-  wgpuDeviceGetLimits(device_, &limits_);
+  const bool has_limits =
+      wgpuDeviceGetLimits(device_, &limits_) == WGPUStatus_Success;
+  const bool has_core_features =
+      wgpuDeviceHasFeature(device_, WGPUFeatureName_CoreFeaturesAndLimits);
+
   auto gpu_caps = std::make_unique<GPUCaps>();
   gpu_caps->supports_framebuffer_fetch = false;
+  if (has_limits && limits_.maxStorageBuffersPerShaderStage > 0) {
+    // Skity buffer views use 32-bit byte offsets and ranges.
+    gpu_caps->max_buffer_size = static_cast<uint32_t>(
+        std::min<uint64_t>(limits_.maxBufferSize, UINT32_MAX));
+    gpu_caps->max_storage_buffer_binding_size =
+        static_cast<uint32_t>(std::min<uint64_t>(
+            limits_.maxStorageBufferBindingSize, gpu_caps->max_buffer_size));
+    gpu_caps->min_storage_buffer_offset_alignment =
+        limits_.minStorageBufferOffsetAlignment;
+
+    // Compatibility mode guarantees fragment storage but can have zero
+    // vertex slots. Emdawnwebgpu only reports the common limit.
+    gpu_caps->supports_vertex_storage_buffer = has_core_features;
+    gpu_caps->supports_fragment_storage_buffer = true;
+  }
   InitCaps(std::move(gpu_caps));
 }
 

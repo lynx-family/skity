@@ -19,14 +19,13 @@ struct BindGroupInfo {
   uint32_t group = 0;
   std::vector<WGPUBindGroupEntry> entries;
 
-  void AddBindGroup(const UniformBinding& binding) {
+  void AddBuffer(uint32_t binding, const GPUBufferView& view) {
     WGPUBindGroupEntry entry = {};
 
-    entry.binding = binding.binding;
-    entry.buffer =
-        dynamic_cast<GPUBufferWEB*>(binding.buffer.buffer)->GetBuffer();
-    entry.offset = binding.buffer.offset;
-    entry.size = binding.buffer.range;
+    entry.binding = binding;
+    entry.buffer = dynamic_cast<GPUBufferWEB*>(view.buffer)->GetBuffer();
+    entry.offset = view.offset;
+    entry.size = view.range;
 
     entries.emplace_back(entry);
   }
@@ -70,7 +69,13 @@ struct BindGroupContext {
 
   void GenInfo(const Command* command) {
     for (const auto& binding : command->uniform_bindings) {
-      GetOrCreateBindGroupInfo(binding.group).AddBindGroup(binding);
+      GetOrCreateBindGroupInfo(binding.group)
+          .AddBuffer(binding.binding, binding.buffer);
+    }
+
+    for (const auto& binding : command->storage_bindings) {
+      GetOrCreateBindGroupInfo(binding.group)
+          .AddBuffer(binding.binding, binding.buffer);
     }
 
     for (const auto& binding : command->texture_bindings) {

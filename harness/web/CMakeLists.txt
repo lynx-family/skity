@@ -2,8 +2,8 @@
 # Licensed under the Apache License Version 2.0 that can be found in the
 # LICENSE file in the root directory of this source tree.
 
-# Web geometry smoke harness: renders a small set of geometry-only cases
-# through the skity WebGPU backend inside a headless browser and compares the
+# Web smoke harness: renders Canvas and GPU cases through the skity
+# WebGPU backend inside a headless browser and compares the
 # pixels against checked-in baselines. Driven by tools/web_harness_runner.py.
 
 if(NOT EMSCRIPTEN)
@@ -14,9 +14,14 @@ endif()
 add_executable(skity-web
   cases.cc
   main.cc
+  storage_buffer.cc
 )
 
-target_link_libraries(skity-web PRIVATE skity::skity)
+target_link_libraries(skity-web PRIVATE
+  skity::skity
+  wgsl-cross
+  glm::glm-header-only
+)
 
 target_include_directories(skity-web PRIVATE ${CMAKE_SOURCE_DIR})
 

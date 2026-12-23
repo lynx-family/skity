@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <skity/gpu/gpu_context_web.hpp>
 #include <skity/graphic/color_space.hpp>
 #include <skity/render/canvas.hpp>
 
@@ -14,9 +15,8 @@ namespace skity {
 namespace web_harness {
 
 /**
- * A geometry-only smoke test case. The render callback draws with the public
- * Canvas API only (no text, no image files, no codec) so the case set can run
- * inside a wasm build with SKITY_CODEC_MODULE=OFF.
+ * A smoke test case. Canvas cases use the public API without text, image
+ * files or codecs. GPU cases draw directly into the same readback target.
  *
  * Draw logic is extracted from the corresponding test/golden cases; keep the
  * golden case names to make tracing back easy.
@@ -32,7 +32,12 @@ struct GeometryCase {
    * undeclared) keeps the sRGB behavior.
    */
   std::shared_ptr<const ColorSpace> target_space;
+
+  // Optional GPU-level test. Returns an error message or nullptr on success.
+  const char* (*render_gpu)(GPUContext*, WGPUTexture) = nullptr;
 };
+
+const char* DrawStorageBuffer(GPUContext* context, WGPUTexture target);
 
 /** Table of the smoke test cases, terminated implicitly by GetCaseCount(). */
 const GeometryCase* GetGeometryCases();
