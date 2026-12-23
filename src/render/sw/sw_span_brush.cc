@@ -107,7 +107,11 @@ void SWSpanBrush::BrushH(int32_t x, int32_t y, int32_t length,
     }
     render_target_.BlendPixelH(x, y, color, length, blend_, coverage);
   } else {
-    std::vector<uint32_t> pm_colors(static_cast<size_t>(length));
+    // Produce the dense color row into the buffer shared by all spans of the
+    // draw, then blend it in one call.
+    if (row_colors_.size() < static_cast<size_t>(length)) {
+      row_colors_.resize(static_cast<size_t>(length));
+    }
 
     for (int32_t l = 0; l < length; l++) {
       PMColor color = CalculateColor(x + l, y);
@@ -119,10 +123,10 @@ void SWSpanBrush::BrushH(int32_t x, int32_t y, int32_t length,
         color = color_filter_->FilterColor(color);
       }
 
-      pm_colors[l] = color;
+      row_colors_[l] = color;
     }
 
-    render_target_.BlendPixelH(x, y, pm_colors.data(), length, blend_,
+    render_target_.BlendPixelH(x, y, row_colors_.data(), length, blend_,
                                coverage);
   }
 }
