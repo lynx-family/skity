@@ -77,6 +77,10 @@ class SWSpanBrush {
   BlendMode blend_;
   uint8_t global_alpha_;
   SWRenderTarget render_target_;
+  // Dense color row shared by every span of one draw: produced per span and
+  // handed to the target in a single blend call, so the scalar path never
+  // materializes a heap buffer per span.
+  std::vector<PMColor> row_colors_;
 };
 
 class SolidColorBrush : public SWSpanBrush {

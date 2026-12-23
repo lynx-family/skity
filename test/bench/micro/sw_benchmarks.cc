@@ -471,9 +471,9 @@ BENCHMARK(BM_SWGradientSpanBrush)->Unit(benchmark::kMicrosecond);
 
 // Full-screen gradient fill under an advanced blend mode: rides the staged
 // path (fetch kernels into dense color rows, then the per-pixel-src
-// engines). The _Legacy arm runs the scalar gradient brush chain in the same
-// binary for the end-to-end comparison.
-#ifdef SKITY_SW_ACCEL
+// engines) when the accelerator is on, and is the scalar gradient brush
+// chain end to end without it. The _Legacy arm forces the scalar chain in
+// an accelerator build for the side-by-side comparison.
 static void BM_SWDrawGradientMultiply(benchmark::State& state) {
   skity::Bitmap bitmap(400, 300, skity::AlphaType::kPremul_AlphaType);
   auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
@@ -502,6 +502,7 @@ static void BM_SWDrawGradientMultiply(benchmark::State& state) {
 }
 BENCHMARK(BM_SWDrawGradientMultiply)->Unit(benchmark::kMicrosecond);
 
+#ifdef SKITY_SW_ACCEL
 static void BM_SWDrawGradientMultiplyLegacy(benchmark::State& state) {
   skity::Bitmap bitmap(400, 300, skity::AlphaType::kPremul_AlphaType);
   auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);

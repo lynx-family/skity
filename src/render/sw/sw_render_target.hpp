@@ -37,6 +37,16 @@ class SWRenderTarget {
  private:
   bool FastBlend(uint32_t x, uint32_t y, Color color, BlendMode blend);
 
+  // True when a row can blend straight against the pixel buffer (premul
+  // ColorType::kRGBA, in bounds); the per-pixel path stays for everything
+  // else (unpremul or non-RGBA surfaces, rows that leave the surface).
+  bool BlendRowDirect(uint32_t x, uint32_t y, uint32_t len) const;
+
+  // One pixel of that row lane: BlendPixel's shortcut and formula applied to
+  // an already resolved destination word.
+  void BlendPixelDirect(uint32_t* dst, uint32_t x, uint32_t y, PMColor src,
+                        BlendMode blend, uint8_t coverage);
+
 #if !defined(SKITY_SW_ACCEL) && \
     (defined(SKITY_ARM_NEON) || defined(SKITY_X86_SSE2))
   uint32_t* GetBlendDestination(uint32_t x, uint32_t y, uint32_t len,

@@ -421,6 +421,70 @@ TEST(SWCanvas, CoverageInterpolatesClearAndPlusWithDestination) {
   EXPECT_EQ(bitmap.GetPixel(2, 0), ColorSetRGB(192, 0, 0));
 }
 
+// The direct kRGBA row lane of BlendPixelH must write the same words as the
+// per-pixel path: the same source row is blended once with a length that fits
+// the surface and once with a length that runs past its right edge (per-pixel
+// path, which clips), for every blend mode and a few coverage values.
+TEST(SWCanvas, BlendPixelHDirectRowMatchesPerPixelPath) {
+  using namespace skity;
+  constexpr uint32_t kWidth = 48;
+  constexpr uint32_t kRows = 2;
+  constexpr uint32_t kX = 8;
+  constexpr uint32_t kLen = 32;
+  constexpr uint32_t kOverrun = 20;
+
+  uint32_t seed = 20261223u;
+  auto next = [&]() {
+    seed = seed * 1664525u + 1013904223u;
+    return seed >> 8;
+  };
+  auto premul = [&]() {
+    const uint32_t a = next() % 256;
+    return ColorSetARGB(a, next() % (a + 1), next() % (a + 1),
+                        next() % (a + 1));
+  };
+
+  std::vector<PMColor> sources(kLen + kOverrun);
+  for (auto& color : sources) {
+    color = premul();
+  }
+
+  Bitmap direct(kWidth, kRows, kPremul_AlphaType);
+  Bitmap clipped(kWidth, kRows, kPremul_AlphaType);
+
+  for (int m = 0; m <= static_cast<int>(BlendMode::kLastMode); m++) {
+    const BlendMode mode = static_cast<BlendMode>(m);
+    for (const uint8_t coverage : {255, 128, 1}) {
+      for (uint32_t y = 0; y < kRows; y++) {
+        for (uint32_t x = 0; x < kWidth; x++) {
+          const Color dst = premul();
+          direct.SetPixel(x, y, dst);
+          clipped.SetPixel(x, y, dst);
+        }
+      }
+
+      SWRenderTarget direct_target(&direct);
+      SWRenderTarget clipped_target(&clipped);
+      direct_target.BlendPixelH(kX, 0, sources.data(), kLen, mode, coverage);
+      clipped_target.BlendPixelH(kX, 0, sources.data(), kLen + kOverrun, mode,
+                                 coverage);
+      direct_target.BlendPixelH(kX, 1, sources[0], kLen, mode, coverage);
+      clipped_target.BlendPixelH(kX, 1, sources[0], kLen + kOverrun, mode,
+                                 coverage);
+
+      // Both calls cover [kX, kX + kLen) with the same sources; the pixels
+      // past that only the overrunning call reaches.
+      for (uint32_t y = 0; y < kRows; y++) {
+        for (uint32_t x = kX; x < kX + kLen; x++) {
+          EXPECT_EQ(direct.GetPixel(x, y), clipped.GetPixel(x, y))
+              << "mode " << m << " coverage " << static_cast<int>(coverage)
+              << " at " << x << "," << y;
+        }
+      }
+    }
+  }
+}
+
 TEST(SWCanvas, ImageCoverageFollowsPaintOpacityAndColorFilter) {
   using namespace skity;
   Bitmap source(1, 1, kPremul_AlphaType);

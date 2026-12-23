@@ -90,6 +90,19 @@ void SWRenderTarget::BlendPixelH(uint32_t x, uint32_t y,
   }
 #endif
 
+  if (BlendRowDirect(x, y, len)) {
+    if (coverage == 0) {
+      return;
+    }
+    uint32_t* dst32 = reinterpret_cast<uint32_t*>(
+        pixel_addr_ + static_cast<size_t>(y) * bitmap_->RowBytes() +
+        static_cast<size_t>(x) * 4);
+    for (uint32_t i = 0; i < len; i++) {
+      BlendPixelDirect(dst32 + i, x + i, y, pm_colors[i], blend, coverage);
+    }
+    return;
+  }
+
   for (uint32_t i = 0; i < len; i++) {
     BlendPixel(x + i, y, pm_colors[i], blend, coverage);
   }
@@ -107,8 +120,55 @@ void SWRenderTarget::BlendPixelH(uint32_t x, uint32_t y, PMColor pm_color,
   }
 #endif
 
+  if (BlendRowDirect(x, y, len)) {
+    if (coverage == 0) {
+      return;
+    }
+    uint32_t* dst32 = reinterpret_cast<uint32_t*>(
+        pixel_addr_ + static_cast<size_t>(y) * bitmap_->RowBytes() +
+        static_cast<size_t>(x) * 4);
+    for (uint32_t i = 0; i < len; i++) {
+      BlendPixelDirect(dst32 + i, x + i, y, pm_color, blend, coverage);
+    }
+    return;
+  }
+
   for (uint32_t i = 0; i < len; i++) {
     BlendPixel(x + i, y, pm_color, blend, coverage);
+  }
+}
+
+// Premul ColorType::kRGBA rows blend straight against the pixel buffer: the
+// brush has already clamped its spans, so the per-pixel GetPixel/SetPixel and
+// bounds machinery only remains for the formats this lane cannot serve
+// (unpremul or non-RGBA surfaces, rows that leave the surface).
+bool SWRenderTarget::BlendRowDirect(uint32_t x, uint32_t y,
+                                    uint32_t len) const {
+  return pixel_addr_ != nullptr && len != 0 &&
+         bitmap_->GetColorType() == ColorType::kRGBA &&
+         bitmap_->GetAlphaType() == kPremul_AlphaType &&
+         y < bitmap_->Height() && x < bitmap_->Width() &&
+         len <= bitmap_->Width() - x &&
+         // Rows in a caller-supplied pixmap may have unaligned padding.
+         (reinterpret_cast<uintptr_t>(pixel_addr_) +
+          static_cast<size_t>(y) * bitmap_->RowBytes()) %
+                 alignof(uint32_t) ==
+             0;
+}
+
+void SWRenderTarget::BlendPixelDirect(uint32_t* dst, uint32_t x, uint32_t y,
+                                      PMColor src, BlendMode blend,
+                                      uint8_t coverage) {
+  // The chain BlendPixel applies on a premul surface. FastBlend keeps writing
+  // through SetPixel, which stores its shortcuts verbatim.
+  if (coverage == 255 && FastBlend(x, y, src, blend)) {
+    return;
+  }
+  const PMColor dst_pm = PMColorSwapRB(*dst);
+  const PMColor result =
+      ApplyCoverage(PorterDuffBlend(src, dst_pm, blend), dst_pm, coverage);
+  if (result != dst_pm) {
+    *dst = PMColorSwapRB(result);
   }
 }
 
