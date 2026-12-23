@@ -166,7 +166,7 @@ void WGSLRRectGeometry::WriteVSMain(std::stringstream& ss) const {
   var stroke_vec: vec2<f32> = vec2<f32>(input.stroke.x);
 
   var r_outer: vec2<f32> = harf_wh + stroke_vec + aa;
-  var r_inner: vec2<f32> = max(harf_wh - stroke_vec - aa, 0.0);
+  var r_inner: vec2<f32> = max(harf_wh - stroke_vec - aa, vec2<f32>(0.0));
   var r_core: vec2<f32> = harf_wh - input.radii;
 
   var diff: vec2<f32> = input.radii - (stroke_vec + aa);

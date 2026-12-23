@@ -878,7 +878,7 @@ TEST(PrecompileDrawTest, PrecompilePathUsesPathWhenGPUTessellationDisabled) {
 TEST(PrecompileDrawTest, PrecompileRRectUsesSolidVertexColor) {
   FakeGPUContext context;
   ASSERT_TRUE(context.Init());
-  context.SetEnableSimpleShapePipeline(true);
+  EXPECT_TRUE(context.IsEnableSimpleShapePipeline());
   auto* device = context.device();
   ASSERT_NE(device, nullptr);
 
@@ -970,6 +970,7 @@ TEST(PrecompileDrawTest,
      PrecompileRRectFallsBackToPathWhenSimpleShapeDisabled) {
   FakeGPUContext context;
   ASSERT_TRUE(context.Init());
+  context.SetEnableSimpleShapePipeline(false);
   auto* device = context.device();
   ASSERT_NE(device, nullptr);
 
@@ -1238,7 +1239,6 @@ TEST(PrecompileDrawTest, PrecompiledConvexPathPipelineIsHitByRealDraw) {
 TEST(PrecompileDrawTest, PrecompiledRRectPipelineIsHitByRealDraw) {
   FakeGPUContext context;
   ASSERT_TRUE(context.Init());
-  context.SetEnableSimpleShapePipeline(true);
 
   Paint paint;
   paint.SetStyle(Paint::kFill_Style);
@@ -1500,7 +1500,6 @@ TEST(SimpleShapeDrawTest, AffinePathsUseRRectPipelineAndMerge) {
                      << " style=" << static_cast<int>(style));
         FakeGPUContext context;
         ASSERT_TRUE(context.Init());
-        context.SetEnableSimpleShapePipeline(true);
         context.SetEnableGPUTessellation(false);
         context.SetEnableMergingDrawCall(true);
         GPUSurfaceDescriptor desc{};
