@@ -26,6 +26,8 @@ constexpr char kSoftwareGoldenFilter[] =
     "ColorSpaceGolden.P3DeclaredStopsPassThroughOnP3Target:"
     "ColorSpaceGolden.AdobeRGBTargetPassthroughAndPaint:"
     "ColorSpaceGolden.AdobeRGBTargetResolvesSRGBImage:"
+    "ColorSpaceGolden.P3TargetSaveLayerComposite:"
+    "ColorSpaceGolden.DeclaredBlendFilterColorResolvesIntoTarget:"
     "ColorSpaceDropShadowGPU.DeclaredShadowMatchesImageOnSRGBTarget:"
     "ColorSpaceDropShadowGPU.LegacyShadowRidesIntoP3Target:"
     "ShapeGolden.DrawEmptyPath:ShapeGolden.DrawDegenerateCubic:"
