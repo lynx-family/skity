@@ -11,6 +11,7 @@
 #include <skity/effect/shader.hpp>
 #include <skity/graphic/bitmap.hpp>
 #include <skity/graphic/color.hpp>
+#include <skity/graphic/color_space.hpp>
 #include <skity/graphic/image.hpp>
 #include <skity/graphic/paint.hpp>
 #include <skity/io/data.hpp>
@@ -54,6 +55,44 @@ void DrawRotatedSaveLayerScene(skity::Bitmap* bitmap,
   canvas->SaveLayer(layer_bounds, skity::Paint{});
   canvas->DrawRect(skity::Rect::MakeXYWH(8.f, 8.f, 16.f, 16.f), paint);
   canvas->Restore();
+}
+
+// A premul RGBA surface whose pixels are encoded in `space` (null = sRGB),
+// the way the software golden environment builds its targets.
+void TagSurface(skity::Bitmap* bitmap,
+                std::shared_ptr<const skity::ColorSpace> space) {
+  bitmap->GetPixmap()->SetColorInfo(skity::AlphaType::kPremul_AlphaType,
+                                    skity::ColorType::kRGBA, std::move(space));
+}
+
+// An unpremul solid image whose color is declared in `space`.
+std::shared_ptr<skity::Image> MakeDeclaredColorImage(
+    skity::Color color, std::shared_ptr<const skity::ColorSpace> space) {
+  auto pixmap = std::make_shared<skity::Pixmap>(8, 8);
+  skity::Bitmap bitmap(pixmap, false);
+  for (uint32_t y = 0; y < 8; ++y) {
+    for (uint32_t x = 0; x < 8; ++x) {
+      bitmap.SetPixel(x, y, color);
+    }
+  }
+  pixmap->SetColorInfo(skity::kUnpremul_AlphaType, skity::ColorType::kRGBA,
+                       std::move(space));
+  return skity::Image::MakeImage(pixmap);
+}
+
+void DrawWideGamutImage(skity::Bitmap* bitmap, bool in_layer) {
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(bitmap);
+  ASSERT_TRUE(canvas);
+
+  auto p3_red = MakeDeclaredColorImage(skity::ColorSetARGB(255, 255, 0, 0),
+                                       skity::ColorSpace::DisplayP3());
+  if (in_layer) {
+    canvas->SaveLayer(skity::Rect::MakeWH(8.f, 8.f), skity::Paint{});
+  }
+  canvas->DrawImage(p3_red, 0, 0);
+  if (in_layer) {
+    canvas->Restore();
+  }
 }
 
 }  // namespace
@@ -275,6 +314,115 @@ TEST(SWCanvas, ResetMatrixInsideSmallScaleLayerUsesGlobalMatrix) {
   canvas->Restore();
 
   EXPECT_EQ(bitmap.GetPixel(30, 30), skity::Color_RED);
+}
+
+// A layer is tagged with the target's color space: content declared in that
+// space composites back as the same bytes as a direct draw instead of taking
+// a detour through sRGB.
+TEST(SWCanvas, SaveLayerKeepsTargetColorSpace) {
+  skity::Bitmap direct(8, 8, skity::AlphaType::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  skity::Bitmap layered(8, 8, skity::AlphaType::kPremul_AlphaType,
+                        skity::ColorType::kRGBA);
+  TagSurface(&direct, skity::ColorSpace::DisplayP3());
+  TagSurface(&layered, skity::ColorSpace::DisplayP3());
+
+  DrawWideGamutImage(&direct, false);
+  DrawWideGamutImage(&layered, true);
+
+  for (uint32_t y = 0; y < 8; ++y) {
+    for (uint32_t x = 0; x < 8; ++x) {
+      ASSERT_EQ(layered.GetPixel(x, y), direct.GetPixel(x, y))
+          << "x=" << x << " y=" << y;
+    }
+  }
+  EXPECT_EQ(direct.GetPixel(4, 4), skity::ColorSetARGB(255, 255, 0, 0));
+}
+
+// A blend filter color is re-encoded from its declared space into the
+// target's before it is blended, on every brush that can carry the filter.
+// The paint blends with kSrc, so the resolved bytes are read back directly.
+TEST(SWCanvas, BlendFilterColorResolvesIntoTargetSpace) {
+  const std::shared_ptr<const skity::ColorSpace> spaces[] = {
+      nullptr, skity::ColorSpace::DisplayP3()};
+  const skity::Color4f colors[] = {{0.7f, 0.4f, 0.2f, 1.f},
+                                   {1.f, 0.f, 0.f, 0.5f}};
+  for (const auto& target : spaces) {
+    for (const auto& declared : spaces) {
+      for (const auto& color : colors) {
+        SCOPED_TRACE(testing::Message()
+                     << "target=" << (target ? "P3" : "sRGB") << " declared="
+                     << (declared ? "P3" : "sRGB") << " color=" << color.r
+                     << "," << color.g << "," << color.b << "," << color.a);
+
+        skity::Bitmap bitmap(48, 8, skity::AlphaType::kPremul_AlphaType,
+                             skity::ColorType::kRGBA);
+        TagSurface(&bitmap, target);
+        auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+        ASSERT_TRUE(canvas);
+        canvas->Clear(skity::Color_WHITE);
+
+        skity::Paint solid;
+        solid.SetColor(skity::Color_GREEN);
+        solid.SetBlendMode(skity::BlendMode::kSrc);
+        solid.SetColorFilter(skity::ColorFilters::Blend(
+            color, skity::BlendMode::kSrc, declared));
+        canvas->DrawRect(skity::Rect::MakeXYWH(0.f, 0.f, 8.f, 8.f), solid);
+
+        skity::Bitmap source(1, 1, skity::kPremul_AlphaType);
+        source.SetPixel(0, 0, skity::Color_BLUE);
+        skity::Paint imaged = solid;
+        imaged.SetShader(skity::Shader::MakeShader(
+            skity::Image::MakeImage(source.GetPixmap())));
+        canvas->DrawRect(skity::Rect::MakeXYWH(8.f, 0.f, 8.f, 8.f), imaged);
+
+        const skity::Point pts[2] = {{16.f, 0.f, 0.f, 1.f},
+                                     {24.f, 8.f, 0.f, 1.f}};
+        const skity::Vec4 stops[2] = {{0.f, 0.f, 1.f, 1.f},
+                                      {0.f, 1.f, 0.f, 1.f}};
+        skity::Paint gradient = solid;
+        gradient.SetShader(skity::Shader::MakeLinear(pts, stops, nullptr, 2));
+        canvas->DrawRect(skity::Rect::MakeXYWH(16.f, 0.f, 8.f, 8.f), gradient);
+
+        // Coincident points collapse the gradient to its last stop color.
+        const skity::Point same[2] = {{28.f, 4.f, 0.f, 1.f},
+                                      {28.f, 4.f, 0.f, 1.f}};
+        skity::Paint collapsed = solid;
+        collapsed.SetShader(skity::Shader::MakeLinear(same, stops, nullptr, 2));
+        canvas->DrawRect(skity::Rect::MakeXYWH(24.f, 0.f, 8.f, 8.f), collapsed);
+
+        // Inside a composed filter the blend color resolves the same way,
+        // at either end of the chain: a kSrc blend replaces whatever the
+        // matrix stage feeds it, and the matrix scales what it outputs.
+        const float halve_red[20] = {
+            0.5f, 0, 0, 0, 32.f / 255.f, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+            0,    0, 1, 0};
+        const auto matrix = skity::ColorFilters::Matrix(halve_red);
+        const auto blend =
+            skity::ColorFilters::Blend(color, skity::BlendMode::kSrc, declared);
+        skity::Paint blend_first = solid;
+        blend_first.SetColorFilter(skity::ColorFilters::Compose(matrix, blend));
+        canvas->DrawRect(skity::Rect::MakeXYWH(32.f, 0.f, 8.f, 8.f),
+                         blend_first);
+
+        skity::Paint matrix_first = solid;
+        matrix_first.SetColorFilter(
+            skity::ColorFilters::Compose(blend, matrix));
+        canvas->DrawRect(skity::Rect::MakeXYWH(40.f, 0.f, 8.f, 8.f),
+                         matrix_first);
+
+        const skity::Color expected =
+            skity::ColorToPMColor(skity::Color4fToColor(
+                skity::ColorSpace::Convert(declared, color, target)));
+        EXPECT_EQ(bitmap.GetPixel(4, 4), expected);
+        EXPECT_EQ(bitmap.GetPixel(12, 4), expected);
+        EXPECT_EQ(bitmap.GetPixel(20, 4), expected);
+        EXPECT_EQ(bitmap.GetPixel(28, 4), expected);
+        EXPECT_EQ(bitmap.GetPixel(36, 4), matrix->FilterColor(expected));
+        EXPECT_EQ(bitmap.GetPixel(44, 4), expected);
+      }
+    }
+  }
 }
 
 TEST(SWCanvas, StrokeThenFillDrawsFillAfterStroke) {
