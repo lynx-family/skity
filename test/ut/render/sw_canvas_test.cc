@@ -57,6 +57,24 @@ void DrawRotatedSaveLayerScene(skity::Bitmap* bitmap,
   canvas->Restore();
 }
 
+template <typename Scene>
+void RenderScene(skity::Bitmap* bitmap, Scene scene) {
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(bitmap);
+  ASSERT_TRUE(canvas);
+  scene(canvas.get());
+}
+
+void ExpectSamePixels(skity::Bitmap& actual, skity::Bitmap& expected) {
+  ASSERT_EQ(actual.Width(), expected.Width());
+  ASSERT_EQ(actual.Height(), expected.Height());
+  for (uint32_t y = 0; y < actual.Height(); ++y) {
+    for (uint32_t x = 0; x < actual.Width(); ++x) {
+      ASSERT_EQ(actual.GetPixel(x, y), expected.GetPixel(x, y))
+          << "x=" << x << " y=" << y;
+    }
+  }
+}
+
 // A premul RGBA surface whose pixels are encoded in `space` (null = sRGB),
 // the way the software golden environment builds its targets.
 void TagSurface(skity::Bitmap* bitmap,
@@ -314,6 +332,209 @@ TEST(SWCanvas, ResetMatrixInsideSmallScaleLayerUsesGlobalMatrix) {
   canvas->Restore();
 
   EXPECT_EQ(bitmap.GetPixel(30, 30), skity::Color_RED);
+}
+
+// Draws two antialiased shapes inside `layer_bounds`, through a layer or
+// straight onto the target.
+void DrawLayerContent(skity::Canvas* canvas, const skity::Rect& layer_bounds,
+                      bool in_layer) {
+  skity::Paint paint;
+  paint.SetAntiAlias(true);
+  if (in_layer) {
+    canvas->SaveLayer(layer_bounds, skity::Paint{});
+  }
+  paint.SetColor(skity::Color_RED);
+  canvas->DrawCircle(14.6f, 12.7f, 7.4f, paint);
+  paint.SetColor(skity::Color_BLUE);
+  canvas->DrawRect(skity::Rect::MakeXYWH(9.3f, 8.1f, 11.7f, 9.9f), paint);
+  if (in_layer) {
+    canvas->Restore();
+  }
+}
+
+// A layer is device-aligned: its content rasterizes on the same pixel grid
+// as a direct draw and composites back 1:1, so layer bounds that do not sit
+// on pixel edges neither shift nor resample the result. Integer sizes at a
+// fractional origin are the case that used to stretch the layer bitmap over
+// one pixel too many.
+TEST(SWCanvas, SaveLayerMatchesDirectDrawing) {
+  const skity::Rect layer_bounds =
+      skity::Rect::MakeXYWH(5.2f, 4.4f, 20.f, 17.f);
+  skity::Bitmap direct(32, 32, skity::AlphaType::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  skity::Bitmap layered(32, 32, skity::AlphaType::kPremul_AlphaType,
+                        skity::ColorType::kRGBA);
+  RenderScene(&direct, [&](skity::Canvas* canvas) {
+    DrawLayerContent(canvas, layer_bounds, false);
+  });
+  RenderScene(&layered, [&](skity::Canvas* canvas) {
+    DrawLayerContent(canvas, layer_bounds, true);
+  });
+  ExpectSamePixels(layered, direct);
+}
+
+// The same holds under any CTM: the layer bitmap is in device space, so a
+// rotated layer composites back exactly where its content was rasterized.
+TEST(SWCanvas, SaveLayerUnderRotationMatchesDirectDrawing) {
+  const skity::Rect layer_bounds =
+      skity::Rect::MakeXYWH(-6.2f, -5.4f, 12.f, 11.f);
+  auto scene = [&](skity::Canvas* canvas, bool in_layer) {
+    canvas->Translate(16.3f, 15.7f);
+    canvas->Rotate(30.f);
+    skity::Paint paint;
+    paint.SetAntiAlias(true);
+    paint.SetColor(skity::Color_RED);
+    if (in_layer) {
+      canvas->SaveLayer(layer_bounds, skity::Paint{});
+    }
+    canvas->DrawCircle(0.f, 0.f, 4.5f, paint);
+    if (in_layer) {
+      canvas->Restore();
+    }
+  };
+  skity::Bitmap direct(32, 32, skity::AlphaType::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  skity::Bitmap layered(32, 32, skity::AlphaType::kPremul_AlphaType,
+                        skity::ColorType::kRGBA);
+  RenderScene(&direct, [&](skity::Canvas* canvas) { scene(canvas, false); });
+  RenderScene(&layered, [&](skity::Canvas* canvas) { scene(canvas, true); });
+  ExpectSamePixels(layered, direct);
+}
+
+// A layer whose restore paint carries an image filter keeps its content,
+// and SetMatrix / ResetMatrix inside it keep addressing device pixels.
+TEST(SWCanvas, SaveLayerWithImageFilterKeepsContent) {
+  skity::Bitmap bitmap(48, 32, skity::AlphaType::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  RenderScene(&bitmap, [](skity::Canvas* canvas) {
+    canvas->Clear(skity::Color_GREEN);
+    canvas->Translate(20.f, 0.f);
+
+    skity::Paint layer_paint;
+    layer_paint.SetImageFilter(
+        skity::ImageFilters::MatrixTransform(skity::Matrix{}));
+    canvas->SaveLayer(skity::Rect::MakeWH(100000.f, 100000.f), layer_paint);
+
+    skity::Paint paint;
+    paint.SetColor(skity::Color_RED);
+    canvas->SetMatrix(skity::Matrix::Translate(24.f, 0.f));
+    canvas->DrawRect(skity::Rect::MakeXYWH(0.f, 4.f, 8.f, 8.f), paint);
+
+    paint.SetColor(skity::Color_BLUE);
+    canvas->ResetMatrix();
+    canvas->DrawRect(skity::Rect::MakeXYWH(28.f, 16.f, 8.f, 8.f), paint);
+    canvas->Restore();
+
+    paint.SetColor(skity::Color_WHITE);
+    canvas->DrawRect(skity::Rect::MakeXYWH(0.f, 24.f, 8.f, 8.f), paint);
+  });
+  EXPECT_EQ(bitmap.GetPixel(28, 8), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(10, 8), skity::Color_GREEN);
+  EXPECT_EQ(bitmap.GetPixel(32, 20), skity::Color_BLUE);
+  EXPECT_EQ(bitmap.GetPixel(44, 20), skity::Color_GREEN);
+  EXPECT_EQ(bitmap.GetPixel(24, 28), skity::Color_WHITE);
+  EXPECT_EQ(bitmap.GetPixel(4, 28), skity::Color_GREEN);
+}
+
+// The image filter of a restore paint works in local units, like on the
+// GPU: under a 4x scale a 3-unit shift moves the layer 12 device pixels.
+TEST(SWCanvas, SaveLayerImageFilterWorksInLocalUnits) {
+  skity::Bitmap bitmap(48, 48, skity::AlphaType::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  RenderScene(&bitmap, [](skity::Canvas* canvas) {
+    canvas->Clear(skity::Color_GREEN);
+    skity::Paint layer_paint;
+    layer_paint.SetImageFilter(skity::ImageFilters::MatrixTransform(
+        skity::Matrix::Translate(3.f, 0.f)));
+    canvas->Scale(4.f, 4.f);
+    canvas->SaveLayer(skity::Rect::MakeWH(12.f, 12.f), layer_paint);
+
+    skity::Paint paint;
+    paint.SetColor(skity::Color_RED);
+    // Device 8..24 x 16..32 before the shift.
+    canvas->DrawRect(skity::Rect::MakeXYWH(2.f, 4.f, 4.f, 4.f), paint);
+    canvas->Restore();
+  });
+  EXPECT_EQ(bitmap.GetPixel(10, 24), skity::Color_GREEN);
+  EXPECT_EQ(bitmap.GetPixel(18, 24), skity::Color_GREEN);
+  EXPECT_EQ(bitmap.GetPixel(24, 24), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(34, 24), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(38, 24), skity::Color_GREEN);
+}
+
+// Nested layers composite in place, each onto the layer below it.
+TEST(SWCanvas, NestedSaveLayersCompositeInPlace) {
+  skity::Bitmap bitmap(40, 30, skity::AlphaType::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  RenderScene(&bitmap, [](skity::Canvas* canvas) {
+    canvas->Clear(skity::Color_GREEN);
+    canvas->Translate(20.f, 0.f);
+
+    skity::Paint paint;
+    paint.SetColor(skity::Color_RED);
+    canvas->SaveLayer(skity::Rect::MakeWH(20.f, 30.f), skity::Paint{});
+    canvas->DrawRect(skity::Rect::MakeWH(20.f, 30.f), paint);
+
+    paint.SetColor(skity::Color_BLUE);
+    canvas->SaveLayer(skity::Rect::MakeXYWH(4.f, 4.f, 12.f, 12.f),
+                      skity::Paint{});
+    canvas->DrawRect(skity::Rect::MakeXYWH(4.f, 4.f, 12.f, 12.f), paint);
+    canvas->Restore();
+    canvas->Restore();
+  });
+  EXPECT_EQ(bitmap.GetPixel(10, 10), skity::Color_GREEN);
+  EXPECT_EQ(bitmap.GetPixel(22, 10), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(28, 10), skity::Color_BLUE);
+  EXPECT_EQ(bitmap.GetPixel(38, 10), skity::Color_RED);
+}
+
+// A layer entirely outside the surface clips its content away.
+TEST(SWCanvas, SaveLayerOutsideSurfaceDropsContent) {
+  skity::Bitmap bitmap(16, 16, skity::AlphaType::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  RenderScene(&bitmap, [](skity::Canvas* canvas) {
+    canvas->Clear(skity::Color_GREEN);
+    canvas->SaveLayer(skity::Rect::MakeXYWH(100.f, 100.f, 20.f, 20.f),
+                      skity::Paint{});
+    skity::Paint paint;
+    paint.SetColor(skity::Color_RED);
+    canvas->DrawRect(skity::Rect::MakeWH(400.f, 400.f), paint);
+    canvas->Restore();
+  });
+  for (uint32_t y = 0; y < 16; ++y) {
+    for (uint32_t x = 0; x < 16; ++x) {
+      ASSERT_EQ(bitmap.GetPixel(x, y), skity::Color_GREEN)
+          << "x=" << x << " y=" << y;
+    }
+  }
+}
+
+// A layer nested in another one but outside its bounds never gets its own
+// layer (the base class rejects it); its content is dropped and the
+// enclosing layer still composites.
+TEST(SWCanvas, EmptySaveLayerInsideLayerKeepsOuterLayer) {
+  skity::Bitmap bitmap(40, 30, skity::AlphaType::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  RenderScene(&bitmap, [](skity::Canvas* canvas) {
+    canvas->Clear(skity::Color_GREEN);
+    skity::Paint paint;
+    paint.SetColor(skity::Color_RED);
+    canvas->SaveLayer(skity::Rect::MakeWH(40.f, 30.f), skity::Paint{});
+    canvas->DrawRect(skity::Rect::MakeXYWH(0.f, 0.f, 10.f, 30.f), paint);
+
+    canvas->SaveLayer(skity::Rect::MakeXYWH(100.f, 100.f, 20.f, 20.f),
+                      skity::Paint{});
+    paint.SetColor(skity::Color_BLUE);
+    canvas->DrawRect(skity::Rect::MakeWH(400.f, 400.f), paint);
+    canvas->Restore();
+
+    paint.SetColor(skity::Color_RED);
+    canvas->DrawRect(skity::Rect::MakeXYWH(30.f, 0.f, 10.f, 30.f), paint);
+    canvas->Restore();
+  });
+  EXPECT_EQ(bitmap.GetPixel(5, 15), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(35, 15), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(20, 15), skity::Color_GREEN);
 }
 
 // A layer is tagged with the target's color space: content declared in that

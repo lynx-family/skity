@@ -420,8 +420,39 @@ void SWCanvas::OnSaveLayer(const Rect& bounds, const Paint& paint) {
   Rect rel_bounds{};
   canvas_matrix.MapRect(&rel_bounds, layer_bounds);
 
+  // No layer to restore. Outside a layer this state carries the decision
+  // until the restore; inside one the enclosing layer's canvas owns the
+  // matching save (see OnSave), so only that one is kept.
+  auto abandon_layer = [this] {
+    if (PeekLayerStack()) {
+      state_stack_.pop_back();
+    } else {
+      CurrentState()->has_layer = false;
+    }
+  };
+
+  if (layer_bounds.IsEmpty()) {
+    // Nothing of the layer reaches the clip: drop its content until the
+    // restore, the way a layer rejected by the base class does.
+    abandon_layer();
+    this->ClipRect(Rect::MakeEmpty());
+    return;
+  }
+
+  // Layers are device-aligned. The layer bitmap starts on a whole device
+  // pixel, so its content rasterizes on the same grid as a direct draw and
+  // the composite is an exact 1:1 blit.
+  rel_bounds = Rect::MakeLTRB(
+      std::floor(rel_bounds.Left()), std::floor(rel_bounds.Top()),
+      std::ceil(rel_bounds.Right()), std::ceil(rel_bounds.Bottom()));
+
   auto layer =
       GenerateLayer(rel_bounds, layer_bounds, target_canvas->global_offset_);
+  if (layer == nullptr) {
+    // The layer bitmap could not be allocated: keep drawing on the target.
+    abandon_layer();
+    return;
+  }
 
   layer->paint = paint;
 }
@@ -948,6 +979,10 @@ void SWCanvas::DrawFiltered(const Rect& bounds, const Paint& paint, Draw draw) {
     return;
   }
   SWCanvas surface(&bitmap);
+  // A layer composite arrives through the drawing-layer path, whose shader
+  // maps the layer bitmap (device space) over the device bounds of its
+  // rect. The filter surface has to read that shader the same way.
+  surface.drawing_layer_ = IsDrawingLayer();
   surface.Translate(-filter_bounds.Left(), -filter_bounds.Top());
   Paint source = paint;
   source.SetImageFilter(nullptr);
@@ -1023,6 +1058,13 @@ SWCanvas::LayerState* SWCanvas::GenerateLayer(Rect const& rel_bounds,
       std::make_unique<LayerState>(rel_bounds, log_bounds));
 
   layer_stack_.back()->Init(this, offset);
+
+  if (layer_stack_.back()->bitmap->GetPixelAddr() == nullptr) {
+    // The bitmap allocation failed: drop the layer so the caller keeps
+    // drawing on its target instead of losing the content.
+    layer_stack_.pop_back();
+    return nullptr;
+  }
 
   return layer_stack_.back().get();
 }
