@@ -233,8 +233,8 @@ void ImageFilterBase::BlurBitmapToCanvas(Canvas* canvas, Bitmap& bitmap,
   if (!InheritColorSpace(filtered_bitmap, bitmap)) {
     return;
   }
-  SWStackBlur(&bitmap, &filtered_bitmap,
-              std::round(std::max(radius_x, radius_y)))
+  SWStackBlur(&bitmap, &filtered_bitmap, std::round(radius_x),
+              std::round(radius_y))
       .Blur();
   canvas->DrawImage(Image::MakeImage(filtered_bitmap.GetPixmap()),
                     filter_bounds, &paint);
@@ -325,8 +325,8 @@ void DropShadowImageFilter::OnFilter(Canvas* canvas, Bitmap& bitmap,
                                      const Rect& filter_bounds,
                                      const Paint& paint) const {
   Bitmap filtered_bitmap(bitmap.Width(), bitmap.Height());
-  SWStackBlur(&bitmap, &filtered_bitmap,
-              std::round(std::max(radius_x_, radius_y_)))
+  SWStackBlur(&bitmap, &filtered_bitmap, std::round(radius_x_),
+              std::round(radius_y_))
       .Blur();
 
   const auto& target = bitmap.GetPixmap()->GetColorSpace();

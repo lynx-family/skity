@@ -462,6 +462,76 @@ TEST(SWCanvas, SaveLayerImageFilterWorksInLocalUnits) {
   EXPECT_EQ(bitmap.GetPixel(38, 24), skity::Color_GREEN);
 }
 
+// A blur with sigma 0 on one axis leaves that axis untouched, like on the
+// GPU. The bar is blurred through a layer it does not fill, and sigma 6 is
+// a halo of about 10 pixels.
+TEST(SWCanvas, BlurImageFilterUsesEachAxisSigma) {
+  const auto render = [](float sigma_x, float sigma_y, const skity::Rect& bar) {
+    auto bitmap = std::make_shared<skity::Bitmap>(
+        64, 64, skity::AlphaType::kPremul_AlphaType, skity::ColorType::kRGBA);
+    RenderScene(bitmap.get(), [sigma_x, sigma_y, &bar](skity::Canvas* canvas) {
+      skity::Paint layer_paint;
+      layer_paint.SetImageFilter(skity::ImageFilters::Blur(sigma_x, sigma_y));
+      canvas->SaveLayer(skity::Rect::MakeXYWH(4.f, 4.f, 56.f, 56.f),
+                        layer_paint);
+
+      skity::Paint paint;
+      paint.SetColor(skity::Color_RED);
+      canvas->DrawRect(bar, paint);
+      canvas->Restore();
+    });
+    return bitmap;
+  };
+
+  // Horizontal blur only: the halo spreads left and right of the bar, and
+  // its top and bottom edges stay sharp.
+  auto horizontal =
+      render(6.f, 0.f, skity::Rect::MakeXYWH(16.f, 24.f, 32.f, 8.f));
+  EXPECT_NE(horizontal->GetPixel(10, 28), skity::Color_TRANSPARENT);
+  EXPECT_NE(horizontal->GetPixel(53, 28), skity::Color_TRANSPARENT);
+  EXPECT_EQ(horizontal->GetPixel(4, 28), skity::Color_TRANSPARENT);
+  EXPECT_EQ(horizontal->GetPixel(32, 24), skity::Color_RED);
+  EXPECT_EQ(horizontal->GetPixel(32, 31), skity::Color_RED);
+  EXPECT_EQ(horizontal->GetPixel(32, 22), skity::Color_TRANSPARENT);
+  EXPECT_EQ(horizontal->GetPixel(32, 33), skity::Color_TRANSPARENT);
+
+  // Vertical blur only: the halo spreads above and below the bar, and its
+  // left and right edges stay sharp.
+  auto vertical =
+      render(0.f, 6.f, skity::Rect::MakeXYWH(24.f, 16.f, 8.f, 32.f));
+  EXPECT_NE(vertical->GetPixel(28, 10), skity::Color_TRANSPARENT);
+  EXPECT_NE(vertical->GetPixel(28, 53), skity::Color_TRANSPARENT);
+  EXPECT_EQ(vertical->GetPixel(28, 4), skity::Color_TRANSPARENT);
+  EXPECT_EQ(vertical->GetPixel(24, 32), skity::Color_RED);
+  EXPECT_EQ(vertical->GetPixel(31, 32), skity::Color_RED);
+  EXPECT_EQ(vertical->GetPixel(22, 32), skity::Color_TRANSPARENT);
+  EXPECT_EQ(vertical->GetPixel(33, 32), skity::Color_TRANSPARENT);
+}
+
+// The shadow of a drop shadow is blurred with its own sigmas. The bar is
+// x 16..48, y 24..32; its shadow sits 20 rows lower and has a horizontal
+// halo only.
+TEST(SWCanvas, DropShadowBlursEachAxisWithItsOwnSigma) {
+  skity::Bitmap bitmap(64, 64, skity::AlphaType::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  RenderScene(&bitmap, [](skity::Canvas* canvas) {
+    skity::Paint layer_paint;
+    layer_paint.SetImageFilter(skity::ImageFilters::DropShadow(
+        0.f, 20.f, 6.f, 0.f, skity::Color_BLACK, nullptr));
+    canvas->SaveLayer(skity::Rect::MakeXYWH(4.f, 4.f, 56.f, 56.f), layer_paint);
+
+    skity::Paint paint;
+    paint.SetColor(skity::Color_RED);
+    canvas->DrawRect(skity::Rect::MakeXYWH(16.f, 24.f, 32.f, 8.f), paint);
+    canvas->Restore();
+  });
+  EXPECT_NE(bitmap.GetPixel(10, 48), skity::Color_TRANSPARENT);
+  EXPECT_EQ(bitmap.GetPixel(32, 44), skity::Color_BLACK);
+  EXPECT_EQ(bitmap.GetPixel(32, 51), skity::Color_BLACK);
+  EXPECT_EQ(bitmap.GetPixel(32, 42), skity::Color_TRANSPARENT);
+  EXPECT_EQ(bitmap.GetPixel(32, 28), skity::Color_RED);
+}
+
 // Nested layers composite in place, each onto the layer below it.
 TEST(SWCanvas, NestedSaveLayersCompositeInPlace) {
   skity::Bitmap bitmap(40, 30, skity::AlphaType::kPremul_AlphaType,
