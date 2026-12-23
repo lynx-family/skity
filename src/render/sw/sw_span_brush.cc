@@ -522,10 +522,11 @@ class ConicalGradientColorBrush : public GradientColorBrush {
 #ifdef SKITY_SW_ACCEL
 // Gradient fill through the SIMD accelerator: precomputes the stop table in
 // OnPreBrush and hands the whole span list to sw_accel::FillGradientSpans in
-// one pass. The kernel chain is bit-exact with the scalar brush, so the only
-// accepted configurations are the ones whose legacy math it reproduces;
-// everything else (sweep/conical, other blend modes, unpremul or non-RGBA
-// surfaces, color filters, degenerate gradients) keeps the legacy path.
+// one pass. kSrc/kSrcOver are fused fetch+blend kernels bit-exact with the
+// scalar brush up to the LUT interpolation; every other mode goes through
+// the staged row handoff. Configurations the kernels do not serve
+// (sweep/conical, unpremul or non-RGBA surfaces, color filters, degenerate
+// gradients) keep the legacy path.
 class AcceleratedGradientColorBrush : public GradientColorBrush {
  public:
   AcceleratedGradientColorBrush(std::vector<Span> const& spans, Bitmap* bitmap,
@@ -671,8 +672,7 @@ std::unique_ptr<GradientColorBrush> GradientColorBrush::MakeGradientColorBrush(
     BlendMode blend, Shader::GradientInfo info, Shader::GradientType type,
     const Matrix& device_to_local) {
 #ifdef SKITY_SW_ACCEL
-  if (color_filter == nullptr &&
-      (blend == BlendMode::kSrcOver || blend == BlendMode::kSrc) &&
+  if (color_filter == nullptr && sw_accel::SupportsGradientMode(blend) &&
       (type == Shader::GradientType::kLinear ||
        type == Shader::GradientType::kRadial) &&
       info.colors.size() >= 2 &&
