@@ -65,15 +65,8 @@ static bool TryAccelerateSolidFill(std::vector<Span> const& spans,
       bitmap->GetColorType() != ColorType::kRGBA) {
     return false;
   }
-  // Until the series unifies coverage application with the scalar formula,
-  // only full-coverage runs take the kernels: folding partial coverage into
-  // the source color rounds differently than the #611 destination-coverage
-  // semantics, so AA edge spans stay on the exact scalar path.
-  for (const Span& span : spans) {
-    if (span.cover != 255) {
-      return false;
-    }
-  }
+  // AA edge spans (partial coverage) are handled there too, with the brush's
+  // write-side coverage, so antialiased fills take this path as well.
   // Resolve the fill/stroke color exactly like GenerateBrush's solid branch.
   const auto& bitmap_space = bitmap->GetPixmap()->GetColorSpace();
   Color4f color = stroke ? paint.GetStrokeColor(bitmap_space)

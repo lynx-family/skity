@@ -50,19 +50,20 @@ SW_ACCEL_ENTRY_API bool Available();
 SW_ACCEL_API void SetEnabled(bool enabled);
 SW_ACCEL_API bool IsEnabled();
 
-// Fills a span list into a premul destination with a constant premul color,
-// applying each span's coverage exactly like the legacy SolidColorBrush
-// path (coverage folded into src via AlphaMulQ, then the blend mode). The
+// Fills a span list into a premul destination with a constant premul color.
+// Coverage follows the scalar brush's write-side chain: a full-coverage
+// span blends the color as is; a partial one (an AA edge) blends the full
+// color first and then interpolates the result with the destination by the
+// span's coverage (ApplyCoverage), bit-exactly like the brush. The
 // destination must be ColorType::kRGBA (memory bytes [R, G, B, A],
 // little-endian u32 0xAABBGGRR); src_pm is a PMColor word (0xAARRGGBB).
 // Spans are clamped to [0, width) x [0, height) like SWSpanBrush::Brush.
 //
-// Supported modes today: every Porter-Duff coeff mode (kClear through
-// kScreen, including the kDst no-op). The caller must check IsEnabled()
-// first (the kernels do not read the runtime switch; the state lives in the
-// skity target). Returns false (and does nothing) when the mode is
-// unsupported or the accelerator is unavailable (Validate fuse), in which
-// case the caller must use the legacy brush path.
+// Supported modes today: every blend mode (including the kDst no-op). The
+// caller must check IsEnabled() first (the kernels do not read the runtime
+// switch; the state lives in the skity target). Returns false (and does
+// nothing) when the mode is unsupported or the accelerator is unavailable
+// (Validate fuse), in which case the caller must use the legacy brush path.
 SW_ACCEL_ENTRY_API bool FillSolidSpans(BlendMode mode, uint32_t src_pm,
                                        uint8_t* dst_base, size_t row_bytes,
                                        int32_t width, int32_t height,

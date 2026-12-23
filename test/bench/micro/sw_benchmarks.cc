@@ -391,6 +391,106 @@ static void BM_SWDrawManySmallRects(benchmark::State& state) {
 }
 BENCHMARK(BM_SWDrawManySmallRects)->Unit(benchmark::kMicrosecond);
 
+// Antialiased solid fills: two grids at fractional coordinates, so every rect
+// has partial-coverage edge spans around an antialiased interior. The
+// accelerator used to hand such draws back to the scalar brush as a whole, so
+// the _Legacy arms (kernels disabled) are what these fills cost before.
+static void DrawAARects(benchmark::State& state, int cols, int rows, float w,
+                        float h) {
+  skity::Bitmap bitmap(1000, 800, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  skity::Paint paint;
+  paint.SetColor(skity::Color_BLUE);
+  paint.SetAntiAlias(true);
+
+  std::vector<skity::Rect> rects;
+  rects.reserve(static_cast<size_t>(rows) * cols);
+  for (int r = 0; r < rows; r++) {
+    for (int c = 0; c < cols; c++) {
+      rects.push_back(skity::Rect::MakeXYWH(c * (1000.f / cols) + 0.4f,
+                                            r * (800.f / rows) + 0.6f, w, h));
+    }
+  }
+
+  for (auto _ : state) {
+    for (const skity::Rect& rect : rects) {
+      canvas->DrawRect(rect, paint);
+    }
+  }
+  state.SetItemsProcessed(state.iterations() * rects.size());
+}
+
+static void BM_SWDrawManySmallAARects(benchmark::State& state) {
+  DrawAARects(state, 100, 100, 6.5f, 5.2f);
+}
+BENCHMARK(BM_SWDrawManySmallAARects)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawLargeAARects(benchmark::State& state) {
+  DrawAARects(state, 10, 8, 96.5f, 96.2f);
+}
+BENCHMARK(BM_SWDrawLargeAARects)->Unit(benchmark::kMicrosecond);
+
+#ifdef SKITY_SW_ACCEL
+static void BM_SWDrawManySmallAARects_Legacy(benchmark::State& state) {
+  AccelToggle toggle(false);
+  DrawAARects(state, 100, 100, 6.5f, 5.2f);
+}
+BENCHMARK(BM_SWDrawManySmallAARects_Legacy)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawLargeAARects_Legacy(benchmark::State& state) {
+  AccelToggle toggle(false);
+  DrawAARects(state, 10, 8, 96.5f, 96.2f);
+}
+BENCHMARK(BM_SWDrawLargeAARects_Legacy)->Unit(benchmark::kMicrosecond);
+#endif
+
+// Hairlines: every span is a long partially covered run, the shape that
+// exercises the partial-coverage kernels (the fused SrcOver one, and the
+// staged blend + interpolation of the modes whose kernel is the brush's
+// formula). _Legacy = kernels off.
+static void DrawHairlines(benchmark::State& state, skity::BlendMode mode) {
+  skity::Bitmap bitmap(1000, 800, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  skity::Paint paint;
+  paint.SetColor(skity::ColorSetARGB(200, 30, 90, 220));
+  paint.SetAntiAlias(true);
+  paint.SetBlendMode(mode);
+
+  std::vector<skity::Rect> lines;
+  lines.reserve(400);
+  for (int r = 0; r < 400; r++) {
+    lines.push_back(skity::Rect::MakeXYWH(0.3f, r * 2.f + 0.25f, 999.4f, 0.5f));
+  }
+
+  for (auto _ : state) {
+    for (const skity::Rect& rect : lines) {
+      canvas->DrawRect(rect, paint);
+    }
+  }
+  state.SetItemsProcessed(state.iterations() * lines.size());
+}
+
+#define SKITY_BENCH_HAIRLINES(name, mode)                          \
+  static void BM_SWSolidHairlines##name(benchmark::State& state) { \
+    DrawHairlines(state, skity::BlendMode::mode);                  \
+  }                                                                \
+  BENCHMARK(BM_SWSolidHairlines##name)->Unit(benchmark::kMicrosecond);
+
+SKITY_BENCH_HAIRLINES(, kSrcOver)
+SKITY_BENCH_HAIRLINES(Multiply, kMultiply)
+
+#ifdef SKITY_SW_ACCEL
+#define SKITY_BENCH_HAIRLINES_LEGACY(name, mode)                            \
+  static void BM_SWSolidHairlines##name##_Legacy(benchmark::State& state) { \
+    AccelToggle toggle(false);                                              \
+    DrawHairlines(state, skity::BlendMode::mode);                           \
+  }                                                                         \
+  BENCHMARK(BM_SWSolidHairlines##name##_Legacy)->Unit(benchmark::kMicrosecond);
+
+SKITY_BENCH_HAIRLINES_LEGACY(, kSrcOver)
+SKITY_BENCH_HAIRLINES_LEGACY(Multiply, kMultiply)
+#endif
+
 // Text through the legacy path-rasterization pipeline (M2-2 replaces it with
 // the A8 glyph atlas): per-glyph path load, path rasterization and mask
 // blending at a steady state, with the scaler cache warm.

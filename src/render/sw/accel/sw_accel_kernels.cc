@@ -84,6 +84,19 @@ static inline V RoundMul(V a, V b) {
   return hn::ShiftRight<8>(hn::Add(t, hn::ShiftRight<8>(t)));
 }
 
+// ApplyCoverage's joint round as u16 lanes: PMColorWeightedSum(a, w, b,
+// 255 - w) per channel, the scalar brush's write-side coverage step. The two
+// products are complementary, so the joint sum decomposes exactly into
+// b +/- MulDiv255Round(|a - b|, w) - the difference product fits u16, while
+// summing both products would overflow it.
+template <class V16>
+static inline V16 JointLerp(V16 a, V16 b, V16 w) {
+  const auto a_ge = hn::Ge(a, b);
+  const auto diff = hn::IfThenElse(a_ge, hn::Sub(a, b), hn::Sub(b, a));
+  const auto mag = RoundMul(diff, w);
+  return hn::IfThenElse(a_ge, hn::Add(b, mag), hn::Sub(b, mag));
+}
+
 // Expands the constant src color into one group (Lanes(d8) / 4 identical
 // kRGBA pixels) for the vector loops.
 static inline void FillSrcBytes(uint8_t* src_bytes, uint32_t src_pm,
@@ -236,6 +249,56 @@ void SolidRunSrcOverKernel(uint8_t* HWY_RESTRICT dst, size_t count,
                            uint32_t src_pm) {
   SolidRunCoeffKernel<BlendMode::kSrcOver, ScaleKind::kOne,
                       ScaleKind::kInvSrcA>(dst, count, src_pm);
+}
+
+// kSrcOver at partial span coverage: blend the full color with the scalar
+// brush's rounding (s + MulDiv255Round(d, 255 - sa), NOT the coeff engine's
+// truncating form), then interpolate the blended result with the
+// destination by the coverage - the brush's write-side chain, bit-exact.
+// AA edge pixels have to round like the scalar path: the spec tests pin
+// their values, and modes that keep the destination unchanged must stay so
+// over repeated draws. Only called with cover < 255; full-cover spans take
+// the plain kernel.
+void SolidRunSrcOverCoverKernel(uint8_t* HWY_RESTRICT dst, size_t count,
+                                uint32_t src_pm, uint32_t cover) {
+  alignas(64) uint8_t src_bytes[64];
+
+  const hn::ScalableTag<uint8_t> d8;
+  const hn::Half<decltype(d8)> d8h;
+  const hn::Rebind<uint16_t, decltype(d8h)> d16;
+  const size_t vl = hn::Lanes(d8);  // bytes; one group is vl / 4 pixels
+
+  FillSrcBytes(src_bytes, src_pm, vl / 4);
+  const auto src8 = hn::LoadU(d8, src_bytes);
+  const auto s_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, src8));
+  const auto s_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, src8));
+  const auto inv_sa =
+      hn::Sub(hn::Set(d16, uint16_t{255}),
+              hn::Set(d16, static_cast<uint16_t>(ColorGetA(src_pm))));
+  const auto cover16 = hn::Set(d16, static_cast<uint16_t>(cover));
+
+  uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
+  size_t px = 0;
+  for (; px + vl / 4 <= count; px += vl / 4) {
+    const auto d8v = hn::LoadU(d8, dst + px * 4);
+    const auto d_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, d8v));
+    const auto d_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v));
+    // r = s + MulDiv255Round(d, 255 - sa), then the coverage lerp toward d.
+    const auto r_lo =
+        JointLerp(hn::Add(s_lo, RoundMul(d_lo, inv_sa)), d_lo, cover16);
+    const auto r_hi =
+        JointLerp(hn::Add(s_hi, RoundMul(d_hi, inv_sa)), d_hi, cover16);
+    hn::StoreU(
+        hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo)),
+        d8, dst + px * 4);
+  }
+  for (; px < count; px++) {
+    // Memory words are 0xAABBGGRR; blend in the PMColor convention.
+    const uint32_t d_pm = PMColorSwapRB(dst32[px]);
+    dst32[px] = PMColorSwapRB(
+        ApplyCoverage(PorterDuffBlend(src_pm, d_pm, BlendMode::kSrcOver), d_pm,
+                      static_cast<uint8_t>(cover)));
+  }
 }
 
 // kDstOver: r = d + (1 - da) * s
@@ -657,6 +720,44 @@ void SolidRunColorKernel(uint8_t* HWY_RESTRICT dst, size_t count,
 void SolidRunLuminosityKernel(uint8_t* HWY_RESTRICT dst, size_t count,
                               uint32_t src_pm) {
   HSLRunKernelT<BlendMode::kLuminosity>(dst, count, src_pm);
+}
+
+// Write-side constant-coverage interpolation: dst[i] = lerp(dst[i],
+// blended[i], cover), bit-exact with the scalar brush's ApplyCoverage. It
+// gives the modes whose kernel is the brush's formula a SIMD partial-coverage
+// path without a per-mode cover kernel: the caller blends a staged copy of
+// the row through the mode's kernel and hands the result over as `blended`.
+void ApplyCoverRunKernel(uint8_t* HWY_RESTRICT dst,
+                         const uint8_t* HWY_RESTRICT blended, size_t count,
+                         uint32_t cover) {
+  const hn::ScalableTag<uint8_t> d8;
+  const hn::Half<decltype(d8)> d8h;
+  const hn::Rebind<uint16_t, decltype(d8h)> d16;
+  const size_t vl = hn::Lanes(d8);  // bytes; one group is vl / 4 pixels
+  const auto cover16 = hn::Set(d16, static_cast<uint16_t>(cover));
+
+  uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
+  const uint32_t* blended32 = reinterpret_cast<const uint32_t*>(blended);
+  size_t px = 0;
+  for (; px + vl / 4 <= count; px += vl / 4) {
+    const auto b8 = hn::LoadU(d8, blended + px * 4);
+    const auto d8v = hn::LoadU(d8, dst + px * 4);
+    const auto b_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, b8));
+    const auto b_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, b8));
+    const auto d_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, d8v));
+    const auto d_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v));
+    const auto r_lo = JointLerp(b_lo, d_lo, cover16);
+    const auto r_hi = JointLerp(b_hi, d_hi, cover16);
+    hn::StoreU(
+        hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo)),
+        d8, dst + px * 4);
+  }
+  for (; px < count; px++) {
+    // Memory words are 0xAABBGGRR; interpolate in the PMColor convention.
+    dst32[px] = PMColorSwapRB(ApplyCoverage(PMColorSwapRB(blended32[px]),
+                                            PMColorSwapRB(dst32[px]),
+                                            static_cast<uint8_t>(cover)));
+  }
 }
 
 // ---------------------------------------------------------------------------
