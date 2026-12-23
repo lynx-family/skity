@@ -8,6 +8,7 @@
 
 #include <stdint.h>
 
+#include <algorithm>
 #include <cmath>
 #include <skity/effect/shader.hpp>
 #include <skity/graphic/bitmap.hpp>
@@ -47,42 +48,70 @@ uint32_t RandomColor(uint32_t& state) {
   return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
-// Scalar mirror of the legacy SolidColorBrush path: fold coverage into src,
-// then the real PorterDuffBlend (the exact function the legacy brush calls).
+// Scalar twin of the full-coverage solid kernels: their truncating formula.
 // Takes and returns memory words (0xAABBGGRR, ColorType::kRGBA layout) like
 // the kernels do.
-uint32_t ReferenceBlend(BlendMode mode, uint32_t src_pm, uint32_t dst_mem,
+uint32_t ReferenceBlend(BlendMode mode, uint32_t src_pm, uint32_t dst_mem) {
+  return skity::PMColorSwapRB(skity::sw_accel::CoeffBlendPM(
+      src_pm, skity::PMColorSwapRB(dst_mem), mode));
+}
+
+// The scalar brush's chain for a partially covered pixel: blend the full
+// color, then interpolate with dst by the coverage. Memory words in and out.
+uint32_t ReferenceCover(BlendMode mode, uint32_t src_pm, uint32_t dst_mem,
                         uint8_t cover) {
-  const uint32_t src = cover == 255 ? src_pm : skity::AlphaMulQ(src_pm, cover);
-  return skity::PMColorSwapRB(
-      skity::sw_accel::CoeffBlendPM(src, skity::PMColorSwapRB(dst_mem), mode));
+  const uint32_t dst_pm = skity::PMColorSwapRB(dst_mem);
+  return skity::PMColorSwapRB(skity::ApplyCoverage(
+      skity::PorterDuffBlend(src_pm, dst_pm, mode), dst_pm, cover));
 }
 
 constexpr int32_t kWidth = 64;
 constexpr int32_t kHeight = 5;
 
-void FillReference(std::vector<uint32_t>& bitmap,
+void FillReference(std::vector<uint32_t>& bitmap, int32_t width, int32_t height,
                    const std::vector<Span>& spans, BlendMode mode,
                    uint32_t src_pm) {
   for (const Span& span : spans) {
     int32_t x = span.x;
     int32_t y = span.y;
     int32_t len = span.len;
-    if (y < 0 || y >= kHeight || x >= kWidth || len <= 0) {
+    if (y < 0 || y >= height || x >= width || len <= 0 || span.cover <= 0) {
       continue;
     }
     if (x < 0) {
       len += x;
       x = 0;
     }
-    if (x + len > kWidth) {
-      len = kWidth - x;
+    if (x + len > width) {
+      len = width - x;
     }
-    int32_t cover = span.cover < 0 ? 0 : span.cover > 255 ? 255 : span.cover;
+    const int32_t cover = span.cover > 255 ? 255 : span.cover;
     for (int32_t i = 0; i < len; i++) {
-      size_t idx = static_cast<size_t>(y) * kWidth + x + i;
-      bitmap[idx] = ReferenceBlend(mode, src_pm, bitmap[idx],
-                                   static_cast<uint8_t>(cover));
+      size_t idx = static_cast<size_t>(y) * width + x + i;
+      bitmap[idx] = cover == 255 ? ReferenceBlend(mode, src_pm, bitmap[idx])
+                                 : ReferenceCover(mode, src_pm, bitmap[idx],
+                                                  static_cast<uint8_t>(cover));
+    }
+  }
+}
+
+// The accelerated words against the reference: bit-exact except kSoftLight,
+// whose NEON Sqrt is an rsqrte approximation (+/-1 per channel). Only the
+// full-coverage kernels take that liberty; partial coverage is the brush's
+// own chain.
+void ExpectSolidReference(const std::vector<uint32_t>& expect,
+                          const std::vector<uint32_t>& actual, BlendMode mode,
+                          const char* what) {
+  if (mode != BlendMode::kSoftLight) {
+    ASSERT_EQ(expect, actual) << what;
+    return;
+  }
+  for (size_t i = 0; i < expect.size(); i++) {
+    for (int shift = 0; shift < 32; shift += 8) {
+      const int32_t d = static_cast<int32_t>((expect[i] >> shift) & 0xff) -
+                        static_cast<int32_t>((actual[i] >> shift) & 0xff);
+      ASSERT_LE(d < 0 ? -d : d, 1)
+          << what << " pixel " << i << " shift " << shift;
     }
   }
 }
@@ -99,6 +128,14 @@ std::vector<Span> RandomSpans(uint32_t& state) {
     }
   }
   return spans;
+}
+
+std::vector<BlendMode> AllBlendModes() {
+  std::vector<BlendMode> modes;
+  for (int m = 0; m <= static_cast<int>(BlendMode::kLastMode); m++) {
+    modes.push_back(static_cast<BlendMode>(m));
+  }
+  return modes;
 }
 
 }  // namespace
@@ -135,20 +172,8 @@ TEST(SWAccel, SolidSpansMatchScalarReference) {
       ASSERT_TRUE(FillSolidSpans(
           mode, src_pm, reinterpret_cast<uint8_t*>(actual.data()), kWidth * 4,
           kWidth, kHeight, spans.data(), spans.size()));
-      FillReference(expect, spans, mode, src_pm);
-      if (mode == BlendMode::kSoftLight) {
-        for (size_t i = 0; i < expect.size(); i++) {
-          for (int shift = 0; shift < 32; shift += 8) {
-            const int32_t d =
-                static_cast<int32_t>((expect[i] >> shift) & 0xff) -
-                static_cast<int32_t>((actual[i] >> shift) & 0xff);
-            ASSERT_LE(d < 0 ? -d : d, 1)
-                << "round " << round << " pixel " << i << " shift " << shift;
-          }
-        }
-      } else {
-        ASSERT_EQ(expect, actual) << "round " << round;
-      }
+      FillReference(expect, kWidth, kHeight, spans, mode, src_pm);
+      ExpectSolidReference(expect, actual, mode, "round");
     }
   }
 }
@@ -167,8 +192,145 @@ TEST(SWAccel, SolidSpansClampOutOfBounds) {
                              reinterpret_cast<uint8_t*>(actual.data()),
                              kWidth * 4, kWidth, kHeight, spans.data(),
                              spans.size()));
-  FillReference(expect, spans, BlendMode::kSrcOver, 0xffffffffu);
+  FillReference(expect, kWidth, kHeight, spans, BlendMode::kSrcOver,
+                0xffffffffu);
   EXPECT_EQ(expect, actual);
+}
+
+// Partial coverage for every mode: SrcOver through its cover kernel, the
+// other modes through the brush's chain - long runs (several vector groups
+// and a tail), runs shorter than a vector group, and the coverage edges.
+// Partial spans are the scalar brush word for word.
+TEST(SWAccel, SolidSpansPartialCoverageMatchesBrush) {
+  constexpr int32_t kW = 1100;
+  constexpr int32_t kH = 4;
+  // 0 draws nothing; 300 clamps to full coverage.
+  const int32_t covers[] = {0, 1, 2, 63, 64, 127, 128, 254, 255, 300};
+
+  for (BlendMode mode : AllBlendModes()) {
+    uint32_t state = 0x51ed270bu + static_cast<uint32_t>(mode);
+    std::vector<uint32_t> expect(kW * kH);
+    for (auto& px : expect) {
+      px = RandomColor(state);
+    }
+    std::vector<uint32_t> actual = expect;
+
+    std::vector<Span> spans;
+    for (size_t c = 0; c < sizeof(covers) / sizeof(covers[0]); c++) {
+      const int32_t cover = covers[c];
+      const int32_t row = static_cast<int32_t>(c);
+      // The whole row, a long run, a few pixels, and 1-3 pixel runs.
+      spans.push_back(Span{0, row % kH, kW, cover});
+      spans.push_back(Span{17, (row + 1) % kH, 700, cover});
+      spans.push_back(Span{100 + row * 11, (row + 2) % kH, 7, cover});
+      spans.push_back(Span{300 + row * 13, (row + 3) % kH, row % 4, cover});
+    }
+    const uint32_t src_pm = RandomColor(state);
+
+    ASSERT_TRUE(FillSolidSpans(mode, src_pm,
+                               reinterpret_cast<uint8_t*>(actual.data()),
+                               kW * 4, kW, kH, spans.data(), spans.size()));
+    FillReference(expect, kW, kH, spans, mode, src_pm);
+    EXPECT_EQ(expect, actual) << static_cast<int>(mode);
+  }
+}
+
+// Largest per-channel distance between two pixel words.
+uint32_t ChannelDiff(uint32_t a, uint32_t b) {
+  uint32_t max_diff = 0;
+  for (int shift = 0; shift < 32; shift += 8) {
+    const uint32_t x = (a >> shift) & 0xff;
+    const uint32_t y = (b >> shift) & 0xff;
+    max_diff = std::max(max_diff, x > y ? x - y : y - x);
+  }
+  return max_diff;
+}
+
+// The premul pixel words of a bitmap.
+std::vector<uint32_t> Words(const skity::Bitmap& bitmap) {
+  const uint32_t* base =
+      reinterpret_cast<const uint32_t*>(bitmap.GetPixelAddr());
+  return std::vector<uint32_t>(
+      base, base + static_cast<size_t>(bitmap.Width()) * bitmap.Height());
+}
+
+// Antialiased solid fills through the canvas. Every edge span of a
+// fractional shape carries partial coverage, and so does every span under an
+// antialiased clip; either used to send the whole draw back to the scalar
+// brush. The kernels take these draws now: the full-coverage interior
+// rounds like every other accelerated fill (within 1 per channel of the
+// brush, 2 for kSoftLight's approximate NEON Sqrt), the partial spans are
+// the brush's own chain.
+TEST(SWAccel, SolidCanvasAntialiasedFillFollowsScalarBrush) {
+  constexpr int32_t kW = 96;
+  constexpr int32_t kH = 48;
+  auto draw = [&](skity::Canvas* canvas, BlendMode mode) {
+    skity::Paint paint;
+    paint.SetAntiAlias(true);
+    paint.SetColor(skity::ColorSetARGB(255, 70, 130, 180));
+    canvas->DrawRect(skity::Rect::MakeXYWH(0.f, 0.f, kW, kH), paint);
+    paint.SetBlendMode(mode);
+    paint.SetColor(skity::ColorSetARGB(140, 30, 200, 90));
+    // A fractional rect (all four edges antialiased) and a circle.
+    canvas->DrawRect(skity::Rect::MakeXYWH(3.3f, 2.6f, 40.4f, 30.2f), paint);
+    canvas->DrawCircle(70.4f, 24.35f, 15.6f, paint);
+    // An integer rect under an antialiased clip: partial spans only.
+    canvas->Save();
+    skity::Path clip;
+    clip.AddRect(skity::Rect::MakeXYWH(6.6f, 5.4f, 30.2f, 20.8f));
+    canvas->ClipPath(clip);
+    canvas->DrawRect(skity::Rect::MakeXYWH(0.f, 0.f, 60.f, 40.f), paint);
+    canvas->Restore();
+  };
+
+  for (BlendMode mode : AllBlendModes()) {
+    skity::sw_accel::SetEnabled(false);
+    skity::Bitmap scalar(kW, kH, skity::AlphaType::kPremul_AlphaType);
+    draw(skity::Canvas::MakeSoftwareCanvas(&scalar).get(), mode);
+    skity::sw_accel::SetEnabled(true);
+    skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
+    draw(skity::Canvas::MakeSoftwareCanvas(&accel).get(), mode);
+
+    const std::vector<uint32_t> scalar_words = Words(scalar);
+    const std::vector<uint32_t> accel_words = Words(accel);
+    ASSERT_EQ(scalar_words.size(), accel_words.size());
+    const uint32_t tolerance = mode == BlendMode::kSoftLight ? 2u : 1u;
+    for (size_t i = 0; i < scalar_words.size(); i++) {
+      ASSERT_LE(ChannelDiff(scalar_words[i], accel_words[i]), tolerance)
+          << "mode " << static_cast<int>(mode) << " pixel " << i;
+    }
+  }
+}
+
+// A shape made of partial spans only - a half-pixel-tall rect - renders
+// word for word like the scalar brush in every mode, including the modes
+// whose kernels round differently from the brush at full coverage: AA edge
+// pixels never pick up the kernels' rounding.
+TEST(SWAccel, SolidCanvasPartialSpansMatchScalarBrush) {
+  constexpr int32_t kW = 80;
+  constexpr int32_t kH = 24;
+  auto draw = [&](skity::Canvas* canvas, BlendMode mode) {
+    skity::Paint paint;
+    paint.SetAntiAlias(true);
+    paint.SetColor(skity::ColorSetARGB(128, 40, 90, 200));
+    canvas->DrawRect(skity::Rect::MakeXYWH(0.f, 0.f, kW, kH), paint);
+    paint.SetBlendMode(mode);
+    paint.SetColor(skity::ColorSetARGB(200, 250, 30, 120));
+    // Half a pixel tall, starting at a fractional x: partial spans only.
+    canvas->DrawRect(skity::Rect::MakeXYWH(4.5f, 10.25f, 60.f, 0.5f), paint);
+    // A vertical hairline: one partial span per row.
+    canvas->DrawRect(skity::Rect::MakeXYWH(30.25f, 2.f, 0.5f, 20.f), paint);
+  };
+
+  for (BlendMode mode : AllBlendModes()) {
+    skity::sw_accel::SetEnabled(false);
+    skity::Bitmap scalar(kW, kH, skity::AlphaType::kPremul_AlphaType);
+    draw(skity::Canvas::MakeSoftwareCanvas(&scalar).get(), mode);
+    skity::sw_accel::SetEnabled(true);
+    skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
+    draw(skity::Canvas::MakeSoftwareCanvas(&accel).get(), mode);
+    EXPECT_EQ(Words(scalar), Words(accel)) << static_cast<int>(mode);
+  }
 }
 
 TEST(SWAccel, SupportsSolidModeCoversEveryMode) {
@@ -524,7 +686,7 @@ TEST(SWAccel, GradientStagedModesBlendOwnFetch) {
           const size_t idx = static_cast<size_t>(y) * kW + x;
           // The reference takes the source as a PMColor word.
           const uint32_t want = ReferenceBlend(
-              mode, skity::PMColorSwapRB(fetched[idx]), dst[idx], 255);
+              mode, skity::PMColorSwapRB(fetched[idx]), dst[idx]);
           const uint32_t got = actual[idx];
           if (tolerance == 0) {
             ASSERT_EQ(want, got) << "round " << round << " mode "

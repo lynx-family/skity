@@ -28,6 +28,7 @@ HWY_EXPORT(SolidRunClearKernel);
 HWY_EXPORT(SolidRunSrcKernel);
 HWY_EXPORT(SolidRunDstKernel);
 HWY_EXPORT(SolidRunSrcOverKernel);
+HWY_EXPORT(SolidRunSrcOverCoverKernel);
 HWY_EXPORT(SolidRunDstOverKernel);
 HWY_EXPORT(SolidRunSrcInKernel);
 HWY_EXPORT(SolidRunDstInKernel);
@@ -53,6 +54,7 @@ HWY_EXPORT(SolidRunHueKernel);
 HWY_EXPORT(SolidRunSaturationKernel);
 HWY_EXPORT(SolidRunColorKernel);
 HWY_EXPORT(SolidRunLuminosityKernel);
+HWY_EXPORT(ApplyCoverRunKernel);
 
 HWY_EXPORT(GradientRunLinearSrcKernel);
 HWY_EXPORT(GradientRunRadialSrcKernel);
@@ -91,6 +93,40 @@ HWY_EXPORT(MaskRunSrcOverKernel);
 namespace {
 
 using RunKernelFn = void (*)(uint8_t*, size_t, uint32_t);
+
+// kSrcOver at partial span coverage: blend, then interpolate with dst.
+using CoverKernelFn = void (*)(uint8_t*, size_t, uint32_t, uint32_t);
+
+// dst = lerp(dst, blended, cover) for the staged partial-coverage path.
+using ApplyCoverFn = void (*)(uint8_t*, const uint8_t*, size_t, uint32_t);
+
+// Pixels per staged row chunk (the solid and gradient paths blend partial
+// rows and fetched rows through stack buffers of this size).
+constexpr int32_t kStagedChunk = 512;
+
+// The modes whose full-coverage kernel is the brush's formula word for word
+// (the startup check verifies it). Their partial spans can blend a staged
+// copy of the row through the kernel and interpolate it with the row - the
+// brush's own chain, in SIMD. The coeff modes that truncate, and kSoftLight
+// with its approximate Sqrt, run the brush's chain per pixel instead;
+// kSrcOver has a fused cover kernel.
+bool StagedAtEdges(BlendMode mode) {
+  switch (mode) {
+    case BlendMode::kDstOver:
+    case BlendMode::kSrcIn:
+    case BlendMode::kDstIn:
+    case BlendMode::kSrcOut:
+    case BlendMode::kDstOut:
+    case BlendMode::kSrcATop:
+    case BlendMode::kDstATop:
+    case BlendMode::kXor:
+    case BlendMode::kSoftLight:
+    case BlendMode::kSrcOver:
+      return false;
+    default:
+      return true;
+  }
+}
 
 using GradientKernelFn = void (*)(uint8_t*, const GradientParams*, int32_t,
                                   int32_t, size_t, uint32_t);
@@ -244,13 +280,21 @@ RunKernelFn SelectRunKernel(BlendMode mode) {
   }
 }
 
-// Scalar reference of the legacy solid path: fold coverage into src, then
-// the real PorterDuffBlend. Takes and returns memory words (0xAABBGGRR,
-// ColorType::kRGBA); used by Validate() to check the dispatched kernels.
-uint32_t ReferenceBlend(BlendMode mode, uint32_t src_pm, uint32_t dst_mem,
-                        uint8_t cover) {
-  const uint32_t src = cover == 255 ? src_pm : AlphaMulQ(src_pm, cover);
-  return PMColorSwapRB(CoeffBlendPM(src, PMColorSwapRB(dst_mem), mode));
+// Scalar twin of the full-coverage solid kernels: their truncating formula,
+// in memory words (0xAABBGGRR, ColorType::kRGBA) like the kernels use.
+uint32_t ReferenceBlend(BlendMode mode, uint32_t src_pm, uint32_t dst_mem) {
+  return PMColorSwapRB(CoeffBlendPM(src_pm, PMColorSwapRB(dst_mem), mode));
+}
+
+// The scalar brush's chain for a partially covered pixel: blend the full
+// color, then interpolate with dst by the coverage. The bit-exact reference
+// of the partial-coverage path - the SrcOver cover kernel, and the loop the
+// other modes run per pixel.
+uint32_t ReferenceBlendCover(BlendMode mode, uint32_t src_pm, uint32_t dst_mem,
+                             uint8_t cover) {
+  const uint32_t dst_pm = PMColorSwapRB(dst_mem);
+  return PMColorSwapRB(
+      ApplyCoverage(PorterDuffBlend(src_pm, dst_pm, mode), dst_pm, cover));
 }
 
 // Scalar mirror of the legacy gradient chain (GradientColorBrush::
@@ -685,16 +729,78 @@ void ValidateOnce() {
   }
   for (const Entry& e : entries) {
     for (uint32_t src_pm : srcs) {
+      // The kernels always blend at full coverage; the coverage-scaled
+      // colors only widen the input set. Partial coverage is the brush's
+      // own chain, checked below.
       for (int cover_int = 0; cover_int < 256; cover_int += 5) {
         const uint8_t cover = static_cast<uint8_t>(cover_int);
         const uint32_t scaled =
             cover == 255 ? src_pm : AlphaMulQ(src_pm, cover);
         e.kernel(reinterpret_cast<uint8_t*>(out), 71, scaled);
         for (size_t i = 0; i < 71; i++) {
-          if (out[i] != ReferenceBlend(e.mode, src_pm, dst[i], cover)) {
+          if (out[i] != ReferenceBlend(e.mode, scaled, dst[i])) {
             return;
           }
           out[i] = dst[i];
+        }
+      }
+    }
+  }
+  {
+    // Partial SrcOver coverage: the cover kernel must be the scalar brush,
+    // word for word.
+    const CoverKernelFn src_over_cover =
+        HWY_DYNAMIC_DISPATCH(SolidRunSrcOverCoverKernel);
+    for (uint32_t src_pm : srcs) {
+      for (int cover_int = 0; cover_int < 256; cover_int += 5) {
+        const uint8_t cover = static_cast<uint8_t>(cover_int);
+        src_over_cover(reinterpret_cast<uint8_t*>(out), 71, src_pm, cover);
+        for (size_t i = 0; i < 71; i++) {
+          if (out[i] !=
+              ReferenceBlendCover(BlendMode::kSrcOver, src_pm, dst[i], cover)) {
+            return;
+          }
+          out[i] = dst[i];
+        }
+      }
+    }
+  }
+  {
+    // The staged partial-coverage path interpolates a copy of the row that
+    // went through the mode's kernel: that is the brush's chain only where
+    // the kernel is the brush's formula at full coverage. Check the premise
+    // for every mode that takes the path, then the interpolation kernel.
+    for (const Entry& e : entries) {
+      if (!StagedAtEdges(e.mode)) {
+        continue;
+      }
+      for (uint32_t src_pm : srcs) {
+        e.kernel(reinterpret_cast<uint8_t*>(out), 71, src_pm);
+        for (size_t i = 0; i < 71; i++) {
+          if (out[i] != PMColorSwapRB(PorterDuffBlend(
+                            src_pm, PMColorSwapRB(dst[i]), e.mode))) {
+            return;
+          }
+          out[i] = dst[i];
+        }
+      }
+    }
+    const ApplyCoverFn apply_cover = HWY_DYNAMIC_DISPATCH(ApplyCoverRunKernel);
+    uint32_t blended[71];
+    for (size_t i = 0; i < 71; i++) {
+      blended[i] =
+          ColorToPMColor(static_cast<uint32_t>((i + 13) * 2246822519u));
+    }
+    for (int cover_int = 0; cover_int < 256; cover_int += 5) {
+      const uint8_t cover = static_cast<uint8_t>(cover_int);
+      memcpy(out, dst, sizeof(out));
+      apply_cover(reinterpret_cast<uint8_t*>(out),
+                  reinterpret_cast<const uint8_t*>(blended), 71, cover);
+      for (size_t i = 0; i < 71; i++) {
+        const uint32_t expect = PMColorSwapRB(ApplyCoverage(
+            PMColorSwapRB(blended[i]), PMColorSwapRB(dst[i]), cover));
+        if (out[i] != expect) {
+          return;
         }
       }
     }
@@ -859,7 +965,7 @@ bool ValidateGradientModes() {
                                                             : 0;
     for (size_t i = 0; i < 71; i++) {
       const uint32_t expect =
-          ReferenceBlend(mode, PMColorSwapRB(src[i]), dst[i], 255);
+          ReferenceBlend(mode, PMColorSwapRB(src[i]), dst[i]);
       for (int shift = 0; shift < 32; shift += 8) {
         const int32_t d = static_cast<int32_t>((out[i] >> shift) & 0xff) -
                           static_cast<int32_t>((expect >> shift) & 0xff);
@@ -900,10 +1006,31 @@ bool FillSolidSpans(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
   if (!Available()) {
     return false;
   }
+  if (mode == BlendMode::kDst) {
+    return true;
+  }
   RunKernelFn kernel = SelectRunKernel(mode);
   if (kernel == nullptr) {
     return false;
   }
+  // The casts resolve the Caller -> function pointer conversion before the
+  // conditionals: MSVC rejects a conditional whose operands are a Highway
+  // Caller and nullptr (no conversion either way).
+  const CoverKernelFn src_over_cover =
+      mode == BlendMode::kSrcOver
+          ? static_cast<CoverKernelFn>(
+                HWY_DYNAMIC_DISPATCH(SolidRunSrcOverCoverKernel))
+          : nullptr;
+  const ApplyCoverFn apply_cover =
+      StagedAtEdges(mode)
+          ? static_cast<ApplyCoverFn>(HWY_DYNAMIC_DISPATCH(ApplyCoverRunKernel))
+          : nullptr;
+  // The staged blend starts from a copy of the destination unless the mode
+  // ignores it.
+  const bool needs_dst_copy =
+      mode != BlendMode::kClear && mode != BlendMode::kSrc;
+  alignas(64) uint32_t blended[kStagedChunk];
+
   for (size_t i = 0; i < span_count; i++) {
     int32_t x = spans[i].x;
     int32_t y = spans[i].y;
@@ -922,16 +1049,45 @@ bool FillSolidSpans(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
       continue;
     }
     int32_t cover = spans[i].cover;
-    if (cover < 0) {
-      cover = 0;
-    } else if (cover > 255) {
+    if (cover <= 0) {
+      continue;
+    }
+    if (cover > 255) {
       cover = 255;
     }
-    const uint32_t scaled =
-        cover == 255 ? src_pm : AlphaMulQ(src_pm, static_cast<unsigned>(cover));
-    kernel(dst_base + static_cast<size_t>(y) * row_bytes +
-               static_cast<size_t>(x) * 4,
-           static_cast<size_t>(len), scaled);
+    uint8_t* dst = dst_base + static_cast<size_t>(y) * row_bytes +
+                   static_cast<size_t>(x) * 4;
+    if (cover == 255) {
+      kernel(dst, static_cast<size_t>(len), src_pm);
+    } else if (src_over_cover != nullptr && len >= 4) {
+      src_over_cover(dst, static_cast<size_t>(len), src_pm,
+                     static_cast<uint32_t>(cover));
+    } else if (apply_cover != nullptr && len >= 4) {
+      // The brush's chain in SIMD: blend a staged copy of the row through
+      // the mode's kernel, then interpolate the row toward it.
+      for (int32_t off = 0; off < len; off += kStagedChunk) {
+        const int32_t n = std::min(kStagedChunk, len - off);
+        uint8_t* dst_chunk = dst + static_cast<size_t>(off) * 4;
+        if (needs_dst_copy) {
+          memcpy(blended, dst_chunk, static_cast<size_t>(n) * 4);
+        }
+        kernel(reinterpret_cast<uint8_t*>(blended), static_cast<size_t>(n),
+               src_pm);
+        apply_cover(dst_chunk, reinterpret_cast<const uint8_t*>(blended),
+                    static_cast<size_t>(n), static_cast<uint32_t>(cover));
+      }
+    } else {
+      // Partial coverage is the brush's own chain, per pixel: AA edge spans
+      // are one to a few pixels (a kernel call would cost more than the
+      // pixels), and the modes whose kernel rounds differently from the
+      // brush stay on it at any length, so AA edges never pick up that
+      // rounding.
+      uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
+      for (int32_t k = 0; k < len; k++) {
+        dst32[k] = ReferenceBlendCover(mode, src_pm, dst32[k],
+                                       static_cast<uint8_t>(cover));
+      }
+    }
   }
   return true;
 }
@@ -1090,7 +1246,6 @@ bool FillGradientSpans(const GradientParams& params, BlendMode mode,
   }
   // Stack staging for the dense color rows; long spans fetch and blend in
   // chunks so the buffer stays fixed-size.
-  constexpr int32_t kStagedChunk = 512;
   alignas(64) uint32_t staged[kStagedChunk];
 
   for (size_t i = 0; i < span_count; i++) {
