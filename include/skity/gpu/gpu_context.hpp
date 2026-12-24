@@ -364,7 +364,7 @@ class SKITY_API GPUContext {
   std::uint8_t larger_atlas_mask_ = 0;
   bool enable_text_linear_filter_ = false;
   bool enable_gpu_tessellation_ = true;
-  bool enable_simple_shape_pipeline_ = false;
+  bool enable_simple_shape_pipeline_ = true;
   bool enable_render_target_cache_ = true;
 };
 

@@ -124,7 +124,7 @@ SKITY_C_API void skity_context_set_enable_text_linear_filter(
 SKITY_C_API void skity_context_set_enable_gpu_tessellation(
     skity_context context, uint32_t enable);
 
-/** @brief Control whether the simple-shape pipeline is used (off by default).
+/** @brief Control whether the simple-shape pipeline is used (on by default).
  * @param enable non-zero to enable */
 SKITY_C_API void skity_context_set_enable_simple_shape_pipeline(
     skity_context context, uint32_t enable);
