@@ -532,6 +532,105 @@ TEST(SWCanvas, DropShadowBlursEachAxisWithItsOwnSigma) {
   EXPECT_EQ(bitmap.GetPixel(32, 28), skity::Color_RED);
 }
 
+namespace {
+
+// A 100x100 red rect translated by (50, 50) through a projective matrix
+// whose w row is constant: points on the z=0 drawing plane come out
+// w-scaled by 2000, so the net mapping is the plain translate (the 800 and
+// 1200 sit in the z column, which only reaches the 2D consumers through
+// the inverse). With a blur filter when requested.
+void DrawRectUnderPerspective(skity::Canvas* canvas, float blur_x,
+                              float blur_y) {
+  skity::Paint paint;
+  paint.SetAntiAlias(true);
+  paint.SetStyle(skity::Paint::kFill_Style);
+  paint.SetColor(skity::Color_RED);
+  if (blur_x > 0.f || blur_y > 0.f) {
+    paint.SetImageFilter(skity::ImageFilters::Blur(blur_x, blur_y));
+  }
+
+  canvas->Save();
+  canvas->Translate(50.f, 50.f);
+  canvas->Concat(skity::Matrix{
+      2000,
+      0,
+      0,
+      0,  //
+      0,
+      2000,
+      0,
+      0,  //
+      800,
+      1200,
+      1,
+      1,
+      0,
+      0,
+      2000,
+      2000,
+  });
+  canvas->DrawRect(skity::Rect::MakeWH(100.f, 100.f), paint);
+  canvas->Restore();
+}
+
+}  // namespace
+
+// Regression test: CopyWithMatrix keeps glm's homogeneous result, so an
+// unfolded projective CTM left w-scaled path coordinates (x2000 here). The
+// rasterizer then overflowed its 16.16 scan range and the content silently
+// vanished (bounds clipped away).
+TEST(SWCanvas, PerspectiveTransformMapsPathToDevice) {
+  skity::Bitmap bitmap(200, 200, skity::AlphaType::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  RenderScene(&bitmap, [](skity::Canvas* canvas) {
+    DrawRectUnderPerspective(canvas, 0.f, 0.f);
+  });
+
+  // Net affine translate (50, 50): the rect covers (50..150)^2.
+  EXPECT_EQ(bitmap.GetPixel(100, 100), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(52, 149), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(10, 10), skity::Color_TRANSPARENT);
+  EXPECT_EQ(bitmap.GetPixel(190, 190), skity::Color_TRANSPARENT);
+}
+
+// The blurred result is drawn back through the same CTM. With no clip the
+// w-scaled coordinates ran the scan window out to 68k..316k px, where
+// SWIntToFixed wrapped the start row and tripped the active edge list
+// invariant.
+TEST(SWCanvas, PerspectiveImageFilterCompositeDoesNotOverflowScanRange) {
+  skity::Bitmap bitmap(200, 200, skity::AlphaType::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  RenderScene(&bitmap, [](skity::Canvas* canvas) {
+    DrawRectUnderPerspective(canvas, 10.f, 5.f);
+  });
+
+  // The blurred composite still lands at the translated position.
+  EXPECT_EQ(bitmap.GetPixel(100, 100), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(10, 10), skity::Color_TRANSPARENT);
+  // The blur halo bleeds outside the rect with partial coverage.
+  EXPECT_NE(bitmap.GetPixel(48, 100), skity::Color_TRANSPARENT);
+}
+
+// Without a clip the scan window was bounded by the path alone. A path that
+// runs far past the surface pushed its right bound past the 16.16 fixed
+// point range, where it wrapped negative and dropped the fill.
+TEST(SWCanvas, UnclippedPathWiderThanFixedPointRangeFillsTheSurface) {
+  skity::Bitmap bitmap(200, 200, skity::AlphaType::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  RenderScene(&bitmap, [](skity::Canvas* canvas) {
+    skity::Paint paint;
+    paint.SetColor(skity::Color_RED);
+    canvas->DrawRect(skity::Rect::MakeLTRB(-100.f, 20.f, 100000.f, 180.f),
+                     paint);
+  });
+
+  EXPECT_EQ(bitmap.GetPixel(0, 20), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(100, 100), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(199, 179), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(100, 19), skity::Color_TRANSPARENT);
+  EXPECT_EQ(bitmap.GetPixel(100, 180), skity::Color_TRANSPARENT);
+}
+
 // Nested layers composite in place, each onto the layer below it.
 TEST(SWCanvas, NestedSaveLayersCompositeInPlace) {
   skity::Bitmap bitmap(40, 30, skity::AlphaType::kPremul_AlphaType,
