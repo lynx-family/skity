@@ -178,6 +178,82 @@ TEST(SWCanvas, DISABLED_TextPaintAlphaScalesColorAndOutlineGlyphs) {
   EXPECT_TRUE(has_outline);
 }
 
+// A color glyph is its own source color, as on the GPU: the paint alpha,
+// color filter and blend mode apply to it. A glyph pixel has to come out
+// exactly like an image of the same color drawn with the same paint.
+TEST(SWCanvas, ColorGlyphTakesPaintAlphaColorFilterAndBlendMode) {
+  using namespace skity;
+#if SKITY_TEST_CT_FONT
+  auto emoji = FontManager::RefDefault()->MatchFamilyStyleCharacter(
+      nullptr, FontStyle::Normal(), nullptr, 0,
+      test::kAlphaTestEmoji.codepoint);
+#else
+  auto emoji = Typeface::MakeFromFile(test::kAlphaTestEmoji.font_path);
+#endif
+  ASSERT_TRUE(emoji && emoji->ContainsColorTable());
+  const GlyphID glyph = emoji->UnicharToGlyph(test::kAlphaTestEmoji.codepoint);
+  ASSERT_NE(glyph, 0);
+  const TextBlob blob({TextRun(Font(emoji, 64), {glyph}, {0.f})});
+
+  constexpr int kSize = 96;
+  const Color background = ColorSetARGB(255, 72, 116, 155);
+  const auto draw = [&](const Paint& paint, Color background_color,
+                        Bitmap* bitmap) {
+    auto canvas = Canvas::MakeSoftwareCanvas(bitmap);
+    canvas->Clear(background_color);
+    canvas->DrawTextBlob(&blob, 8.f, 80.f, paint);
+  };
+
+  Paint plain;
+  Bitmap on_blue(kSize, kSize, kPremul_AlphaType);
+  Bitmap on_white(kSize, kSize, kPremul_AlphaType);
+  draw(plain, background, &on_blue);
+  draw(plain, Color_WHITE, &on_white);
+  // An opaque glyph pixel (the same over both backgrounds) whose red and
+  // blue differ, so that the color filter below changes it.
+  int px = -1;
+  int py = -1;
+  Color glyph_color = Color_TRANSPARENT;
+  for (uint32_t y = 0; y < on_blue.Height() && px < 0; y++) {
+    for (uint32_t x = 0; x < on_blue.Width(); x++) {
+      const Color color = on_blue.GetPixel(x, y);
+      if (color == on_white.GetPixel(x, y) &&
+          ColorGetR(color) != ColorGetB(color)) {
+        px = static_cast<int>(x);
+        py = static_cast<int>(y);
+        glyph_color = color;
+        break;
+      }
+    }
+  }
+  ASSERT_GE(px, 0);
+
+  float matrix[20] = {0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f,   0.f,
+                      1.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.75f, 0.f};
+  Paint paints[3];
+  paints[0].SetColorFilter(ColorFilters::Matrix(matrix));
+  paints[1].SetBlendMode(BlendMode::kDifference);
+  paints[2].SetColorFilter(ColorFilters::Matrix(matrix));
+  paints[2].SetAlphaF(0.6f);
+  paints[2].SetBlendMode(BlendMode::kDifference);
+  for (const Paint& paint : paints) {
+    Bitmap filtered(kSize, kSize, kPremul_AlphaType);
+    draw(paint, background, &filtered);
+
+    // The same paint on a 1x1 image of the glyph color.
+    Bitmap source(1, 1, kPremul_AlphaType);
+    source.SetPixel(0, 0, glyph_color);
+    Bitmap image(kSize, kSize, kPremul_AlphaType);
+    auto canvas = Canvas::MakeSoftwareCanvas(&image);
+    canvas->Clear(background);
+    canvas->DrawImage(Image::MakeImage(source.GetPixmap()),
+                      Rect::MakeXYWH(static_cast<float>(px),
+                                     static_cast<float>(py), 1.f, 1.f),
+                      &paint);
+    EXPECT_EQ(filtered.GetPixel(px, py), image.GetPixel(px, py));
+  }
+}
+
 TEST(SWCanvas, ComposedImageFiltersKeepOrderAndLocalBounds) {
   using namespace skity;
   Bitmap bitmap(40, 4, kPremul_AlphaType, ColorType::kBGRA);
