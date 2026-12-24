@@ -270,7 +270,9 @@ Color4f GradientColorBrush::LerpColor(float current) {
       end = step * (i + 1);
     }
 
-    if (current >= start && current <= end) {
+    // Half-open like the GPU's stop scan: at a hard stop the color is the
+    // one after it, and t = 1 falls through to the last stop.
+    if (current >= start && current < end) {
       start_index = i;
       end_index = i + 1;
       break;
@@ -615,6 +617,15 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
     if (count < 2 ||
         (!offsets.empty() && offsets.size() < info_.colors.size())) {
       return false;
+    }
+    // A hard stop (two stops on one position) is a color jump inside one
+    // LUT cell: the interpolated LUT would smear it across the cell and
+    // keep the color before it beyond the end of a clamped gradient. The
+    // scalar path resolves it exactly.
+    for (size_t i = 1; i < offsets.size(); i++) {
+      if (offsets[i] == offsets[i - 1]) {
+        return false;
+      }
     }
     const Matrix m = PointsToUnit(info_, type_) * device_to_local_;
     params_.type = type_ == Shader::GradientType::kRadial ? 1 : 0;
