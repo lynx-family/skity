@@ -864,6 +864,9 @@ bool ValidateGradients() {
     GradientParams rad{};
     rad.type = 1;
     rad.tile_mode = tile;
+    // Paint-alpha fold: the radial fixtures run at half alpha and the linear
+    // ones opaque, so every kernel variant meets the fold on every tile.
+    rad.global_alpha = 128;
     rad.m00 = 0.075f;
     rad.m01 = 0.f;
     rad.m02 = -0.6f;
@@ -907,6 +910,11 @@ bool ValidateGradients() {
               continue;
             }
             uint32_t expect = ReferenceGradientColor(*e.p, t);
+            if (e.p->global_alpha != 255) {
+              // Paint alpha first, the same MulDiv255Round fold as BrushH.
+              const uint32_t a = e.p->global_alpha;
+              expect = PMColorMul(expect, ColorSetARGB(a, a, a, a));
+            }
             if (cover != 255) {
               uint32_t ch[4] = {expect & 0xff, (expect >> 8) & 0xff,
                                 (expect >> 16) & 0xff, (expect >> 24) & 0xff};
@@ -1275,9 +1283,9 @@ bool FillGradientSpans(const GradientParams& params, BlendMode mode,
     if (len <= 0) {
       continue;
     }
-    // The brush folds the span cover with MulDiv255Round against the brush's
-    // global alpha; the gradient brushes always pass global alpha 1.0, so
-    // the folded value is the raw cover.
+    // Only full-coverage span lists reach the kernels (the brush routes the
+    // rest through its scalar fallback), so cover is the raw span cover. The
+    // paint alpha is folded into the color by the kernels.
     const uint32_t cover = static_cast<uint32_t>(spans[i].cover) & 0xffu;
     uint8_t* dst = dst_base + static_cast<size_t>(y) * row_bytes +
                    static_cast<size_t>(x) * 4;

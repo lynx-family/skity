@@ -1304,9 +1304,11 @@ namespace {
 
 // Fills `bitmap` (256x8, premul) with `stops` as the given gradient type,
 // interpolated with `flag` (0 = unpremultiplied stops, 1 = premultiplied
-// stops). Linear t runs across the width, so a pixel samples t = (x+0.5)/256.
+// stops), with the paint alpha and blend mode given. Linear t runs across the
+// width, so a pixel samples t = (x+0.5)/256.
 void DrawGradientAs(skity::Bitmap* bitmap, skity::Shader::GradientType type,
-                    const skity::Vec4 stops[2], int flag) {
+                    const skity::Vec4 stops[2], int flag, float alpha = 1.f,
+                    skity::BlendMode blend = skity::BlendMode::kSrc) {
   auto canvas = skity::Canvas::MakeSoftwareCanvas(bitmap);
 
   std::shared_ptr<skity::Shader> shader;
@@ -1340,7 +1342,8 @@ void DrawGradientAs(skity::Bitmap* bitmap, skity::Shader::GradientType type,
 
   skity::Paint paint;
   paint.SetShader(std::move(shader));
-  paint.SetBlendMode(skity::BlendMode::kSrc);
+  paint.SetBlendMode(blend);
+  paint.SetAlphaF(alpha);
   canvas->DrawRect(skity::Rect::MakeXYWH(0.f, 0.f, 256.f, 8.f), paint);
 }
 
@@ -1438,4 +1441,81 @@ TEST(SWCanvas, GradientFlagClampsPremultipliedStopsIntoAlphaRange) {
     // had a value to fold.
     ASSERT_TRUE(half_alpha);
   }
+}
+
+// The paint alpha scales a gradient fill the way it scales a solid one (the
+// GPU multiplies every gradient by its paint alpha uniform): each pixel the
+// opaque paint covers comes out as the same color at half alpha, and blends
+// with a background from there.
+TEST(SWCanvas, GradientPaintAlphaScalesTheFill) {
+  const skity::Vec4 stops[2] = {{1.f, 1.f, 1.f, 1.f}, {1.f, 1.f, 1.f, 1.f}};
+
+  for (skity::Shader::GradientType type : kGradientTypes) {
+    for (int flag : {0, 1}) {
+      SCOPED_TRACE(static_cast<int>(type));
+      SCOPED_TRACE(flag);
+      skity::Bitmap plain(256, 8, skity::AlphaType::kPremul_AlphaType);
+      skity::Bitmap half(256, 8, skity::AlphaType::kPremul_AlphaType);
+      skity::Bitmap over(256, 8, skity::AlphaType::kPremul_AlphaType);
+      DrawGradientAs(&plain, type, stops, flag);
+      DrawGradientAs(&half, type, stops, flag, 0.5f);
+      skity::Canvas::MakeSoftwareCanvas(&over)->Clear(skity::Color_BLUE);
+      DrawGradientAs(&over, type, stops, flag, 0.5f,
+                     skity::BlendMode::kSrcOver);
+
+      bool drew = false;
+      for (uint32_t y = 0; y < 8; ++y) {
+        for (uint32_t x = 0; x < 256; ++x) {
+          // 255 * 0.5 truncates to 127, the byte the brush folds in.
+          const bool on = ColorGetA(plain.GetPixel(x, y)) == 255u;
+          EXPECT_EQ(on ? skity::ColorSetARGB(127, 127, 127, 127)
+                       : skity::Color_TRANSPARENT,
+                    half.GetPixel(x, y))
+              << "half x=" << x << " y=" << y;
+          // Half-alpha white over opaque blue keeps the destination opaque.
+          EXPECT_EQ(
+              on ? skity::ColorSetARGB(255, 127, 127, 255) : skity::Color_BLUE,
+              over.GetPixel(x, y))
+              << "over x=" << x << " y=" << y;
+          drew = drew || on;
+        }
+      }
+      ASSERT_TRUE(drew);
+    }
+  }
+}
+
+// Text filled through a gradient paint scales by the paint alpha too: the
+// glyph paths fill through the same brush as plain shapes.
+TEST(SWCanvas, GradientPaintAlphaScalesText) {
+  using namespace skity;
+  auto face = Typeface::MakeFromFile(SKITY_FONT_DIR
+                                     "fonts/resources/Roboto-Regular.ttf");
+  ASSERT_TRUE(face);
+  const GlyphID glyph = face->UnicharToGlyph('H');
+  const float x = 8.f;
+  const float y = 24.f;
+
+  // The glyph stem is fully covered, so its pixels are the fill itself.
+  uint32_t max_alpha[2] = {0u, 0u};
+  for (int half : {0, 1}) {
+    Bitmap bitmap(48, 32, kPremul_AlphaType);
+    auto canvas = Canvas::MakeSoftwareCanvas(&bitmap);
+    const Point pts[2] = {{0.f, 0.f, 0.f, 1.f}, {32.f, 0.f, 0.f, 1.f}};
+    const Vec4 stops[2] = {{1.f, 1.f, 1.f, 1.f}, {1.f, 1.f, 1.f, 1.f}};
+    Paint paint;
+    paint.SetShader(Shader::MakeLinear(pts, stops, nullptr, 2));
+    if (half) {
+      paint.SetAlphaF(0.5f);
+    }
+    canvas->DrawGlyphs(1, &glyph, &x, &y, Font(face, 24), paint);
+    for (uint32_t py = 0; py < 32; ++py) {
+      for (uint32_t px = 0; px < 48; ++px) {
+        max_alpha[half] =
+            std::max(max_alpha[half], ColorGetA(bitmap.GetPixel(px, py)));
+      }
+    }
+  }
+  EXPECT_EQ(255u, max_alpha[0]);
+  EXPECT_EQ(127u, max_alpha[1]);
 }

@@ -923,7 +923,7 @@ std::unique_ptr<SWSpanBrush> SWCanvas::GenerateBrush(
 
       return GradientColorBrush::MakeGradientColorBrush(
           spans, bitmap_, color_filter.get(), paint.GetBlendMode(), info, type,
-          device_to_local);
+          device_to_local, paint.GetAlphaF());
     } else if (image_ptr) {
       const auto& image = *image_ptr;
       assert(image->GetPixmap());

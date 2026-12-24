@@ -92,6 +92,12 @@ struct GradientParams {
   float m10, m11, m12;
   // skity::TileMode value (kClamp / kRepeat / kMirror / kDecal).
   int32_t tile_mode;
+  // Paint alpha (255 * paint.GetAlphaF(), the GPU's gradient global_alpha
+  // uniform). The kernels fold it into the fetched color with the scalar
+  // brush's rounding - never into the LUT, which stays keyed on the stop
+  // table so an animated alpha reuses one cache entry. Defaults to opaque,
+  // so a zero-initialized struct renders like a paint without alpha.
+  uint8_t global_alpha = 255;
 
   // Stop table consumed by BuildGradientLUT (the kernels only read the LUT).
   bool use_offsets;  // explicit offsets present (legacy early-out applies)
@@ -131,11 +137,12 @@ SW_ACCEL_ENTRY_API const uint32_t* AcquireGradientLUT(
     const GradientParams& params);
 
 // Fills a span list with gradient colors fetched per pixel and blended with
-// the given mode. Destination contract is the same as FillSolidSpans
-// (premul ColorType::kRGBA; spans clamped to the surface). The software
-// brush hands over full-coverage span lists only; a partial span cover is
-// folded into the fetched color (the legacy rounding), not interpolated at
-// write time like the scalar brush.
+// the given mode. params.global_alpha is folded into every fetched color
+// first, exactly like the scalar brush applies the paint alpha. Destination
+// contract is the same as FillSolidSpans (premul ColorType::kRGBA; spans
+// clamped to the surface). The software brush hands over full-coverage span
+// lists only; a partial span cover is folded into the fetched color (the
+// legacy rounding), not interpolated at write time like the scalar brush.
 //
 // kSrc/kSrcOver fuse the fetch and the blend in one pass. Every other mode
 // fetches each span row into a dense color buffer (the same fetch kernels)
@@ -187,8 +194,9 @@ struct ImageParams {
   // kernel folds it into the fetched color with PMColorMul (MulDiv255Round
   // per channel) before blending, exactly like SWSpanBrush::BrushH; the
   // span cover travels to the kernels raw and lands in the ApplyCoverage
-  // weighted sum, also like the scalar chain.
-  uint8_t global_alpha;
+  // weighted sum, also like the scalar chain. Defaults to opaque, so a
+  // zero-initialized struct renders like a paint without alpha.
+  uint8_t global_alpha = 255;
 };
 
 // Returns true when FillImageSpans supports the blend mode (kSrc/kSrcOver).

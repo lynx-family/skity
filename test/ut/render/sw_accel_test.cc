@@ -729,8 +729,8 @@ TEST(SWAccel, SupportsGradientModeCoversEveryMode) {
 namespace {
 
 // A scene exercising every accelerated gradient configuration plus a sweep
-// (which must fall back to the legacy brush) and the premultiplied-stop
-// interpolation flag.
+// (which must fall back to the legacy brush), the premultiplied-stop
+// interpolation flag and the paint alpha.
 void DrawGradientScene(skity::Canvas* canvas) {
   const skity::Vec4 lin_colors[] = {
       skity::Vec4{0.f, 1.f, 1.f, 0.f},
@@ -798,6 +798,21 @@ void DrawGradientScene(skity::Canvas* canvas) {
   paint.SetShader(skity::Shader::MakeRadial(center, 30.f, fade_colors, nullptr,
                                             2, skity::TileMode::kClamp, 1));
   canvas->DrawRect(skity::Rect::MakeXYWH(30, 30, 60, 40), paint);
+
+  // The paint alpha, on both accelerated types: the kernels must fold it
+  // into the fetched color like the scalar brush does.
+  const skity::Vec4 alpha_colors[] = {
+      skity::Vec4{0.2f, 0.4f, 0.9f, 1.f},
+      skity::Vec4{0.9f, 0.3f, 0.1f, 0.3f},
+  };
+  paint.SetAlphaF(0.5f);
+  paint.SetShader(skity::Shader::MakeLinear(fade_pts, alpha_colors, nullptr, 2,
+                                            skity::TileMode::kClamp, 1));
+  canvas->DrawRect(skity::Rect::MakeXYWH(0, 44, 96, 28), paint);
+
+  paint.SetShader(skity::Shader::MakeRadial(center, 30.f, alpha_colors, nullptr,
+                                            2, skity::TileMode::kClamp, 0));
+  canvas->DrawRect(skity::Rect::MakeXYWH(0, 36, 48, 36), paint);
 }
 
 }  // namespace
@@ -920,6 +935,91 @@ TEST(SWAccel, GradientLUTCacheKeysOnStopDomain) {
 // toggle were again confined to a static mirror that the renderer never
 // reads (the M1 defect), both arms would be pixel-identical and the
 // differing-pixel assertion below would fail.
+// The scalar brush's paint alpha fold (BrushH): MulDiv255Round per channel.
+// Works on memory words too - every byte is scaled on its own.
+uint32_t FoldPaintAlpha(uint32_t word, uint32_t alpha) {
+  return skity::PMColorMul(word,
+                           skity::ColorSetARGB(alpha, alpha, alpha, alpha));
+}
+
+// The paint alpha travels in GradientParams and the kernels fold it into
+// every fetched color with the scalar brush's rounding. The fold is applied
+// to the color the alpha-free kernel produces, for every alpha including
+// the default (opaque) one.
+TEST(SWAccel, GradientKernelsFoldPaintAlpha) {
+  uint32_t state = 0xa5a5a5a5u;
+  constexpr int32_t kW = 48;
+  constexpr int32_t kH = 5;
+  std::vector<uint32_t> bitmap(kW * kH);
+  std::vector<Span> spans;
+  for (int32_t y = 0; y < kH; y++) {
+    spans.push_back(Span{0, y, kW, 255});
+  }
+  const skity::TileMode tiles[] = {skity::TileMode::kClamp,
+                                   skity::TileMode::kDecal};
+  const uint32_t alphas[] = {255u, 200u, 128u, 37u, 1u, 0u};
+
+  for (int round = 0; round < 12; round++) {
+    TestGradient g = RandomGradient(state);
+    g.type = round % 2;
+    g.tile = tiles[(round / 2) % 2];
+    std::vector<float> ss, se, co;
+    std::vector<uint32_t> lut;
+    skity::sw_accel::GradientParams p = ToParams(g, &ss, &se, &co, &lut);
+    ASSERT_NE(nullptr, p.lut);
+    // A params struct built without an alpha draws opaque.
+    ASSERT_EQ(255u, static_cast<uint32_t>(p.global_alpha));
+
+    for (const uint32_t alpha : alphas) {
+      p.global_alpha = static_cast<uint8_t>(alpha);
+      for (auto& px : bitmap) {
+        px = 0xdeadbeefu;
+      }
+      ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
+          p, BlendMode::kSrc, reinterpret_cast<uint8_t*>(bitmap.data()), kW * 4,
+          kW, kH, spans.data(), spans.size()));
+      for (int32_t y = 0; y < kH; y++) {
+        for (int32_t x = 0; x < kW; x++) {
+          const size_t i = static_cast<size_t>(y) * kW + x;
+          const uint32_t expect =
+              FoldPaintAlpha(GradientWordRef(g, x, y, 255), alpha);
+          ASSERT_LE(ChannelDiff(expect, bitmap[i]), 4)
+              << "alpha " << alpha << " x " << x << " y " << y;
+          // Premultiplied: no channel above the scaled alpha.
+          for (int shift = 0; shift < 24; shift += 8) {
+            ASSERT_LE((bitmap[i] >> shift) & 0xffu, (bitmap[i] >> 24) & 0xffu)
+                << "alpha " << alpha << " x " << x << " y " << y;
+          }
+        }
+      }
+    }
+  }
+}
+
+// The paint alpha is not part of the LUT: the bake ignores it, and the LUT
+// cache serves one entry to every alpha of the same stop table.
+TEST(SWAccel, GradientLUTIgnoresPaintAlpha) {
+  uint32_t state = 0x1234569u;
+  TestGradient g = RandomGradient(state);
+  g.type = 0;
+  std::vector<float> ss, se, co;
+  std::vector<uint32_t> lut;
+  skity::sw_accel::GradientParams p = ToParams(g, &ss, &se, &co, &lut);
+  ASSERT_NE(nullptr, p.lut);
+
+  skity::sw_accel::GradientParams half = p;
+  half.global_alpha = 128;
+  std::vector<uint32_t> half_lut(512);
+  ASSERT_TRUE(skity::sw_accel::BuildGradientLUT(half, half_lut.data()));
+  EXPECT_EQ(0, memcmp(lut.data(), half_lut.data(), 512 * sizeof(uint32_t)));
+
+  const uint32_t* cached_opaque = skity::sw_accel::AcquireGradientLUT(p);
+  const uint32_t* cached_half = skity::sw_accel::AcquireGradientLUT(half);
+  ASSERT_NE(nullptr, cached_opaque);
+  ASSERT_NE(nullptr, cached_half);
+  EXPECT_EQ(cached_opaque, cached_half);
+}
+
 // Cache semantics of AcquireGradientLUT: the key covers the stop table and
 // tile mode but not the transform (animated gradients hit), and round-robin
 // eviction under more gradients than cache slots never returns a mismatched

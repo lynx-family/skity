@@ -102,14 +102,18 @@ class SolidColorBrush : public SWSpanBrush {
 
 class GradientColorBrush : public SWSpanBrush {
  public:
+  // global_alpha is the paint alpha (paint.GetAlphaF()); BrushH folds it into
+  // every color like the GPU's gradient uniform, and the accelerated brush
+  // hands it to the kernels.
   static std::unique_ptr<GradientColorBrush> MakeGradientColorBrush(
       std::vector<Span> const& spans, Bitmap* bitmap, ColorFilter* color_filter,
       BlendMode blend, Shader::GradientInfo info, Shader::GradientType type,
-      const Matrix& device_to_local);
+      const Matrix& device_to_local, float global_alpha = 1.f);
 
   GradientColorBrush(std::vector<Span> const& spans, Bitmap* bitmap,
                      ColorFilter* color_filter, BlendMode blend,
-                     Shader::GradientInfo info, Shader::GradientType type);
+                     Shader::GradientInfo info, Shader::GradientType type,
+                     float global_alpha = 1.f);
 
   ~GradientColorBrush() override = default;
 
