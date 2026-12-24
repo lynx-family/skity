@@ -5,7 +5,9 @@
 
 #include "src/render/sw/sw_edge.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <utility>
 
@@ -296,13 +298,92 @@ void SWQuadEdge::KeepContinuous() {
   snapped_y = y;
 }
 
-int SWEdgeBuilder::BuildEdges(const Path& path, const Rect& scan_bounds) {
+namespace {
+
+bool InsideRect(const Point& p, const Rect& clip) {
+  return clip.Left() <= p.x && p.x <= clip.Right() && clip.Top() <= p.y &&
+         p.y <= clip.Bottom();
+}
+
+// Clips the segment p0-p1 to the vertical range of `clip` and folds the
+// parts left and right of it onto its side boundaries. The result is the
+// original edge with x clamped to [left, right], as up to three segments
+// that keep the original direction, so every scanline crosses the same
+// winding. Returns the number of points written, at most four; 0 when the
+// segment is horizontal or misses the clip vertically.
+int ClipSegment(const Point& p0, const Point& p1, const Rect& clip,
+                Point out[4]) {
+  if (!std::isfinite(p0.x) || !std::isfinite(p0.y) || !std::isfinite(p1.x) ||
+      !std::isfinite(p1.y)) {
+    return 0;
+  }
+  const bool down = p0.y <= p1.y;
+  const Point& a = down ? p0 : p1;
+  const Point& b = down ? p1 : p0;
+  const float top = std::max(a.y, clip.Top());
+  const float bottom = std::min(b.y, clip.Bottom());
+  if (!(top < bottom)) {
+    return 0;
+  }
+
+  // x where the segment crosses the clipped top and bottom. In double: the
+  // cut points lie on the clip while the ends may be far away, so the
+  // difference eats most of a float's precision.
+  const double dx = static_cast<double>(b.x) - a.x;
+  const double dy = static_cast<double>(b.y) - a.y;
+  const double top_d = top;
+  const double bottom_d = bottom;
+  const double ay = a.y;
+  const double x0 = top == a.y ? a.x : a.x + dx * ((top_d - ay) / dy);
+  const double x1 = bottom == b.y ? b.x : a.x + dx * ((bottom_d - ay) / dy);
+
+  // Where the segment crosses the sides of the clip, as a fraction of the
+  // way from the clipped top to the clipped bottom. The sides are visited
+  // in the order the segment runs, so the crossings come out ascending. A
+  // segment crosses each side at most once.
+  double at[4] = {0., 1.};
+  int count = 2;
+  const std::array<float, 2> sides =
+      x0 < x1 ? std::array<float, 2>{clip.Left(), clip.Right()}
+              : std::array<float, 2>{clip.Right(), clip.Left()};
+  for (float bound : sides) {
+    const double t = (bound - x0) / (x1 - x0);
+    if (t > 0. && t < 1.) {
+      at[count - 1] = t;
+      at[count++] = 1.;
+    }
+  }
+
+  const double left = clip.Left();
+  const double right = clip.Right();
+  for (int i = 0; i < count; i++) {
+    const double x =
+        i == 0 ? x0 : (i == count - 1 ? x1 : x0 + (x1 - x0) * at[i]);
+    const double y =
+        i == 0
+            ? top_d
+            : (i == count - 1 ? bottom_d : top_d + (bottom_d - top_d) * at[i]);
+    out[i] = Point{static_cast<float>(std::min(std::max(x, left), right)),
+                   static_cast<float>(y), 0.f, 1.f};
+  }
+  if (!down) {
+    for (int i = 0; i < count / 2; i++) {
+      std::swap(out[i], out[count - 1 - i]);
+    }
+  }
+  return count;
+}
+
+}  // namespace
+
+int SWEdgeBuilder::BuildEdges(const Path& path, const Rect& clip,
+                              const Rect& scan_bounds) {
   PathEdgeIter iter(path);
   while (auto e = iter.next()) {
     switch (e.edge) {
       case PathEdgeIter::Edge::kLine: {
         Point line[2] = {ToPoint(e.GetPoint2D(0)), ToPoint(e.GetPoint2D(1))};
-        AddLine(line, scan_bounds);
+        AddLine(line, clip, scan_bounds);
         break;
       }
       case PathEdgeIter::Edge::kQuad: {
@@ -311,7 +392,7 @@ int SWEdgeBuilder::BuildEdges(const Path& path, const Rect& scan_bounds) {
         Point mono_x[5];
         int n = ChopQuadAtYExtrema(quad, mono_x);
         for (int i = 0; i <= n; i++) {
-          this->AddQuad(&mono_x[i * 2], scan_bounds);
+          this->AddQuadInClip(&mono_x[i * 2], clip, scan_bounds, 0);
         }
         break;
       }
@@ -322,20 +403,88 @@ int SWEdgeBuilder::BuildEdges(const Path& path, const Rect& scan_bounds) {
   return edges_.size();
 }
 
-void SWEdgeBuilder::AddLine(const Point pts[], const Rect& scan_bounds) {
+void SWEdgeBuilder::AddLine(const Point pts[2], const Rect& clip,
+                            const Rect& scan_bounds) {
+  // The common case keeps the original points untouched.
+  if (InsideRect(pts[0], clip) && InsideRect(pts[1], clip)) {
+    PushLine(pts[0], pts[1], scan_bounds);
+    return;
+  }
+  Point seg[4];
+  const int count = ClipSegment(pts[0], pts[1], clip, seg);
+  for (int i = 1; i < count; i++) {
+    PushLine(seg[i - 1], seg[i], scan_bounds);
+  }
+}
+
+void SWEdgeBuilder::PushLine(const Point& p0, const Point& p1,
+                             const Rect& scan_bounds) {
   auto edge = std::make_unique<SWEdge>();
-  if (edge->SetLine(pts[0], pts[1]) &&
+  if (edge->SetLine(p0, p1) &&
       !edge->CanBeIgnored(scan_bounds, edge->upper_y, edge->lower_y)) {
     edges_.push_back(std::move(edge));
   }
 }
 
-void SWEdgeBuilder::AddQuad(const Point pts[], const Rect& scan_bounds) {
+void SWEdgeBuilder::AddQuad(const Point pts[3], const Rect& scan_bounds) {
   auto edge = std::make_unique<SWQuadEdge>();
   if (edge->SetQuad(pts) &&
       !edge->CanBeIgnored(scan_bounds, edge->q_first_y, edge->q_last_y)) {
     edges_.push_back(std::move(edge));
   }
+}
+
+// A quad goes to its edge as is while it stays inside `clip`. Beyond that it
+// is split until its pieces do. The pieces that miss `clip` vertically are
+// dropped, and the ones entirely left or right of it become the vertical edge
+// the scan would have clamped them to, so the winding of every scanline is
+// preserved. Only curves beyond the fixed point range pay for this; the depth
+// cap hands the last straddling piece over as its chord.
+void SWEdgeBuilder::AddQuadInClip(const Point pts[3], const Rect& clip,
+                                  const Rect& scan_bounds, int depth) {
+  constexpr int kMaxDepth = 16;
+
+  // The curve stays inside the convex hull of its control points.
+  float left = pts[0].x;
+  float right = left;
+  float top = pts[0].y;
+  float bottom = top;
+  for (int i = 0; i < 3; i++) {
+    if (!std::isfinite(pts[i].x) || !std::isfinite(pts[i].y)) {
+      return;
+    }
+    left = std::min(left, pts[i].x);
+    right = std::max(right, pts[i].x);
+    top = std::min(top, pts[i].y);
+    bottom = std::max(bottom, pts[i].y);
+  }
+
+  if (left >= clip.Left() && right <= clip.Right() && top >= clip.Top() &&
+      bottom <= clip.Bottom()) {
+    AddQuad(pts, scan_bounds);
+    return;
+  }
+  if (bottom <= clip.Top() || top >= clip.Bottom()) {
+    return;  // entirely above or below the clip
+  }
+  if (right <= clip.Left() || left >= clip.Right()) {
+    // Entirely left or right of the clip: the scan clamps such an edge to
+    // the boundary it faces, which a vertical edge on it reproduces.
+    const float x = right <= clip.Left() ? clip.Left() : clip.Right();
+    const Point edge[2] = {Point{x, pts[0].y, 0.f, 1.f},
+                           Point{x, pts[2].y, 0.f, 1.f}};
+    AddLine(edge, clip, scan_bounds);
+    return;
+  }
+  if (depth >= kMaxDepth) {
+    const Point chord[2] = {pts[0], pts[2]};
+    AddLine(chord, clip, scan_bounds);
+    return;
+  }
+  Point halves[5];
+  QuadCoeff::ChopQuadAt(pts, halves, 0.5f);
+  AddQuadInClip(halves, clip, scan_bounds, depth + 1);
+  AddQuadInClip(halves + 2, clip, scan_bounds, depth + 1);
 }
 
 }  // namespace skity

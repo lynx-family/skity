@@ -613,7 +613,18 @@ void SWRaster::RastePath(Path const& path, Matrix const& transform,
   }
 
   SWEdgeBuilder builder;
-  int count = builder.BuildEdges(transformed_path, scan_bounds);
+  // Edges are 16.16 fixed point built through a x256 step, and the slopes
+  // and curve coefficients double the coordinates once more, so a coordinate
+  // beyond 4095px from the origin wraps. Clip the edges to that range, grown
+  // to hold the scan bounds for a surface larger than it; the scan clamps
+  // them to the clip anyway. Paths inside the range are built as they are.
+  constexpr float kMaxEdgeCoord = 4095.f;
+  Rect edge_clip =
+      Rect::MakeLTRB(std::min(-kMaxEdgeCoord, scan_bounds.Left()),
+                     std::min(-kMaxEdgeCoord, scan_bounds.Top()),
+                     std::max(kMaxEdgeCoord, scan_bounds.Right()),
+                     std::max(kMaxEdgeCoord, scan_bounds.Bottom()));
+  int count = builder.BuildEdges(transformed_path, edge_clip, scan_bounds);
   auto& edges = builder.GetEdges();
   if (count == 0) {
     return;
@@ -634,7 +645,10 @@ void SWRaster::RastePath(Path const& path, Matrix const& transform,
   // WalkEdges does not support it. If we start from scan_bounds.Top(), the
   // order of edges needs to be rearranged, and the logic of updating quad
   // also needs to be modified.
-  start_y = bounds_.Top();
+  // The path bounds can lie far outside the fixed point range though. No
+  // edge starts above the edge clip, so keep the start inside it.
+  start_y = static_cast<int>(
+      std::clamp(bounds_.Top(), edge_clip.Top(), edge_clip.Bottom()));
   stop_y = scan_bounds.Bottom();
   left_bound = static_cast<uint32_t>(scan_bounds.Left()) << 16;
   right_bound = static_cast<uint32_t>(scan_bounds.Right()) << 16;

@@ -573,6 +573,29 @@ void DrawRectUnderPerspective(skity::Canvas* canvas, float blur_x,
   canvas->Restore();
 }
 
+// Fills `bitmap` with the antialiased red closed polygon through `points`.
+void DrawPolygon(skity::Bitmap* bitmap,
+                 std::initializer_list<skity::Point> points) {
+  RenderScene(bitmap, [points](skity::Canvas* canvas) {
+    skity::Path path;
+    bool first = true;
+    for (const skity::Point& point : points) {
+      if (first) {
+        path.MoveTo(point);
+        first = false;
+      } else {
+        path.LineTo(point);
+      }
+    }
+    path.Close();
+
+    skity::Paint paint;
+    paint.SetAntiAlias(true);
+    paint.SetColor(skity::Color_RED);
+    canvas->DrawPath(path, paint);
+  });
+}
+
 }  // namespace
 
 // Regression test: CopyWithMatrix keeps glm's homogeneous result, so an
@@ -629,6 +652,121 @@ TEST(SWCanvas, UnclippedPathWiderThanFixedPointRangeFillsTheSurface) {
   EXPECT_EQ(bitmap.GetPixel(199, 179), skity::Color_RED);
   EXPECT_EQ(bitmap.GetPixel(100, 19), skity::Color_TRANSPARENT);
   EXPECT_EQ(bitmap.GetPixel(100, 180), skity::Color_TRANSPARENT);
+}
+
+// The same overflow with the path's height: the edge coordinates and the
+// scan start wrapped, and the scan walked a wrapped edge list.
+TEST(SWCanvas, UnclippedPathTallerThanFixedPointRangeFillsTheSurface) {
+  skity::Bitmap bitmap(200, 200, skity::AlphaType::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  RenderScene(&bitmap, [](skity::Canvas* canvas) {
+    skity::Paint paint;
+    paint.SetColor(skity::Color_RED);
+    canvas->DrawRect(skity::Rect::MakeLTRB(20.f, -100000.f, 180.f, 100000.f),
+                     paint);
+  });
+
+  EXPECT_EQ(bitmap.GetPixel(100, 0), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(100, 199), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(19, 100), skity::Color_TRANSPARENT);
+  EXPECT_EQ(bitmap.GetPixel(180, 100), skity::Color_TRANSPARENT);
+}
+
+// A path beyond the range on every side. Its ends wrap to negative fixed
+// point values from about 500000 on, which used to drop the fill silently.
+TEST(SWCanvas, UnclippedHugePathFillsTheSurface) {
+  skity::Bitmap bitmap(200, 200, skity::AlphaType::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  RenderScene(&bitmap, [](skity::Canvas* canvas) {
+    skity::Paint paint;
+    paint.SetColor(skity::Color_RED);
+    canvas->DrawRect(
+        skity::Rect::MakeLTRB(-500000.f, -500000.f, 500000.f, 500000.f), paint);
+  });
+
+  EXPECT_EQ(bitmap.GetPixel(0, 0), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(100, 100), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(199, 199), skity::Color_RED);
+}
+
+// The part of a huge shape that reaches the surface is what its edges
+// describe there, so clipping them to the range the fixed point format can
+// hold must not move them. The triangle is bounded by the line y = x + 20
+// and lies far outside otherwise; it has to match the polygon clipped by
+// hand pixel for pixel, antialiasing included.
+TEST(SWCanvas, HugeTriangleMatchesItsHandClippedPolygon) {
+  const skity::Point on_the_line[2] = {{-100000.f, -99980.f, 0.f, 1.f},
+                                       {100000.f, 100020.f, 0.f, 1.f}};
+
+  for (bool third_vertex_below : {true, false}) {
+    SCOPED_TRACE(third_vertex_below);
+    skity::Bitmap huge(200, 200, skity::AlphaType::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+    skity::Bitmap clipped(200, 200, skity::AlphaType::kPremul_AlphaType,
+                          skity::ColorType::kRGBA);
+
+    if (third_vertex_below) {
+      // Below the line up to the surface's bottom and left edges.
+      DrawPolygon(&huge, {on_the_line[0], on_the_line[1],
+                          skity::Point{0.f, 100000.f, 0.f, 1.f}});
+      DrawPolygon(&clipped, {skity::Point{0.f, 20.f, 0.f, 1.f},
+                             skity::Point{180.f, 200.f, 0.f, 1.f},
+                             skity::Point{0.f, 200.f, 0.f, 1.f}});
+    } else {
+      // Above the line, on to the surface's right, top and left edges.
+      DrawPolygon(&huge, {on_the_line[0], on_the_line[1],
+                          skity::Point{0.f, -100000.f, 0.f, 1.f}});
+      DrawPolygon(&clipped, {skity::Point{0.f, 20.f, 0.f, 1.f},
+                             skity::Point{180.f, 200.f, 0.f, 1.f},
+                             skity::Point{200.f, 200.f, 0.f, 1.f},
+                             skity::Point{200.f, 0.f, 0.f, 1.f},
+                             skity::Point{0.f, 0.f, 0.f, 1.f}});
+    }
+    ExpectSamePixels(huge, clipped);
+  }
+}
+
+// A steep edge has both of its ends far above and below the surface while
+// staying inside its width, so only the cut at the top and bottom of the
+// fixed point range keeps it representable. The triangle lies left of the
+// line x = 100.0078125 + y / 128. With the cut points on the 1/64px grid
+// the clipped edge is exact, so it matches the hand clipped polygon pixel
+// for pixel.
+TEST(SWCanvas, HugeSteepTriangleMatchesItsHandClippedPolygon) {
+  skity::Bitmap huge(200, 200, skity::AlphaType::kPremul_AlphaType,
+                     skity::ColorType::kRGBA);
+  skity::Bitmap clipped(200, 200, skity::AlphaType::kPremul_AlphaType,
+                        skity::ColorType::kRGBA);
+
+  DrawPolygon(&huge, {skity::Point{-681.2421875f, -100000.f, 0.f, 1.f},
+                      skity::Point{881.2578125f, 100000.f, 0.f, 1.f},
+                      skity::Point{-100000.f, 0.f, 0.f, 1.f}});
+  DrawPolygon(&clipped, {skity::Point{0.f, 0.f, 0.f, 1.f},
+                         skity::Point{100.0078125f, 0.f, 0.f, 1.f},
+                         skity::Point{101.5703125f, 200.f, 0.f, 1.f},
+                         skity::Point{0.f, 200.f, 0.f, 1.f}});
+  ExpectSamePixels(huge, clipped);
+}
+
+// Curves take the same route: a circle far larger than the surface is
+// split, its far pieces dropped or folded, and the surface comes out
+// covered.
+TEST(SWCanvas, HugeCircleCoversTheSurface) {
+  skity::Bitmap bitmap(200, 200, skity::AlphaType::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  RenderScene(&bitmap, [](skity::Canvas* canvas) {
+    skity::Paint paint;
+    paint.SetAntiAlias(true);
+    paint.SetColor(skity::Color_RED);
+    canvas->DrawCircle(100.f, 100.f, 100000.f, paint);
+  });
+
+  for (uint32_t y = 0; y < bitmap.Height(); ++y) {
+    for (uint32_t x = 0; x < bitmap.Width(); ++x) {
+      ASSERT_EQ(bitmap.GetPixel(x, y), skity::Color_RED)
+          << "x=" << x << " y=" << y;
+    }
+  }
 }
 
 // Nested layers composite in place, each onto the layer below it.
@@ -840,9 +978,9 @@ TEST(SWCanvas, PathEdgesCloseEachContourAndSkipEmptyEdges) {
   skity::SWEdgeBuilder empty;
   skity::Path path;
   const auto bounds = skity::Rect::MakeWH(64.f, 64.f);
-  EXPECT_EQ(empty.BuildEdges(path, bounds), 0);
+  EXPECT_EQ(empty.BuildEdges(path, bounds, bounds), 0);
   path.MoveTo(1, 1).Close().MoveTo(2, 2);
-  EXPECT_EQ(empty.BuildEdges(path, bounds), 0);
+  EXPECT_EQ(empty.BuildEdges(path, bounds, bounds), 0);
 
   for (bool explicit_close : {false, true}) {
     SCOPED_TRACE(explicit_close);
@@ -864,7 +1002,7 @@ TEST(SWCanvas, PathEdgesCloseEachContourAndSkipEmptyEdges) {
     }
     path.MoveTo(60, 60);
     skity::SWEdgeBuilder builder;
-    ASSERT_EQ(builder.BuildEdges(path, bounds), 7);
+    ASSERT_EQ(builder.BuildEdges(path, bounds, bounds), 7);
     const auto& edges = builder.GetEdges();
     EXPECT_EQ(edges[0]->winding, 1);
     EXPECT_EQ(edges[1]->winding, -1);
@@ -874,6 +1012,187 @@ TEST(SWCanvas, PathEdgesCloseEachContourAndSkipEmptyEdges) {
     EXPECT_EQ(edges[5]->winding, 1);
     EXPECT_EQ(edges[6]->winding, -1);
   }
+}
+
+namespace {
+
+using skity::SWFixed;
+using skity::SWFixedMul;
+
+// The range of coordinates the 16.16 edges can hold, wide enough that
+// nothing in it is dropped as out of the scan.
+constexpr float kRange = 4095.f;
+const skity::Rect kEdgeRange =
+    skity::Rect::MakeLTRB(-kRange, -kRange, kRange, kRange);
+
+float ToPixels(SWFixed fixed) { return fixed / static_cast<float>(SW_Fixed1); }
+
+// End x of the straight segment an edge is at: it runs on from (x, y) with
+// its slope up to lower_y.
+SWFixed SegmentEndX(const skity::SWEdge& edge) {
+  return edge.x + SWFixedMul(edge.dx, edge.lower_y - edge.y);
+}
+
+// Checks that the edge is the straight piece from (x, top) to (bottom,
+// x + dx * (bottom - top)), winding as given.
+void ExpectPiece(const skity::SWEdge& edge, SWFixed x, SWFixed top,
+                 SWFixed bottom, SWFixed dx, int winding) {
+  EXPECT_EQ(edge.upper_x, x);
+  EXPECT_EQ(edge.upper_y, top);
+  EXPECT_EQ(edge.lower_y, bottom);
+  EXPECT_EQ(edge.dx, dx);
+  EXPECT_EQ(edge.winding, winding);
+}
+
+}  // namespace
+
+// A line is clipped where it leaves the fixed point range, in exact fixed
+// point terms: cut at the top and bottom of the range, and folded onto the
+// side it leaves, with every piece keeping its direction. Contours are
+// closed, so every line comes once more the other way.
+TEST(SWCanvas, PathEdgesOfALineAreClippedToTheFixedPointRange) {
+  const SWFixed kLeft = SWIntToFixed(-4095);
+  const SWFixed kRight = SWIntToFixed(4095);
+
+  // Steep, both ends far above and below the range, inside its width. The
+  // line x = 100.0078125 + y / 128 has its cut points on the 1/64px grid.
+  {
+    skity::Path path;
+    path.MoveTo(-681.2421875f, -100000.f).LineTo(881.2578125f, 100000.f);
+    skity::SWEdgeBuilder builder;
+    ASSERT_EQ(builder.BuildEdges(path, kEdgeRange, kEdgeRange), 2);
+    const auto& edges = builder.GetEdges();
+    ExpectPiece(*edges[0], 17412 * 256, kLeft, kRight, 512, 1);
+    // x where it crosses y = 0.
+    EXPECT_EQ(edges[0]->upper_x + SWFixedMul(edges[0]->dx, -edges[0]->upper_y),
+              SWIntToFixed(100) + 512);
+    ExpectPiece(*edges[1], 17412 * 256, kLeft, kRight, 512, -1);
+  }
+
+  // Entirely right of the range: the vertical edge on its right side.
+  {
+    skity::Path path;
+    path.MoveTo(5000.f, -100.f).LineTo(6000.f, 300.f);
+    skity::SWEdgeBuilder builder;
+    ASSERT_EQ(builder.BuildEdges(path, kEdgeRange, kEdgeRange), 2);
+    const auto& edges = builder.GetEdges();
+    ExpectPiece(*edges[0], kRight, SWIntToFixed(-100), SWIntToFixed(300), 0, 1);
+    ExpectPiece(*edges[1], kRight, SWIntToFixed(-100), SWIntToFixed(300), 0,
+                -1);
+  }
+
+  // Leaving the range on the right on the way down and back up: the part
+  // inside keeps its slope, the rest is the side edge, and each piece keeps
+  // its direction.
+  {
+    skity::Path path;
+    path.MoveTo(4000.f, -100.f).LineTo(4100.f, 100.f);
+    skity::SWEdgeBuilder builder;
+    ASSERT_EQ(builder.BuildEdges(path, kEdgeRange, kEdgeRange), 4);
+    const auto& edges = builder.GetEdges();
+    ExpectPiece(*edges[0], SWIntToFixed(4000), SWIntToFixed(-100),
+                SWIntToFixed(90), SW_Fixed1 / 2, 1);
+    ExpectPiece(*edges[1], kRight, SWIntToFixed(90), SWIntToFixed(100), 0, 1);
+    ExpectPiece(*edges[2], kRight, SWIntToFixed(90), SWIntToFixed(100), 0, -1);
+    ExpectPiece(*edges[3], SWIntToFixed(4000), SWIntToFixed(-100),
+                SWIntToFixed(90), SW_Fixed1 / 2, -1);
+  }
+
+  // Across the whole range, entering on the left and leaving on the right,
+  // then back: side edge, the part inside, side edge. The line
+  // x = -5985 + 120 y meets the sides at y = 15.75 and y = 84.
+  {
+    skity::Path path;
+    path.MoveTo(-5985.f, 0.f).LineTo(6615.f, 105.f);
+    skity::SWEdgeBuilder builder;
+    ASSERT_EQ(builder.BuildEdges(path, kEdgeRange, kEdgeRange), 6);
+    const auto& edges = builder.GetEdges();
+    const SWFixed kEnter = SWIntToFixed(15) + 3 * SW_FixedQuarter;
+    const SWFixed kLeave = SWIntToFixed(84);
+    const SWFixed kBottom = SWIntToFixed(105);
+    ExpectPiece(*edges[0], kLeft, 0, kEnter, 0, 1);
+    ExpectPiece(*edges[1], kLeft, kEnter, kLeave, 120 * SW_Fixed1, 1);
+    ExpectPiece(*edges[2], kRight, kLeave, kBottom, 0, 1);
+    ExpectPiece(*edges[3], kRight, kLeave, kBottom, 0, -1);
+    ExpectPiece(*edges[4], kLeft, kEnter, kLeave, 120 * SW_Fixed1, -1);
+    ExpectPiece(*edges[5], kLeft, 0, kEnter, 0, -1);
+  }
+
+  // Entirely above the range.
+  {
+    skity::Path path;
+    path.MoveTo(-6000.f, -5000.f).LineTo(6000.f, -4100.f);
+    skity::SWEdgeBuilder builder;
+    EXPECT_EQ(builder.BuildEdges(path, kEdgeRange, kEdgeRange), 0);
+  }
+}
+
+// A curve from far outside the range is split until its pieces lie inside
+// it. The part of the curve that crosses the range has to stay on the
+// original curve: every point the edges are scanned through lies on it, up
+// to the quarter pixel the edges snap y to. The pieces entirely left of the
+// range become the vertical edge on its left side, as the scan would have
+// clamped them. The parabola y = x^2 / 400000 has its apex at the origin
+// and leaves the range at y = 42; the closing line of the contour is far
+// above the range.
+TEST(SWCanvas, PathEdgesOfAHugeQuadStayOnTheCurve) {
+  skity::Path path;
+  path.MoveTo(-200000.f, 100000.f).QuadTo(0.f, -100000.f, 200000.f, 100000.f);
+  skity::SWEdgeBuilder builder;
+  const int count = builder.BuildEdges(path, kEdgeRange, kEdgeRange);
+  auto& edges = builder.GetEdges();
+  ASSERT_GT(count, 0);
+
+  int folds = 0;
+  float min_x = 1e9f;
+  float max_x = -1e9f;
+  float y_at_zero = 1e9f;
+  // Each segment runs from (sx, sy) on with its slope up to ey.
+  auto follow = [&folds, &min_x, &max_x, &y_at_zero](SWFixed& sx, SWFixed& sy,
+                                                     SWFixed ex, SWFixed ey) {
+    const float fsx = ToPixels(sx);
+    const float fex = ToPixels(ex);
+    if (sx == ex && std::abs(sx) == SWIntToFixed(4095)) {
+      folds++;
+    } else {
+      EXPECT_NEAR(ToPixels(sy), fsx * fsx / 400000.f, 0.25f) << "x=" << fsx;
+      EXPECT_NEAR(ToPixels(ey), fex * fex / 400000.f, 0.25f) << "x=" << fex;
+      EXPECT_GE(fsx, -kRange - 1.f);
+      EXPECT_GE(fex, -kRange - 1.f);
+      EXPECT_LE(fsx, kRange + 1.f);
+      EXPECT_LE(fex, kRange + 1.f);
+      if (fsx != fex &&
+          ((fsx <= 0.f && fex >= 0.f) || (fsx >= 0.f && fex <= 0.f))) {
+        // y where the segment crosses x = 0.
+        const float t = (0.f - fsx) / (fex - fsx);
+        y_at_zero = ToPixels(sy) + t * (ToPixels(ey) - ToPixels(sy));
+      }
+      min_x = std::min(min_x, std::min(fsx, fex));
+      max_x = std::max(max_x, std::max(fsx, fex));
+    }
+    sx = ex;
+    sy = ey;
+  };
+
+  for (auto& edge : edges) {
+    SWFixed sx = edge->x;
+    SWFixed sy = edge->y;
+    if (edge->curve_count == 0) {
+      follow(sx, sy, SegmentEndX(*edge), edge->lower_y);
+    } else {
+      auto* quad = static_cast<skity::SWQuadEdge*>(edge.get());
+      do {
+        follow(sx, sy, SegmentEndX(*quad), quad->lower_y);
+      } while (quad->UpdateQuad());
+    }
+  }
+
+  // The pieces cover the range from its left to its right, the apex of the
+  // parabola is where the curve has it, and the far left pieces folded.
+  EXPECT_NEAR(min_x, -kRange, 1.f);
+  EXPECT_NEAR(max_x, kRange, 1.f);
+  EXPECT_NEAR(y_at_zero, 0.f, 0.25f);
+  EXPECT_GT(folds, 0);
 }
 
 TEST(PathEdgeIter, PlanarReadsPreserveClosingEdgesAndContourBoundaries) {

@@ -82,12 +82,20 @@ struct SWQuadEdge : public SWEdge {
 
 class SWEdgeBuilder {
  public:
-  int BuildEdges(const Path& path, const Rect& scan_bounds);
+  // Builds the edges of `path` that reach `scan_bounds`. Geometry outside
+  // `clip`, the range the 16.16 fixed point edges can hold, is clipped to it
+  // in float, before the conversion would overflow: the parts left and right
+  // of it are folded onto its side boundaries, so every scanline keeps the
+  // same winding. Edges inside it are built exactly as they were.
+  int BuildEdges(const Path& path, const Rect& clip, const Rect& scan_bounds);
   std::vector<std::unique_ptr<SWEdge>>& GetEdges() { return edges_; }
 
  private:
-  void AddLine(const Point pts[], const Rect& scan_bounds);
-  void AddQuad(const Point pts[], const Rect& scan_bounds);
+  void AddLine(const Point pts[2], const Rect& clip, const Rect& scan_bounds);
+  void PushLine(const Point& p0, const Point& p1, const Rect& scan_bounds);
+  void AddQuad(const Point pts[3], const Rect& scan_bounds);
+  void AddQuadInClip(const Point pts[3], const Rect& clip,
+                     const Rect& scan_bounds, int depth);
 
   std::vector<std::unique_ptr<SWEdge>> edges_;
 };
