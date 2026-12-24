@@ -386,6 +386,9 @@ struct TestGradient {
   skity::TileMode tile = skity::TileMode::kClamp;
   std::vector<float> offsets;  // empty = uniform stops
   std::vector<skity::Color4f> colors;
+  // True when colors is premultiplied already (the non-zero interpolation
+  // flag): the chain quantizes it without the trailing premul.
+  bool premul_stops = false;
 };
 
 float RemapTileRef(float t, skity::TileMode mode) {
@@ -439,16 +442,7 @@ skity::Color4f LerpColorRef(const TestGradient& g, float t) {
   return g.colors[i] * (1 - mix) + g.colors[i + 1] * mix;
 }
 
-uint32_t GradientWordRef(const TestGradient& g, int32_t x, int32_t y,
-                         uint8_t cover) {
-  const float fx = x + 0.5f;
-  const float fy = y + 0.5f;
-  const float u = fx * g.m[0] + fy * g.m[1] + g.m[2];
-  float t = u;
-  if (g.type == 1) {
-    const float v = fx * g.m[3] + fy * g.m[4] + g.m[5];
-    t = std::sqrt(u * u + v * v);
-  }
+uint32_t GradientWordAtRef(const TestGradient& g, float t, uint8_t cover) {
   const skity::Color4f c = LerpColorRef(g, t);
   const float rgba[4] = {c.r, c.g, c.b, c.a};
   uint32_t ch[4];
@@ -456,7 +450,11 @@ uint32_t GradientWordRef(const TestGradient& g, int32_t x, int32_t y,
     ch[i] =
         static_cast<uint32_t>(std::min(255.f, std::max(0.f, rgba[i] * 255.f)));
   }
-  if (ch[3] != 255) {
+  if (g.premul_stops) {
+    for (int i = 0; i < 3; i++) {
+      ch[i] = std::min(ch[i], ch[3]);
+    }
+  } else if (ch[3] != 255) {
     for (int i = 0; i < 3; i++) {
       ch[i] = skity::MulDiv255Round(ch[i], ch[3]);
     }
@@ -467,6 +465,19 @@ uint32_t GradientWordRef(const TestGradient& g, int32_t x, int32_t y,
     }
   }
   return ch[0] | (ch[1] << 8) | (ch[2] << 16) | (ch[3] << 24);
+}
+
+uint32_t GradientWordRef(const TestGradient& g, int32_t x, int32_t y,
+                         uint8_t cover) {
+  const float fx = x + 0.5f;
+  const float fy = y + 0.5f;
+  const float u = fx * g.m[0] + fy * g.m[1] + g.m[2];
+  float t = u;
+  if (g.type == 1) {
+    const float v = fx * g.m[3] + fy * g.m[4] + g.m[5];
+    t = std::sqrt(u * u + v * v);
+  }
+  return GradientWordAtRef(g, t, cover);
 }
 
 skity::sw_accel::GradientParams ToParams(const TestGradient& g,
@@ -501,6 +512,7 @@ skity::sw_accel::GradientParams ToParams(const TestGradient& g,
   p.tile_mode = static_cast<int32_t>(g.tile);
   p.use_offsets = has_off;
   p.first_offset = has_off ? g.offsets.front() : 0.f;
+  p.premul_stops = g.premul_stops;
   p.color_count = count;
   p.seg_start = seg_start->data();
   p.seg_end = seg_end->data();
@@ -717,7 +729,8 @@ TEST(SWAccel, SupportsGradientModeCoversEveryMode) {
 namespace {
 
 // A scene exercising every accelerated gradient configuration plus a sweep
-// (which must fall back to the legacy brush).
+// (which must fall back to the legacy brush) and the premultiplied-stop
+// interpolation flag.
 void DrawGradientScene(skity::Canvas* canvas) {
   const skity::Vec4 lin_colors[] = {
       skity::Vec4{0.f, 1.f, 1.f, 0.f},
@@ -770,9 +783,132 @@ void DrawGradientScene(skity::Canvas* canvas) {
   paint.SetShader(skity::Shader::MakeSweep(center.x, center.y, 0.f, 360.f,
                                            sweep_colors, nullptr, 2));
   canvas->DrawRect(skity::Rect::MakeXYWH(0, 50, 40, 22), paint);
+
+  // The premultiplied-stop interpolation flag, on both accelerated types:
+  // the LUT must change domain together with the scalar brush.
+  const skity::Vec4 fade_colors[] = {
+      skity::Vec4{1.f, 0.f, 0.f, 1.f},
+      skity::Vec4{0.f, 0.f, 1.f, 0.f},
+  };
+  skity::Point fade_pts[] = {{0.f, 20.f, 0.f, 1.f}, {96.f, 20.f, 0.f, 1.f}};
+  paint.SetShader(skity::Shader::MakeLinear(fade_pts, fade_colors, nullptr, 2,
+                                            skity::TileMode::kClamp, 1));
+  canvas->DrawRect(skity::Rect::MakeXYWH(0, 0, 96, 40), paint);
+
+  paint.SetShader(skity::Shader::MakeRadial(center, 30.f, fade_colors, nullptr,
+                                            2, skity::TileMode::kClamp, 1));
+  canvas->DrawRect(skity::Rect::MakeXYWH(30, 30, 60, 40), paint);
 }
 
 }  // namespace
+
+// The premultiplied stop domain: a non-zero interpolation flag hands the
+// accelerator a stop table that is premultiplied already. Its LUT quantizes
+// the table as is - RGB clamped into [0, A] like the shader's output clamp -
+// instead of running the trailing premul, so the same table bakes a different
+// LUT per domain, and a fill through the premultiplied one matches its scalar
+// mirror within the LUT interpolation tolerance.
+TEST(SWAccel, GradientLUTPremultipliedStopDomain) {
+  uint32_t state = 0x27d4eb2fu;
+  constexpr int32_t kW = 48;
+  constexpr int32_t kH = 5;
+  std::vector<uint32_t> bitmap(kW * kH);
+  std::vector<Span> spans;
+  for (int32_t y = 0; y < kH; y++) {
+    spans.push_back(Span{0, y, kW, 255});
+  }
+  const skity::TileMode tiles[] = {skity::TileMode::kClamp,
+                                   skity::TileMode::kDecal};
+
+  for (int round = 0; round < 12; round++) {
+    TestGradient g = RandomGradient(state);
+    g.type = round % 2;
+    g.tile = tiles[(round / 2) % 2];
+    g.premul_stops = true;
+    std::vector<float> ss, se, co;
+    std::vector<uint32_t> lut_pm;
+    const skity::sw_accel::GradientParams pm =
+        ToParams(g, &ss, &se, &co, &lut_pm);
+    ASSERT_NE(nullptr, pm.lut);
+    TestGradient unpremul = g;
+    unpremul.premul_stops = false;
+    skity::sw_accel::GradientParams up = pm;
+    up.premul_stops = false;
+    std::vector<uint32_t> lut_up(512);
+    ASSERT_TRUE(skity::sw_accel::BuildGradientLUT(up, lut_up.data()));
+
+    int32_t differing_entries = 0;
+    for (int32_t i = 0; i < 512; i++) {
+      // Same sampling grid as BuildGradientLUT, left limit included.
+      const float t =
+          i == 511 ? 1.0f - 2.f / (1 << 12) : static_cast<float>(i) / 511.f;
+      ASSERT_LE(ChannelDiff(lut_pm[static_cast<size_t>(i)],
+                            GradientWordAtRef(g, t, 255)),
+                1)
+          << "premul entry " << i;
+      ASSERT_LE(ChannelDiff(lut_up[static_cast<size_t>(i)],
+                            GradientWordAtRef(unpremul, t, 255)),
+                1)
+          << "unpremul entry " << i;
+      differing_entries +=
+          lut_pm[static_cast<size_t>(i)] != lut_up[static_cast<size_t>(i)];
+    }
+    // Semi-transparent stops read differently in the two domains.
+    EXPECT_GT(differing_entries, 0) << "round " << round;
+
+    for (auto& px : bitmap) {
+      px = 0xdeadbeefu;
+    }
+    ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
+        pm, BlendMode::kSrc, reinterpret_cast<uint8_t*>(bitmap.data()), kW * 4,
+        kW, kH, spans.data(), spans.size()));
+    for (int32_t y = 0; y < kH; y++) {
+      for (int32_t x = 0; x < kW; x++) {
+        const uint32_t expect = GradientWordRef(g, x, y, 255);
+        const uint32_t got = bitmap[static_cast<size_t>(y) * kW + x];
+        ASSERT_LE(ChannelDiff(expect, got), 4) << "x " << x << " y " << y;
+      }
+    }
+  }
+}
+
+// Cache semantics for the stop domain: gradients whose stop tables are
+// byte-identical but that the flag premultiplied on one side only must not
+// share a cached LUT, whichever domain was cached first.
+TEST(SWAccel, GradientLUTCacheKeysOnStopDomain) {
+  uint32_t state = 0x1234568u;
+  TestGradient g = RandomGradient(state);
+  g.type = 0;
+  g.tile = skity::TileMode::kClamp;
+  std::vector<float> ss, se, co;
+  std::vector<uint32_t> lut_pm;
+  g.premul_stops = true;
+  const skity::sw_accel::GradientParams pm =
+      ToParams(g, &ss, &se, &co, &lut_pm);
+  ASSERT_NE(nullptr, pm.lut);
+  skity::sw_accel::GradientParams up = pm;
+  up.premul_stops = false;
+  std::vector<uint32_t> lut_up(512);
+  ASSERT_TRUE(skity::sw_accel::BuildGradientLUT(up, lut_up.data()));
+
+  for (int order = 0; order < 2; order++) {
+    const skity::sw_accel::GradientParams& first = order == 0 ? pm : up;
+    const skity::sw_accel::GradientParams& second = order == 0 ? up : pm;
+    const uint32_t* a = skity::sw_accel::AcquireGradientLUT(first);
+    const uint32_t* b = skity::sw_accel::AcquireGradientLUT(second);
+    ASSERT_NE(nullptr, a);
+    ASSERT_NE(nullptr, b);
+    EXPECT_NE(a, b) << "order " << order;
+    // Each pointer serves its own domain's LUT, bit-exact with a fresh build.
+    const std::vector<uint32_t>& fresh_a = first.premul_stops ? lut_pm : lut_up;
+    const std::vector<uint32_t>& fresh_b =
+        second.premul_stops ? lut_pm : lut_up;
+    EXPECT_EQ(0, memcmp(a, fresh_a.data(), 512 * sizeof(uint32_t)))
+        << "order " << order;
+    EXPECT_EQ(0, memcmp(b, fresh_b.data(), 512 * sizeof(uint32_t)))
+        << "order " << order;
+  }
+}
 
 // End-to-end: the same scene drawn with the accelerator off and on must
 // match within the composed tolerance. The off arm renders the gradients

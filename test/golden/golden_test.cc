@@ -65,6 +65,7 @@ constexpr char kSoftwareGoldenFilter[] =
     "GradientGolden.RadialGradientFallbackTileMode:"
     "GradientGolden.LinearGradientTileMode:GradientGolden.RadialGradient:"
     "GradientGolden.RadialGradient2:GradientGolden.TwoPointConicalGradient_*:"
+    "GradientGolden.RadialGradientFlags:"
     "ImageGolden.ShaderTileModesLinear:"
     "ImageGolden.ShaderTileModesNearest:"
     "ImageGolden.NearestPaintColorFilter:"
