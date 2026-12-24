@@ -56,6 +56,9 @@ void ExpectRGBNear(skity::Color actual, skity::Color expected, int tolerance) {
 TEST(ColorSpaceCoreReviewGPU, SnapshotRetainsP3Space) {
   auto* env = skity::testing::GoldenTestEnv::GetInstance();
   ASSERT_NE(env, nullptr);
+  if (env->GetBackend() == skity::testing::Backend::kSoftware) {
+    GTEST_SKIP() << "Drives the GPU context directly";
+  }
   ScopedTarget scope(env, skity::ColorSpace::DisplayP3());
   auto* context = env->GetGPUContext();
   skity::GPURenderTargetDescriptor desc;
@@ -91,6 +94,9 @@ TEST(ColorSpaceCoreReviewGPU, SnapshotRetainsP3Space) {
 TEST(ColorSpaceCoreReviewGPU, AAStrokePreservesRecordedColorSpace) {
   auto* env = skity::testing::GoldenTestEnv::GetInstance();
   ASSERT_NE(env, nullptr);
+  if (env->GetBackend() == skity::testing::Backend::kSoftware) {
+    GTEST_SKIP() << "Drives the GPU context directly";
+  }
   ScopedTarget scope(env, nullptr);
   env->GetGPUContext()->SetEnableContourAA(true);
   for (bool aa : {false, true}) {
@@ -120,6 +126,9 @@ TEST(ColorSpaceCoreReviewGPU, AAStrokePreservesRecordedColorSpace) {
 TEST(ColorSpaceCoreReviewGPU, BlendFilterColorUsesTargetSpace) {
   auto* env = skity::testing::GoldenTestEnv::GetInstance();
   ASSERT_NE(env, nullptr);
+  if (env->GetBackend() == skity::testing::Backend::kSoftware) {
+    GTEST_SKIP() << "Drives the GPU context directly";
+  }
   ScopedTarget scope(env, skity::ColorSpace::SRGBLinear());
   auto texture = env->RenderToTexture(64, 64, [](skity::Canvas* canvas) {
     canvas->Clear(skity::Color_TRANSPARENT);

@@ -404,28 +404,38 @@ TEST(SimpleShapeGolden, DrawStrokeRRectBlending) {
       {.cpu_tess_path = context.expected_image_cpu_tess_path.c_str(),
        .gpu_tess_path = context.expected_image_gpu_tess_path.c_str()}));
 
-  skity::testing::GoldenTestEnvConfig config;
-  config.sample_count = 1;
+  auto* env = skity::testing::GoldenTestEnv::GetInstance();
+  // The contour / simple-shape / coverage-AA legs toggle GPU pipelines the
+  // software backend does not have.
+  if (env->GetBackend() != skity::testing::Backend::kSoftware) {
+    skity::testing::GoldenTestEnvConfig config;
+    config.sample_count = 1;
 
-  std::filesystem::path contour_path(CASE_DIR "contour_aa_images/");
-  contour_path.append("draw_stroke_rect_with_blending.png");
-  config.enable_contour_aa = true;
-  EXPECT_TRUE(skity::testing::CompareGoldenTexture(
-      dl.get(), 400, 400, contour_path.c_str(), config));
+    std::filesystem::path contour_path(CASE_DIR "contour_aa_images/");
+    contour_path.append("draw_stroke_rect_with_blending.png");
+    config.enable_contour_aa = true;
+    EXPECT_TRUE(skity::testing::CompareGoldenTexture(
+        dl.get(), 400, 400, contour_path.c_str(), config));
 
-  config.enable_contour_aa = false;
-  config.enable_simple_shape_pipeline = true;
-  EXPECT_TRUE(skity::testing::CompareGoldenTexture(
-      dl.get(), 400, 400, context.expected_image_simple_path.c_str(), config));
+    config.enable_contour_aa = false;
+    config.enable_simple_shape_pipeline = true;
+    EXPECT_TRUE(skity::testing::CompareGoldenTexture(
+        dl.get(), 400, 400, context.expected_image_simple_path.c_str(),
+        config));
 
-  config.enable_simple_shape_pipeline = false;
-  config.enable_coverage_aa = true;
-  EXPECT_TRUE(skity::testing::CompareGoldenTexture(
-      dl.get(), 400, 400, context.expected_image_coverage_aa_path.c_str(),
-      config));
+    config.enable_simple_shape_pipeline = false;
+    config.enable_coverage_aa = true;
+    EXPECT_TRUE(skity::testing::CompareGoldenTexture(
+        dl.get(), 400, 400, context.expected_image_coverage_aa_path.c_str(),
+        config));
+  }
 }
 
 TEST(SimpleShapeGolden, CoverageAwareBlendModes) {
+  auto* env = skity::testing::GoldenTestEnv::GetInstance();
+  if (env->GetBackend() == skity::testing::Backend::kSoftware) {
+    GTEST_SKIP() << "Tests the GPU coverage-aware blend pipelines";
+  }
   constexpr size_t kColumns = 5;
   constexpr std::array<skity::BlendMode, 16> kBlendModes = {
       skity::BlendMode::kClear,   skity::BlendMode::kSrc,
@@ -991,6 +1001,10 @@ TEST(SimpleShapeGolden, RRectRegionBoundaryDoesNotBecomeOpaque) {
 // A 45-degree rotation used to cancel one component of the local AA outset,
 // clipping coverage on two opposite edges despite anti-aliasing being enabled.
 TEST(SimpleShapeGolden, FilledRRect45DegreeAAEdges) {
+  auto* env = skity::testing::GoldenTestEnv::GetInstance();
+  if (env->GetBackend() == skity::testing::Backend::kSoftware) {
+    GTEST_SKIP() << "Tests the GPU simple shape pipeline";
+  }
   skity::testing::GoldenTestEnvConfig config;
   config.enable_simple_shape_pipeline = true;
   config.sample_count = 1;

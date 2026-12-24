@@ -33,6 +33,10 @@ std::filesystem::path CoverageAAGoldenPath(const char* name) {
 }  // namespace
 
 TEST(SaveLayerGolden, TextureCopyPreservesTransformedLayerContents) {
+  auto* env = skity::testing::GoldenTestEnv::GetInstance();
+  if (env->GetBackend() == skity::testing::Backend::kSoftware) {
+    GTEST_SKIP() << "Tests GPU texture-copy layer compositing";
+  }
   const skity::Matrix transforms[] = {
       skity::Matrix{}, skity::Matrix::Translate(140.f, 140.f),
       skity::Matrix::Translate(210.f, 20.f) *
