@@ -1299,3 +1299,143 @@ TEST(SWCanvas, LeadingDifferenceClipSubtractsFromWholeSurface) {
   EXPECT_EQ(bitmap.GetPixel(0, 0), skity::Color_GREEN);
   EXPECT_EQ(bitmap.GetPixel(15, 15), skity::Color_GREEN);
 }
+
+namespace {
+
+// Fills `bitmap` (256x8, premul) with `stops` as the given gradient type,
+// interpolated with `flag` (0 = unpremultiplied stops, 1 = premultiplied
+// stops). Linear t runs across the width, so a pixel samples t = (x+0.5)/256.
+void DrawGradientAs(skity::Bitmap* bitmap, skity::Shader::GradientType type,
+                    const skity::Vec4 stops[2], int flag) {
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(bitmap);
+
+  std::shared_ptr<skity::Shader> shader;
+  const skity::Point center{128.f, 4.f, 0.f, 1.f};
+  switch (type) {
+    case skity::Shader::kLinear: {
+      const skity::Point pts[2] = {{0.f, 4.f, 0.f, 1.f},
+                                   {256.f, 4.f, 0.f, 1.f}};
+      shader = skity::Shader::MakeLinear(pts, stops, nullptr, 2,
+                                         skity::TileMode::kClamp, flag);
+      break;
+    }
+    case skity::Shader::kRadial:
+      shader = skity::Shader::MakeRadial(center, 128.f, stops, nullptr, 2,
+                                         skity::TileMode::kClamp, flag);
+      break;
+    case skity::Shader::kSweep:
+      shader =
+          skity::Shader::MakeSweep(center.x, center.y, 0.f, 360.f, stops,
+                                   nullptr, 2, skity::TileMode::kClamp, flag);
+      break;
+    case skity::Shader::kConical:
+      // Concentric circles: t runs from the shared center outwards.
+      shader = skity::Shader::MakeTwoPointConical(
+          center, 0.f, center, 128.f, stops, nullptr, 2,
+          skity::TileMode::kClamp, flag);
+      break;
+    default:
+      break;
+  }
+
+  skity::Paint paint;
+  paint.SetShader(std::move(shader));
+  paint.SetBlendMode(skity::BlendMode::kSrc);
+  canvas->DrawRect(skity::Rect::MakeXYWH(0.f, 0.f, 256.f, 8.f), paint);
+}
+
+constexpr skity::Shader::GradientType kGradientTypes[] = {
+    skity::Shader::kLinear, skity::Shader::kRadial, skity::Shader::kSweep,
+    skity::Shader::kConical};
+
+}  // namespace
+
+// A non-zero interpolation flag premultiplies the stops before interpolating
+// them, the way the GPU uploads premultiplied stops for that flag. Opaque red
+// fading into transparent blue then stays pure red while it fades; the
+// unpremultiplied interpolation in between pulls blue in.
+TEST(SWCanvas, GradientFlagInterpolatesPremultipliedStops) {
+  const skity::Vec4 stops[2] = {{1.f, 0.f, 0.f, 1.f}, {0.f, 0.f, 1.f, 0.f}};
+
+  for (skity::Shader::GradientType type : kGradientTypes) {
+    SCOPED_TRACE(static_cast<int>(type));
+    skity::Bitmap premul_stops(256, 8, skity::AlphaType::kPremul_AlphaType);
+    skity::Bitmap plain(256, 8, skity::AlphaType::kPremul_AlphaType);
+    DrawGradientAs(&premul_stops, type, stops, 1);
+    DrawGradientAs(&plain, type, stops, 0);
+
+    bool solid = false;
+    bool faded = false;
+    for (uint32_t y = 0; y < 8; ++y) {
+      for (uint32_t x = 0; x < 256; ++x) {
+        const skity::Color c = premul_stops.GetPixel(x, y);
+        ASSERT_EQ(0u, ColorGetB(c))
+            << "blue leaked in at x=" << x << " y=" << y;
+        ASSERT_EQ(0u, ColorGetG(c));
+        // Red carries the whole alpha: premultiplying the stops twice would
+        // darken red to alpha * alpha.
+        ASSERT_NEAR(ColorGetR(c), ColorGetA(c), 2);
+        // A sweep's first stop sits on one ray, so near-opaque is the most
+        // a pixel center reaches.
+        solid = solid || ColorGetA(c) >= 200u;
+        faded = faded || (ColorGetA(c) > 0u && ColorGetA(c) < 128u);
+      }
+    }
+    // The gradient actually spans red near full opacity to mostly
+    // transparent, so the checks above saw real interpolations.
+    ASSERT_TRUE(solid);
+    ASSERT_TRUE(faded);
+
+    // Without the flag the scene does show the blue half of the fade.
+    bool has_blue = false;
+    for (uint32_t y = 0; y < 8 && !has_blue; ++y) {
+      for (uint32_t x = 0; x < 256; ++x) {
+        if (ColorGetB(plain.GetPixel(x, y)) != 0u) {
+          has_blue = true;
+          break;
+        }
+      }
+    }
+    EXPECT_TRUE(has_blue);
+  }
+}
+
+// Opaque stops premultiply to themselves: the flag leaves them bit-identical.
+TEST(SWCanvas, GradientFlagLeavesOpaqueStopsUnchanged) {
+  const skity::Vec4 stops[2] = {{1.f, 0.f, 0.f, 1.f}, {0.f, 0.f, 1.f, 1.f}};
+
+  for (skity::Shader::GradientType type : kGradientTypes) {
+    SCOPED_TRACE(static_cast<int>(type));
+    skity::Bitmap premul_stops(256, 8, skity::AlphaType::kPremul_AlphaType);
+    skity::Bitmap plain(256, 8, skity::AlphaType::kPremul_AlphaType);
+    DrawGradientAs(&premul_stops, type, stops, 1);
+    DrawGradientAs(&plain, type, stops, 0);
+    ExpectSamePixels(premul_stops, plain);
+  }
+}
+
+// The premultiplied domain clamps RGB into [0, A] after interpolating, like
+// the shader's output clamp: a stop whose premultiplied channel exceeds its
+// alpha (an extended value, twice the alpha here) folds back into range.
+TEST(SWCanvas, GradientFlagClampsPremultipliedStopsIntoAlphaRange) {
+  const skity::Vec4 stops[2] = {{2.f, 0.f, 0.f, 0.5f}, {2.f, 0.f, 0.f, 0.5f}};
+
+  for (skity::Shader::GradientType type : kGradientTypes) {
+    SCOPED_TRACE(static_cast<int>(type));
+    skity::Bitmap bitmap(256, 8, skity::AlphaType::kPremul_AlphaType);
+    DrawGradientAs(&bitmap, type, stops, 1);
+
+    bool half_alpha = false;
+    for (uint32_t y = 0; y < 8; ++y) {
+      for (uint32_t x = 0; x < 256; ++x) {
+        const skity::Color c = bitmap.GetPixel(x, y);
+        ASSERT_LE(ColorGetR(c), ColorGetA(c))
+            << "red exceeded alpha at x=" << x << " y=" << y;
+        half_alpha = half_alpha || ColorGetA(c) == 127u;
+      }
+    }
+    // The surface holds the half-alpha stop somewhere, so the clamp above
+    // had a value to fold.
+    ASSERT_TRUE(half_alpha);
+  }
+}
