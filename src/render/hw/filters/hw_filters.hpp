@@ -20,7 +20,7 @@ class HWFilters {
   static std::shared_ptr<HWFilter> ConvertPaintToHWFilter(const Paint& paint,
                                                           Vec2 scale);
 
-  static std::shared_ptr<HWFilter> Blur(float radius_x, float radius_y,
+  static std::shared_ptr<HWFilter> Blur(float sigma_x, float sigma_y,
                                         Vec2 scale,
                                         std::shared_ptr<HWFilter> input);
   static std::shared_ptr<HWFilter> ColorFilter(std::shared_ptr<ColorFilter> cf,
@@ -30,8 +30,8 @@ class HWFilters {
                                           std::shared_ptr<HWFilter> input);
 
   static std::shared_ptr<HWFilter> DropShadow(
-      float radius_x, float radius_y, float offset_x, float offset_y,
-      Vec2 scale, const Color4f& color,
+      float sigma_x, float sigma_y, float offset_x, float offset_y, Vec2 scale,
+      const Color4f& color,
       const std::shared_ptr<const ColorSpace>& color_space,
       std::shared_ptr<HWFilter> input);
 

@@ -4,7 +4,8 @@
 
 #include "src/render/hw/filters/hw_down_sampler_filter.hpp"
 
-#include <cstring>
+#include <algorithm>
+#include <cmath>
 
 #include "src/render/hw/draw/fragment/wgsl_image_filter.hpp"
 #include "src/render/hw/draw/geometry/wgsl_filter_geometry.hpp"
@@ -12,38 +13,74 @@
 
 namespace skity {
 
+namespace {
+
+constexpr float kMaxBlurSigma = 4.f;
+
+uint32_t NextDownsampledLength(float sigma, uint32_t texels,
+                               float layer_length) {
+  if (texels <= 1) {
+    return texels;
+  }
+  // Effective texels per layer unit on this axis (accounts for CTM/DPR scale,
+  // texture size rounding, and any upstream downsampling passes).
+  const double texel_density = static_cast<double>(texels) / layer_length;
+  if (sigma * texel_density <= kMaxBlurSigma) {
+    return texels;
+  }
+  return (texels + 1u) / 2u;
+}
+
+}  // namespace
+
+// With 3-sigma support and bilinear tap merging (R + 1 samples per pixel),
+// capping the blur-pass sigma at 4.f keeps the 1D sample count <= 13 while
+// keeping downsampled effective sigma in (2.f, 4.f] down to the 1/16th floor.
+float CalculateBlurDownsampleScale(double sigma) {
+  if (sigma <= kMaxBlurSigma) {
+    return 1.0f;
+  }
+  const double raw_result = kMaxBlurSigma / sigma;
+  // Step down by powers of two so the effective blur sigma stays <= 4.f down
+  // to the 1/16th scale floor.
+  const double exponent = std::max(-4.0, std::floor(std::log2(raw_result)));
+  return std::pow(2.0f, static_cast<float>(exponent));
+}
+
 HWDownSamplerFilter::HWDownSamplerFilter(std::shared_ptr<HWFilter> input,
-                                         float scale)
-    : HWFilter({input}, "HWDownSamplerFilter"), scale_(scale) {}
+                                         Vec2 sigma)
+    : HWFilter({std::move(input)}, "HWDownSamplerFilter"), sigma_(sigma) {}
 
-HWFilterOutput HWDownSamplerFilter::Prepare(const HWFilterContext &context) {
+HWFilterOutput HWDownSamplerFilter::Prepare(const HWFilterContext& context) {
   auto draw_context = context.draw_context;
-
   auto child_output = GetChildOutput(0, context);
-
-  Vec2 input_texture_size = Vec2{child_output.texture->GetDescriptor().width,
-                                 child_output.texture->GetDescriptor().height};
   std::shared_ptr<GPUTexture> input_texture = child_output.texture;
-
-  auto output_texture_size = input_texture_size * scale_;
-
-  uint32_t width = glm::ceil(std::abs(output_texture_size.x));
-  uint32_t height = glm::ceil(std::abs(output_texture_size.y));
-
-  if (width == 0 || height == 0) {
-    // skip downsampler filter if output size is zero
+  if (!input_texture || child_output.layer_bounds.IsEmpty()) {
     return child_output;
   }
 
+  const uint32_t cur_w = input_texture->GetDescriptor().width;
+  const uint32_t cur_h = input_texture->GetDescriptor().height;
+  const uint32_t next_w =
+      NextDownsampledLength(sigma_.x, cur_w, child_output.layer_bounds.Width());
+  const uint32_t next_h = NextDownsampledLength(
+      sigma_.y, cur_h, child_output.layer_bounds.Height());
+  if (next_w == cur_w && next_h == cur_h) {
+    return child_output;
+  }
+
+  const Vec2 output_size{static_cast<float>(next_w),
+                         static_cast<float>(next_h)};
   auto output_texture = CreateOutputTexture(
-      input_texture->GetDescriptor().format, output_texture_size, context);
+      input_texture->GetDescriptor().format, output_size, context);
+  if (!output_texture) {
+    return child_output;
+  }
 
   SetOutputTexture(output_texture);
 
-  auto cmd = context.draw_context->arena_allocator->Make<Command>();
-
-  PrepareCMDWGX(draw_context, cmd, input_texture, output_texture_size);
-
+  auto cmd = draw_context->arena_allocator->Make<Command>();
+  PrepareCMDWGX(draw_context, cmd, input_texture, output_size);
   AddCommand(cmd);
 
   HWFilterOutput output{output_texture, child_output.layer_bounds};
@@ -52,8 +89,8 @@ HWFilterOutput HWDownSamplerFilter::Prepare(const HWFilterContext &context) {
 }
 
 void HWDownSamplerFilter::PrepareCMDWGX(
-    HWDrawContext *context, Command *cmd,
-    const std::shared_ptr<GPUTexture> &input_texture, const Vec2 &output_size) {
+    HWDrawContext* context, Command* cmd,
+    const std::shared_ptr<GPUTexture>& input_texture, const Vec2& output_size) {
   auto geometry =
       context->arena_allocator->Make<WGSLFilterGeometry>(1.0f, 1.0f);
   auto fragment =
