@@ -881,9 +881,10 @@ static inline void BlendWithCoverage(const uint8_t* HWY_RESTRICT src_bytes,
 // (built by BuildGradientLUT from the legacy stop chain) with a linear
 // interpolation between adjacent entries, like Skia/blend2D CPU gradients:
 //   word = lerp(lut[i], lut[i + 1], frac(t * 255)); word' = AlphaMulQ(cover)
-// which stays within about 2 per channel of the scalar brush. The final
-// partial group is stored masked; lanes past the span end and decal lanes
-// compute harmless values (the index is clamped into the LUT) that the
+// with the paint alpha folded in ahead of the coverage when it is not
+// opaque, which stays within about 2 per channel of the scalar brush. The
+// final partial group is stored masked; lanes past the span end and decal
+// lanes compute harmless values (the index is clamped into the LUT) that the
 // masked store / decal select discards.
 template <bool kRadial, bool kBlendSrcOver>
 static void GradientRunKernelT(uint8_t* HWY_RESTRICT dst,
@@ -934,6 +935,7 @@ static void GradientRunKernelT(uint8_t* HWY_RESTRICT dst,
   const auto k255u = hn::Set(u32, 255u);
   const auto kRound128 = hn::Set(d16, uint16_t{128});
   const auto cover16 = hn::Set(d16, static_cast<uint16_t>(cover));
+  const auto alpha16 = hn::Set(d16, static_cast<uint16_t>(p.global_alpha));
 
   const size_t group = vl / 4;  // pixels per iteration
   size_t px = 0;
@@ -1009,6 +1011,12 @@ static void GradientRunKernelT(uint8_t* HWY_RESTRICT dst,
     auto w16hi = hn::Add(
         c16hi,
         hn::BitCast(d16, hn::ShiftRight<8>(hn::BitCast(di16, scaled_hi))));
+    if (p.global_alpha != 255) {
+      // Paint alpha, folded into the color first like BrushH does
+      // (MulDiv255Round per channel) and ahead of the coverage.
+      w16lo = RoundMul(w16lo, alpha16);
+      w16hi = RoundMul(w16hi, alpha16);
+    }
     if (cover != 255) {
       // Brush coverage fold: AlphaMulQ, truncating per channel.
       w16lo = ScaleMul(w16lo, cover16);
