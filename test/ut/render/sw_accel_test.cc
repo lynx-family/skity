@@ -854,9 +854,11 @@ TEST(SWAccel, GradientLUTPremultipliedStopDomain) {
 
     int32_t differing_entries = 0;
     for (int32_t i = 0; i < 512; i++) {
-      // Same sampling grid as BuildGradientLUT, left limit included.
-      const float t =
-          i == 511 ? 1.0f - 2.f / (1 << 12) : static_cast<float>(i) / 511.f;
+      // Same sampling grid as BuildGradientLUT: the last entry is t = 1 for
+      // kClamp and the left limit there for the other tile modes.
+      const float t = i == 511 && g.tile != skity::TileMode::kClamp
+                          ? 1.0f - 2.f / (1 << 12)
+                          : static_cast<float>(i) / 511.f;
       ASSERT_LE(ChannelDiff(lut_pm[static_cast<size_t>(i)],
                             GradientWordAtRef(g, t, 255)),
                 1)

@@ -1112,6 +1112,7 @@ bool BuildGradientLUT(const GradientParams& params, uint32_t* lut) {
       params.seg_end == nullptr || params.colors == nullptr) {
     return false;
   }
+  const bool clamp = params.tile_mode == static_cast<int32_t>(TileMode::kClamp);
   for (int32_t i = 0; i < 512; i++) {
     // The last entry uses the left limit at t = 1: kRepeat is discontinuous
     // there (fract(1) wraps to colors[0]), and interpolating across the
@@ -1120,8 +1121,14 @@ bool BuildGradientLUT(const GradientParams& params, uint32_t* lut) {
     // snap band (anything closer to 1 snaps back to exactly 1 and wraps).
     // Pixels whose t lands on 1 read this left limit instead of legacy's
     // wrapped colors[0].
+    // kClamp is the exception: every pixel past the end of the gradient is
+    // clamped to t = 1 and reads this entry alone, so it holds the chain's
+    // exact color there, the last stop like the scalar brush. Its left
+    // limit would stop one short of every end color channel (255 * (1 -
+    // 1/2048) truncates to 254).
+    const bool left_limit = i == 511 && !clamp;
     const float t =
-        i == 511 ? 1.0f - 2.f / (1 << 12) : static_cast<float>(i) / 511.f;
+        left_limit ? 1.0f - 2.f / (1 << 12) : static_cast<float>(i) / 511.f;
     lut[i] = ReferenceGradientColor(params, t);
   }
   return true;
