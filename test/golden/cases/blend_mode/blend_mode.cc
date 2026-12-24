@@ -36,6 +36,15 @@ static bool IsFramebufferFetchUnsupported() {
           env->GetBackend() == skity::testing::Backend::kSoftware);
 }
 
+// The texture-copy and clip-replay variants only force GPU capability tiers
+// (no framebuffer fetch, no native advanced blend); the software renderer has
+// no equivalent path to exercise.
+static bool IsTextureCopyPathUnsupported() {
+  auto* env = skity::testing::GoldenTestEnv::GetInstance();
+  return env != nullptr &&
+         env->GetBackend() == skity::testing::Backend::kSoftware;
+}
+
 static bool IsBasicSaveLayerBlendModeFileName(std::string_view file_name) {
   static constexpr std::array<std::string_view, 16> kSaveLayerBlendModeFiles = {
       "Modulate.png",  "Screen.png",     "Overlay.png",   "Darken.png",
@@ -313,6 +322,10 @@ static skity::testing::GoldenTestEnvConfig NativeBlendConfig(
 
 static void RunBlendModeTextureCopyTest(skity::BlendMode mode, const char* name,
                                         uint32_t sample_count) {
+  if (IsTextureCopyPathUnsupported()) {
+    GTEST_SKIP() << "Tests the GPU texture-copy blend path";
+  }
+
   skity::PictureRecorder recorder;
   recorder.BeginRecording(skity::Rect::MakeWH(100.f, 100.f));
   auto canvas = recorder.GetRecordingCanvas();
@@ -522,6 +535,10 @@ static void RunBlendModeSaveLayerTest(skity::BlendMode mode, const char* name) {
 static void RunBlendModeSaveLayerTextureCopyTest(skity::BlendMode mode,
                                                  const char* name,
                                                  uint32_t sample_count) {
+  if (IsTextureCopyPathUnsupported()) {
+    GTEST_SKIP() << "Tests the GPU texture-copy blend path";
+  }
+
   skity::PictureRecorder recorder;
   recorder.BeginRecording(skity::Rect::MakeWH(100.f, 100.f));
   auto canvas = recorder.GetRecordingCanvas();
@@ -613,6 +630,10 @@ static void DrawBlendModeImageFilterSaveLayer(skity::Canvas* canvas,
 
 static void RunBlendModeImageFilterSaveLayerTextureCopyTest(
     skity::BlendMode mode, const char* name, uint32_t sample_count) {
+  if (IsTextureCopyPathUnsupported()) {
+    GTEST_SKIP() << "Tests the GPU texture-copy blend path";
+  }
+
   skity::PictureRecorder recorder;
   recorder.BeginRecording(skity::Rect::MakeWH(100.f, 100.f));
   auto canvas = recorder.GetRecordingCanvas();
@@ -663,6 +684,12 @@ static void DrawBlendModeComposite(skity::Canvas* canvas) {
 
 static void RunBlendModeCompositeTest(
     const char* path_name, skity::testing::GoldenTestEnvConfig config) {
+  // Only the texture-copy variants get here on the software backend;
+  // the framebuffer-fetch ones skip first.
+  if (IsTextureCopyPathUnsupported()) {
+    GTEST_SKIP() << "Tests the GPU texture-copy blend path";
+  }
+
   skity::PictureRecorder recorder;
   recorder.BeginRecording(skity::Rect::MakeWH(128.f, 128.f));
   auto canvas = recorder.GetRecordingCanvas();
@@ -774,6 +801,12 @@ static void DrawBlendModeRestoredClipPathTextureCopy(skity::Canvas* canvas) {
 
 static void RunBlendModeClipReplayTest(
     const char* path_name, skity::testing::GoldenTestEnvConfig config) {
+  // Only the texture-copy variants get here on the software backend;
+  // the framebuffer-fetch ones skip first.
+  if (IsTextureCopyPathUnsupported()) {
+    GTEST_SKIP() << "Tests the GPU texture-copy blend path";
+  }
+
   skity::PictureRecorder recorder;
   recorder.BeginRecording(skity::Rect::MakeWH(128.f, 128.f));
   auto canvas = recorder.GetRecordingCanvas();
@@ -788,6 +821,10 @@ static void RunBlendModeClipReplayTest(
 
 static void RunBlendModeRestoredClipPathTextureCopyTest(
     const char* path_name, skity::testing::GoldenTestEnvConfig config) {
+  if (IsTextureCopyPathUnsupported()) {
+    GTEST_SKIP() << "Tests the GPU texture-copy blend path";
+  }
+
   skity::PictureRecorder recorder;
   recorder.BeginRecording(skity::Rect::MakeWH(128.f, 128.f));
   auto canvas = recorder.GetRecordingCanvas();
@@ -827,6 +864,12 @@ static void DrawBlendModeSaveLayerClipReplay(skity::Canvas* canvas) {
 
 static void RunBlendModeSaveLayerClipReplayTest(
     const char* path_name, skity::testing::GoldenTestEnvConfig config) {
+  // Only the texture-copy variants get here on the software backend;
+  // the framebuffer-fetch ones skip first.
+  if (IsTextureCopyPathUnsupported()) {
+    GTEST_SKIP() << "Tests the GPU texture-copy blend path";
+  }
+
   skity::PictureRecorder recorder;
   recorder.BeginRecording(skity::Rect::MakeWH(128.f, 128.f));
   auto canvas = recorder.GetRecordingCanvas();
@@ -861,6 +904,12 @@ static void DrawBlendModeClipRect(skity::Canvas* canvas) {
 
 static void RunBlendModeClipRectTest(
     const char* path_name, skity::testing::GoldenTestEnvConfig config) {
+  // Only the texture-copy variants get here on the software backend;
+  // the framebuffer-fetch ones skip first.
+  if (IsTextureCopyPathUnsupported()) {
+    GTEST_SKIP() << "Tests the GPU texture-copy blend path";
+  }
+
   skity::PictureRecorder recorder;
   recorder.BeginRecording(skity::Rect::MakeWH(128.f, 128.f));
   auto canvas = recorder.GetRecordingCanvas();
@@ -899,6 +948,12 @@ static void DrawBlendModeSaveLayerClipRect(skity::Canvas* canvas) {
 
 static void RunBlendModeSaveLayerClipRectTest(
     const char* path_name, skity::testing::GoldenTestEnvConfig config) {
+  // Only the texture-copy variants get here on the software backend;
+  // the framebuffer-fetch ones skip first.
+  if (IsTextureCopyPathUnsupported()) {
+    GTEST_SKIP() << "Tests the GPU texture-copy blend path";
+  }
+
   skity::PictureRecorder recorder;
   recorder.BeginRecording(skity::Rect::MakeWH(128.f, 128.f));
   auto canvas = recorder.GetRecordingCanvas();
