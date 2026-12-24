@@ -114,7 +114,10 @@ struct GradientParams {
 
   // Premul memory words (0xAABBGGRR) built by BuildGradientLUT; entries is
   // 512 and lut[i] is the legacy result at t = i / 511 (the last entry
-  // holds the left limit at t = 1).
+  // holds the left limit at t = 1). The kernels interpolate between
+  // entries, so a color jump between two entries - a hard stop - would
+  // smear across its cell: the software brush keeps such stop tables on
+  // the scalar path.
   const uint32_t* lut;
   int32_t lut_entries;
 };

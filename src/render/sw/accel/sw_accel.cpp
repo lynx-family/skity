@@ -321,7 +321,8 @@ uint32_t ReferenceGradientColor(const GradientParams& p, float t) {
       float t2 = t1 - 2 * std::floor(t1 * 0.5f) - 1;
       t = std::abs(t2);
     }
-    // Stop scan: first matching segment, then the two early-outs.
+    // Stop scan: first matching segment, then the two early-outs. Half-open
+    // like LerpColor and the GPU: a hard stop takes the color after it.
     int32_t start_index = 0;
     float start = 0.f;
     float end = 0.f;
@@ -329,7 +330,7 @@ uint32_t ReferenceGradientColor(const GradientParams& p, float t) {
     for (i = 0; i < p.color_count - 1; i++) {
       start = p.seg_start[i];
       end = p.seg_end[i];
-      if (t >= start && t <= end) {
+      if (t >= start && t < end) {
         start_index = i;
         break;
       }

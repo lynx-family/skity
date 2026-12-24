@@ -1618,3 +1618,56 @@ TEST(SWCanvas, GradientPaintAlphaScalesText) {
   EXPECT_EQ(255u, max_alpha[0]);
   EXPECT_EQ(127u, max_alpha[1]);
 }
+
+namespace {
+
+// Fills `bitmap` (64x8, premul) with a clamped linear gradient running from
+// x = -0.5 to x = 31.5, so a pixel samples t = (x + 1) / 32 exactly.
+void DrawLinearStops(skity::Bitmap* bitmap, const skity::Vec4 colors[],
+                     const float positions[], int count) {
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(bitmap);
+  const skity::Point pts[2] = {{-0.5f, 0.f, 0.f, 1.f}, {31.5f, 0.f, 0.f, 1.f}};
+  skity::Paint paint;
+  paint.SetShader(skity::Shader::MakeLinear(pts, colors, positions, count,
+                                            skity::TileMode::kClamp));
+  canvas->DrawRect(skity::Rect::MakeWH(64.f, 8.f), paint);
+}
+
+}  // namespace
+
+// A hard stop at the end of the table. The stop scan is half-open like the
+// GPU's, so t = 1 - and with it the clamped end of the gradient - is the
+// last stop, not the end of the interval before it.
+TEST(SWCanvas, GradientBeyondHardEndStopTakesTheLastStop) {
+  const skity::Vec4 stops[3] = {
+      {0.f, 0.f, 1.f, 1.f}, {0.f, 0.f, 1.f, 1.f}, {1.f, 0.f, 0.f, 1.f}};
+  const float positions[3] = {0.f, 1.f, 1.f};
+  skity::Bitmap bitmap(64, 8, skity::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  DrawLinearStops(&bitmap, stops, positions, 3);
+
+  // Blue across the gradient, red from its end on.
+  EXPECT_EQ(bitmap.GetPixel(0, 4), skity::Color_BLUE);
+  EXPECT_EQ(bitmap.GetPixel(30, 4), skity::Color_BLUE);
+  EXPECT_EQ(bitmap.GetPixel(31, 4), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(63, 4), skity::Color_RED);
+}
+
+// A hard stop inside the table: the pixel on it takes the color of the stop
+// after it, as on the GPU.
+TEST(SWCanvas, GradientHardStopTakesTheColorAfterIt) {
+  const skity::Vec4 stops[4] = {{0.f, 0.f, 0.f, 1.f},
+                                {0.f, 0.f, 0.f, 1.f},
+                                {1.f, 1.f, 1.f, 1.f},
+                                {1.f, 1.f, 1.f, 1.f}};
+  const float positions[4] = {0.f, 0.5f, 0.5f, 1.f};
+  skity::Bitmap bitmap(64, 8, skity::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  DrawLinearStops(&bitmap, stops, positions, 4);
+
+  // Black up to x = 14 (t = 15/32), white from x = 15 (t = 0.5) on.
+  EXPECT_EQ(bitmap.GetPixel(0, 4), skity::Color_BLACK);
+  EXPECT_EQ(bitmap.GetPixel(14, 4), skity::Color_BLACK);
+  EXPECT_EQ(bitmap.GetPixel(15, 4), skity::Color_WHITE);
+  EXPECT_EQ(bitmap.GetPixel(63, 4), skity::Color_WHITE);
+}
