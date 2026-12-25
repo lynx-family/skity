@@ -9,6 +9,7 @@
 #include <array>
 #include <skity/effect/shader.hpp>
 #include <skity/geometry/matrix.hpp>
+#include <skity/graphic/blend_mode.hpp>
 #include <skity/graphic/color.hpp>
 #include <skity/graphic/color_space.hpp>
 #include <skity/graphic/sampling_options.hpp>
@@ -29,17 +30,34 @@ class Bitmap;
 class ColorFilter;
 enum class BlendMode;
 
+// What a draw hands to the brush that paints it. The spans and the filter
+// are not owned: both outlive the brush, which is used synchronously.
+struct SWBrushArgs {
+  // The spans to fill; null means none.
+  const std::vector<Span>* spans = nullptr;
+  // The target, premultiplied.
+  Bitmap* bitmap = nullptr;
+  // The color filter resolved into the target's color space, if any.
+  ColorFilter* color_filter = nullptr;
+  BlendMode blend = BlendMode::kDefault;
+  // The paint alpha (Paint::GetAlphaF()); the gradient and image brushes
+  // fold it into every color.
+  float global_alpha = 1.f;
+  // Whether the canvas has the SIMD accelerator enabled. Off keeps the draw
+  // on the scalar paths.
+  bool accel_enabled = true;
+};
+
 class SWSpanBrush {
  public:
-  SWSpanBrush(std::vector<Span> const& spans, Bitmap* bitmap,
-              ColorFilter* color_filter, BlendMode blend, float global_alpha)
-      : p_spans_(spans.data()),
-        spans_size_(spans.size()),
-        bitmap_(bitmap),
-        color_filter_(color_filter),
-        blend_(blend),
-        global_alpha_(static_cast<uint8_t>(255 * global_alpha)),
-        render_target_(bitmap_) {}
+  explicit SWSpanBrush(const SWBrushArgs& args)
+      : p_spans_(args.spans != nullptr ? args.spans->data() : nullptr),
+        spans_size_(args.spans != nullptr ? args.spans->size() : 0),
+        bitmap_(args.bitmap),
+        color_filter_(args.color_filter),
+        blend_(args.blend),
+        global_alpha_(static_cast<uint8_t>(255 * args.global_alpha)),
+        render_target_(args.bitmap) {}
 
   virtual ~SWSpanBrush() = default;
 
@@ -86,8 +104,7 @@ class SWSpanBrush {
 
 class SolidColorBrush : public SWSpanBrush {
  public:
-  SolidColorBrush(std::vector<Span> const& spans, Bitmap* bitmap,
-                  ColorFilter* color_filter, BlendMode blend, Color4f color);
+  SolidColorBrush(const SWBrushArgs& args, Color4f color);
 
   ~SolidColorBrush() override = default;
 
@@ -100,22 +117,24 @@ class SolidColorBrush : public SWSpanBrush {
   Color color_;
 };
 
+// A gradient draw: the stops and geometry as the shader describes them, and
+// the matrix from device space into the gradient's parameter space.
+struct GradientBrushArgs {
+  SWBrushArgs draw;
+  Shader::GradientInfo info;
+  Shader::GradientType type = Shader::GradientType::kLinear;
+  Matrix device_to_local;
+};
+
 class GradientColorBrush : public SWSpanBrush {
  public:
-  // global_alpha is the paint alpha (paint.GetAlphaF()); BrushH folds it into
-  // every color like the GPU's gradient uniform, and the accelerated brush
-  // hands it to the kernels. accel_enabled is the canvas' accelerator
-  // setting: off keeps every gradient on the scalar brushes.
+  // Picks the brush for args.type; the accelerated one only when the draw
+  // allows the accelerator and the configuration is supported (linear and
+  // radial gradients without a color filter).
   static std::unique_ptr<GradientColorBrush> MakeGradientColorBrush(
-      std::vector<Span> const& spans, Bitmap* bitmap, ColorFilter* color_filter,
-      BlendMode blend, Shader::GradientInfo info, Shader::GradientType type,
-      const Matrix& device_to_local, float global_alpha = 1.f,
-      bool accel_enabled = true);
+      const GradientBrushArgs& args);
 
-  GradientColorBrush(std::vector<Span> const& spans, Bitmap* bitmap,
-                     ColorFilter* color_filter, BlendMode blend,
-                     Shader::GradientInfo info, Shader::GradientType type,
-                     float global_alpha = 1.f);
+  explicit GradientColorBrush(const GradientBrushArgs& args);
 
   ~GradientColorBrush() override = default;
 
@@ -146,15 +165,24 @@ class GradientColorBrush : public SWSpanBrush {
   Shader::GradientType type_ = {};
 };
 
+// An image draw: the texture, how device pixels map into it, and how it is
+// sampled.
+struct PixmapBrushArgs {
+  SWBrushArgs draw;
+  std::shared_ptr<Pixmap> pixmap;
+  Matrix points_to_unit;
+  SamplingOptions sampling;
+  TileMode x_tile_mode = TileMode::kClamp;
+  TileMode y_tile_mode = TileMode::kClamp;
+  // The target color space; the texture is converted into it when it
+  // differs from the texture's own.
+  std::shared_ptr<const ColorSpace> target_space;
+};
+
 class PixmapBrush : public SWSpanBrush {
  public:
-  PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
-              ColorFilter* color_filter, BlendMode mode, float global_alpha,
-              std::shared_ptr<Pixmap> pixmap, const Matrix& points_to_unit,
-              const SamplingOptions& sampling, TileMode x_tile_mode,
-              TileMode y_tile_mode,
-              const std::shared_ptr<const ColorSpace>& target_space = {},
-              bool accel_enabled = true);
+  // Takes the texture out of args.pixmap.
+  explicit PixmapBrush(PixmapBrushArgs args);
 
   ~PixmapBrush() override = default;
 

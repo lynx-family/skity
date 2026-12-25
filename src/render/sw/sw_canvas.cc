@@ -890,6 +890,13 @@ std::unique_ptr<SWSpanBrush> SWCanvas::GenerateBrush(
   resolved_color_filter_ = ResolveColorFilterForTarget(
       paint.GetColorFilter(), bitmap_->GetPixmap()->GetColorSpace());
   auto color_filter = resolved_color_filter_;
+  // What every brush of this draw shares.
+  const SWBrushArgs draw_args{&spans,
+                              bitmap_,
+                              color_filter.get(),
+                              paint.GetBlendMode(),
+                              paint.GetAlphaF(),
+                              AccelEnabled()};
   auto shader = paint.GetShader();
   if (shader) {
     const auto* image_ptr = paint.GetShader()->AsImage();
@@ -926,9 +933,7 @@ std::unique_ptr<SWSpanBrush> SWCanvas::GenerateBrush(
       Color4f fallback_color;
       if (NeedsFallbackToSolidColor(type, info, fallback_color)) {
         fallback_color.a *= paint.GetAlphaF();
-        return std::make_unique<SolidColorBrush>(
-            spans, bitmap_, color_filter.get(), paint.GetBlendMode(),
-            fallback_color);
+        return std::make_unique<SolidColorBrush>(draw_args, fallback_color);
       }
       Matrix device_to_local;
       shader->GetLocalMatrix().Invert(&device_to_local);
@@ -944,9 +949,12 @@ std::unique_ptr<SWSpanBrush> SWCanvas::GenerateBrush(
         device_to_local = device_to_local * layer_to_local;
       }
 
-      return GradientColorBrush::MakeGradientColorBrush(
-          spans, bitmap_, color_filter.get(), paint.GetBlendMode(), info, type,
-          device_to_local, paint.GetAlphaF(), AccelEnabled());
+      GradientBrushArgs args;
+      args.draw = draw_args;
+      args.info = info;
+      args.type = type;
+      args.device_to_local = device_to_local;
+      return GradientColorBrush::MakeGradientColorBrush(args);
     } else if (image_ptr) {
       const auto& image = *image_ptr;
       assert(image->GetPixmap());
@@ -974,12 +982,15 @@ std::unique_ptr<SWSpanBrush> SWCanvas::GenerateBrush(
         matrix = matrix * layer_to_local;
       }
 
-      return std::make_unique<PixmapBrush>(
-          spans, bitmap_, color_filter.get(), paint.GetBlendMode(),
-          paint.GetAlphaF(), std::move(pixmap), matrix,
-          *pixmap_shader->GetSamplingOptions(), pixmap_shader->GetXTileMode(),
-          pixmap_shader->GetYTileMode(), bitmap_->GetPixmap()->GetColorSpace(),
-          AccelEnabled());
+      PixmapBrushArgs args;
+      args.draw = draw_args;
+      args.pixmap = std::move(pixmap);
+      args.points_to_unit = matrix;
+      args.sampling = *pixmap_shader->GetSamplingOptions();
+      args.x_tile_mode = pixmap_shader->GetXTileMode();
+      args.y_tile_mode = pixmap_shader->GetYTileMode();
+      args.target_space = bitmap_->GetPixmap()->GetColorSpace();
+      return std::make_unique<PixmapBrush>(std::move(args));
     }
   }
 
@@ -991,8 +1002,7 @@ std::unique_ptr<SWSpanBrush> SWCanvas::GenerateBrush(
   Color4f color = stroke ? paint.GetStrokeColor(bitmap_space)
                          : paint.GetFillColor(bitmap_space);
 
-  return std::make_unique<SolidColorBrush>(spans, bitmap_, color_filter.get(),
-                                           paint.GetBlendMode(), color);
+  return std::make_unique<SolidColorBrush>(draw_args, color);
 }
 
 template <typename Draw>

@@ -521,12 +521,21 @@ class GradientSpanTest : public skity::GradientColorBrush {
  public:
   GradientSpanTest(skity::Shader::GradientInfo info,
                    skity::Shader::GradientType type)
-      : GradientColorBrush(std::vector<skity::Span>{}, nullptr, nullptr,
-                           skity::BlendMode::kDefault, std::move(info), type) {}
+      : GradientColorBrush(MakeArgs(std::move(info), type)) {}
 
   ~GradientSpanTest() override = default;
 
   void TestLoop(float x, float y) { this->CalculateColor(x, y); }
+
+ private:
+  // No spans and no target: the benchmark only calls CalculateColor.
+  static skity::GradientBrushArgs MakeArgs(skity::Shader::GradientInfo info,
+                                           skity::Shader::GradientType type) {
+    skity::GradientBrushArgs args;
+    args.info = std::move(info);
+    args.type = type;
+    return args;
+  }
 };
 
 static void BM_SWGradientSpanBrush(benchmark::State& state) {
