@@ -2087,6 +2087,31 @@ TEST(SWCanvas, GradientClampedEndTakesTheLastColor) {
   EXPECT_EQ(bitmap.GetPixel(63, 4), skity::Color_RED);
 }
 
+// Concentric circles whose radius shrinks from r0 to r1: t runs from 0 on
+// the outer circle to 1 on the inner one, like the GPU's signed radius
+// difference.
+TEST(SWCanvas, GradientShrinkingConcentricConicalRunsInward) {
+  const skity::Vec4 stops[2] = {{1.f, 0.f, 0.f, 1.f}, {0.f, 0.f, 1.f, 1.f}};
+  skity::Bitmap bitmap(96, 8, skity::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  skity::Paint paint;
+  paint.SetShader(skity::Shader::MakeTwoPointConical(
+      skity::Point{48.f, 4.f, 0.f, 1.f}, 40.f,
+      skity::Point{48.f, 4.f, 0.f, 1.f}, 8.f, stops, nullptr, 2,
+      skity::TileMode::kClamp, 0));
+  canvas->DrawRect(skity::Rect::MakeWH(96.f, 8.f), paint);
+
+  // Red outside the outer circle, blue inside the inner one, and in between
+  // a red that fades to blue toward the center.
+  EXPECT_EQ(bitmap.GetPixel(0, 4), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(90, 4), skity::Color_RED);
+  EXPECT_NE(bitmap.GetPixel(70, 4), skity::Color_RED);
+  EXPECT_NE(bitmap.GetPixel(70, 4), skity::Color_BLUE);
+  EXPECT_EQ(bitmap.GetPixel(48, 4), skity::Color_BLUE);
+  EXPECT_EQ(bitmap.GetPixel(54, 4), skity::Color_BLUE);
+}
+
 // ---------------------------------------------------------------------------
 // Software canvas options
 
@@ -2172,6 +2197,104 @@ TEST(SWCanvas, AcceleratorOptionSelectsTheScalarGradients) {
     DrawOptionGradientRect(c, skity::Rect::MakeXYWH(2.f, 2.f, 92.f, 68.f));
   });
   EXPECT_GT(differing, 0);
+}
+
+// Sweep and conical gradients take the kernels with the option as well. The
+// conical scenes cover every kernel case, so a misclassification in the
+// brush shows up as a large difference between the arms.
+TEST(SWCanvas, AcceleratorOptionSelectsTheScalarSweepAndConical) {
+  const skity::Vec4 colors[] = {
+      skity::Vec4{0.9f, 0.1f, 0.2f, 1.f},
+      skity::Vec4{0.1f, 0.8f, 0.3f, 0.7f},
+      skity::Vec4{0.2f, 0.3f, 0.9f, 1.f},
+  };
+  skity::Paint paint;
+  paint.SetAntiAlias(true);
+  const skity::Rect rect = skity::Rect::MakeXYWH(2.f, 2.f, 92.f, 68.f);
+
+  const int64_t sweep = CountAcceleratedDifference([&](skity::Canvas* c) {
+    paint.SetShader(skity::Shader::MakeSweep(
+        40.f, 36.f, 0.f, 360.f, colors, nullptr, 3, skity::TileMode::kClamp));
+    c->DrawRect(rect, paint);
+  });
+  EXPECT_GT(sweep, 0);
+
+  // A partial arc: its start and end angles become the bias / scale pair.
+  const int64_t arc = CountAcceleratedDifference([&](skity::Canvas* c) {
+    paint.SetShader(skity::Shader::MakeSweep(
+        40.f, 36.f, 45.f, 315.f, colors, nullptr, 3, skity::TileMode::kClamp));
+    c->DrawRect(rect, paint);
+  });
+  EXPECT_GT(arc, 0);
+
+  auto conical = [&](float x0, float y0, float r0, float x1, float y1,
+                     float r1) {
+    return CountAcceleratedDifference([&](skity::Canvas* c) {
+      paint.SetShader(skity::Shader::MakeTwoPointConical(
+          skity::Point{x0, y0, 0.f, 1.f}, r0, skity::Point{x1, y1, 0.f, 1.f},
+          r1, colors, nullptr, 3, skity::TileMode::kClamp, 0));
+      c->DrawRect(rect, paint);
+    });
+  };
+  // General case with two roots.
+  EXPECT_GT(conical(24.f, 30.f, 6.f, 56.f, 44.f, 40.f), 0);
+  // General case with the ends swapped and the renormalized radius on one.
+  EXPECT_GT(conical(20.f, 30.f, 38.62f, 56.f, 44.f, 0.f), 0);
+  // Equal radii: the strip between the two circles.
+  EXPECT_GT(conical(24.f, 30.f, 20.f, 56.f, 44.f, 20.f), 0);
+  // Concentric circles, growing and shrinking.
+  EXPECT_GT(conical(48.f, 36.f, 8.f, 48.f, 36.f, 36.f), 0);
+  EXPECT_GT(conical(48.f, 36.f, 36.f, 48.f, 36.f, 8.f), 0);
+}
+
+// A hard stop keeps a gradient on the scalar brush (the lookup table would
+// smear it). The accelerated brush has to hand the draw to the twin of its
+// own type: a sweep lays its stops out by angle, so the half of the table
+// after the stop lies above the center and the half before it below.
+TEST(SWCanvas, DeclinedSweepGradientKeepsTheSweepBrush) {
+  const skity::Vec4 stops[4] = {{1.f, 0.f, 0.f, 1.f},
+                                {1.f, 0.f, 0.f, 1.f},
+                                {0.f, 0.f, 1.f, 1.f},
+                                {0.f, 0.f, 1.f, 1.f}};
+  const float positions[4] = {0.f, 0.5f, 0.5f, 1.f};
+  skity::Bitmap bitmap(64, 64, skity::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  skity::Paint paint;
+  paint.SetShader(
+      skity::Shader::MakeSweep(32.f, 32.f, 0.f, 360.f, stops, positions, 4));
+  canvas->DrawRect(skity::Rect::MakeWH(64.f, 64.f), paint);
+
+  EXPECT_EQ(bitmap.GetPixel(32, 2), skity::Color_BLUE);  // t = 0.997
+  EXPECT_EQ(bitmap.GetPixel(32, 62), skity::Color_RED);  // t = 0.247
+  EXPECT_EQ(bitmap.GetPixel(2, 32), skity::Color_RED);   // t = 0.497
+  EXPECT_EQ(bitmap.GetPixel(62, 32), skity::Color_RED);  // t = 0.002
+}
+
+// The conical twin for the same situation: concentric circles shrinking
+// from r0 = 32 to r1 = 4 put the half of the table after the stop inside
+// (t = (32 - distance) / 28).
+TEST(SWCanvas, DeclinedConicalGradientKeepsTheConicalBrush) {
+  const skity::Vec4 stops[4] = {{1.f, 0.f, 0.f, 1.f},
+                                {1.f, 0.f, 0.f, 1.f},
+                                {0.f, 0.f, 1.f, 1.f},
+                                {0.f, 0.f, 1.f, 1.f}};
+  const float positions[4] = {0.f, 0.5f, 0.5f, 1.f};
+  skity::Bitmap bitmap(64, 64, skity::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  skity::Paint paint;
+  paint.SetShader(skity::Shader::MakeTwoPointConical(
+      skity::Point{32.f, 32.f, 0.f, 1.f}, 32.f,
+      skity::Point{32.f, 32.f, 0.f, 1.f}, 4.f, stops, positions, 4,
+      skity::TileMode::kClamp, 0));
+  canvas->DrawRect(skity::Rect::MakeWH(64.f, 64.f), paint);
+
+  EXPECT_EQ(bitmap.GetPixel(32, 32), skity::Color_BLUE);  // t = 1.11
+  EXPECT_EQ(bitmap.GetPixel(32, 20), skity::Color_BLUE);  // t = 0.70
+  EXPECT_EQ(bitmap.GetPixel(32, 6), skity::Color_RED);    // t = 0.20
+  EXPECT_EQ(bitmap.GetPixel(58, 32), skity::Color_RED);   // t = 0.21
+  EXPECT_EQ(bitmap.GetPixel(0, 0), skity::Color_RED);
 }
 
 // The canvas of a layer takes the option over from its parent.

@@ -73,10 +73,15 @@ SW_ACCEL_ENTRY_API bool SupportsSolidMode(BlendMode mode);
 // brush for speed: the difference is bounded by about 2 per channel, within
 // the GPU cross-tolerance.
 struct GradientParams {
-  // 0 = linear (t = u), 1 = radial (t = sqrt(u*u + v*v)).
+  // 0 = linear (t = u), 1 = radial (t = sqrt(u*u + v*v)), 2 = sweep (t =
+  // (Atan2(-v, -u) * 1/2pi + 0.5 + sweep_bias) * sweep_scale), 3 to 5 = the
+  // conical cases described below.
   int32_t type;
   // Entries of points_to_unit_ (the unit-space matrix in device coordinates).
   // u = ((x + 0.5f) * m00 + (y + 0.5f) * m01) + m02, likewise v with m1x.
+  // For the conical types this is the device-to-local map and the case map
+  // (n00..n12) is applied to (u, v) after it: two maps, never composed, so
+  // the scalar chain's float order is kept.
   float m00, m01, m02;
   float m10, m11, m12;
   // skity::TileMode value (kClamp / kRepeat / kMirror / kDecal).
@@ -87,6 +92,36 @@ struct GradientParams {
   // table so an animated alpha reuses one cache entry. Defaults to opaque,
   // so a zero-initialized struct renders like a paint without alpha.
   uint8_t global_alpha = 255;
+
+  // Sweep (type 2): t = ((Atan2(-v, -u) * 1/2pi + 0.5f) + sweep_bias) *
+  // sweep_scale, the scalar brush's expression order.
+  float sweep_bias;
+  float sweep_scale;
+
+  // Conical (types 3 to 5): the case map applied to (u, v), u2 = (u * n00 +
+  // v * n01) + n02 and likewise v2 with n1x. Type 4 leaves it unused.
+  float n00, n01, n02;
+  float n10, n11, n12;
+  // General case (type 3): f = r0 / (r0 - r1), the renormalized r1 squared,
+  // and the ends swap (t flips to 1 - t at the end).
+  float conical_f;
+  float conical_r1sq;
+  // The renormalized r1 against 1: 0 = near one (xt = (u2^2 + v2^2) / 2),
+  // 1 = above one (a single root), 2 = below one (two roots, accepted only
+  // where the discriminant is positive; xt < 0 is transparent).
+  int32_t conical_r1_kind;
+  int32_t conical_swap01;
+  // Concentric circles (type 4): scale = 1 / |r1 - r0|, bias = r0 /
+  // |r1 - r0|, sign = +1 when the radius grows from r0 to r1 and -1 when it
+  // shrinks; t = (|(p - c0) * scale| - bias) * sign with c0 the center.
+  float conical_scale;
+  float conical_sign;
+  float conical_bias;
+  float conical_c0x;
+  float conical_c0y;
+  // Equal radii (type 5): r2 = (r0 / |c1 - c0|)^2, t = u2 + sqrt(r2 - v2^2),
+  // transparent where r2 - v2^2 < 0.
+  float conical_r2;
 
   // Stop table consumed by BuildGradientLUT (the kernels only read the LUT).
   bool use_offsets;  // explicit offsets present (legacy early-out applies)

@@ -633,4 +633,50 @@ static void BM_SWDrawGradientMultiplyLegacy(benchmark::State& state) {
   }
 }
 BENCHMARK(BM_SWDrawGradientMultiplyLegacy)->Unit(benchmark::kMicrosecond);
+
+// Sweep and conical gradients end to end: the accel arm runs the vector
+// Atan2 / conical kernels through the lookup table, the _Legacy arm the
+// scalar per-pixel chain. The fullscreen rect pins the per-pixel fetch cost.
+static void RunAngularGradientScene(
+    benchmark::State& state, bool sweep,
+    const skity::SoftwareCanvasOptions& options) {
+  skity::Bitmap bitmap(400, 300, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap, options);
+
+  skity::Vec4 colors[] = {
+      skity::Vec4{0.9f, 0.1f, 0.2f, 1.f},
+      skity::Vec4{0.1f, 0.8f, 0.3f, 0.7f},
+      skity::Vec4{0.2f, 0.3f, 0.9f, 1.f},
+  };
+  skity::Paint paint;
+  paint.SetAntiAlias(true);
+  if (sweep) {
+    paint.SetShader(skity::Shader::MakeSweep(200.f, 150.f, 45.f, 315.f, colors,
+                                             nullptr, 3,
+                                             skity::TileMode::kClamp));
+  } else {
+    paint.SetShader(skity::Shader::MakeTwoPointConical(
+        skity::Point{120.f, 100.f, 0.f, 1.f}, 10.f,
+        skity::Point{240.f, 200.f, 0.f, 1.f}, 260.f, colors, nullptr, 3,
+        skity::TileMode::kClamp, 0));
+  }
+
+  for (auto _ : state) {
+    canvas->DrawRect(skity::Rect::MakeWH(400.f, 300.f), paint);
+  }
+}
+
+#define ANGULAR_GRADIENT_BENCHMARKS(name, sweep)                 \
+  static void BM_SWDraw##name(benchmark::State& state) {         \
+    RunAngularGradientScene(state, sweep, {});                   \
+  }                                                              \
+  BENCHMARK(BM_SWDraw##name)->Unit(benchmark::kMicrosecond);     \
+                                                                 \
+  static void BM_SWDraw##name##Legacy(benchmark::State& state) { \
+    RunAngularGradientScene(state, sweep, kLegacyCanvas);        \
+  }                                                              \
+  BENCHMARK(BM_SWDraw##name##Legacy)->Unit(benchmark::kMicrosecond);
+
+ANGULAR_GRADIENT_BENCHMARKS(SweepGradient, true)
+ANGULAR_GRADIENT_BENCHMARKS(ConicalGradient, false)
 #endif
