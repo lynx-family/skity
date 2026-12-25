@@ -529,17 +529,20 @@ class FontStyleSetAndroid : public FontStyleSet {
         }
         font_args.SetVariationDesignPosition(position);
         auto variation = variation_base_->MakeVariation(font_args);
-        std::shared_ptr<TypefaceFreeType> variation_freetype =
-            std::static_pointer_cast<TypefaceFreeType>(variation);
-        FontStyle font_style = variation_freetype->GetFontStyle();
-        xml_weight = xml_weight != 0 ? xml_weight : font_style.weight();
-        FontStyle xml_font_style(xml_weight, font_style.width(), xml_slant);
-        font_args = variation_freetype->GetFaceData().font_args;
+        if (variation) {
+          std::shared_ptr<TypefaceFreeType> variation_freetype =
+              std::static_pointer_cast<TypefaceFreeType>(variation);
+          FontStyle font_style = variation_freetype->GetFontStyle();
+          xml_weight = xml_weight != 0 ? xml_weight : font_style.weight();
+          FontStyle xml_font_style(xml_weight, font_style.width(), xml_slant);
+          font_args = variation_freetype->GetFaceData().font_args;
 
-        auto typeface_android = std::make_shared<TypefaceFreeTypeAndroid>(
-            variation_base_->GetFontPath(), variation_base_->GetFontLanguages(),
-            variation_base_->GetFontVariants(), font_args, xml_font_style);
-        typefaces_freetype_.push_back(std::move(typeface_android));
+          auto typeface_android = std::make_shared<TypefaceFreeTypeAndroid>(
+              variation_base_->GetFontPath(),
+              variation_base_->GetFontLanguages(),
+              variation_base_->GetFontVariants(), font_args, xml_font_style);
+          typefaces_freetype_.push_back(std::move(typeface_android));
+        }
       }
     }
 
@@ -576,6 +579,7 @@ class FontManagerAndroid : public FontManager {
     if (font_resources && !font_resources->FontFamilies().empty()) {
       valid_ = true;
       BuildNameToFamilyMap(font_resources->FontFamilies());
+      FindDefaultStyleSet();
       if (Settings::GetSettings().EnableThemeFont()) {
         FindThemeTypeface(font_resources->FontFamilies()[0]);
       }
@@ -735,7 +739,21 @@ class FontManagerAndroid : public FontManager {
         return theme_typeface;
       }
     }
-    return OnMatchFamilyStyle(DEFAULT_FONT_NAME, font_style);
+    if (default_style_set_) {
+      auto default_typeface = default_style_set_->MatchStyle(font_style);
+      if (default_typeface) {
+        return default_typeface;
+      }
+    }
+    for (const auto& style_set : style_sets_) {
+      if (style_set != default_style_set_) {
+        auto fallback_typeface = style_set->MatchStyle(font_style);
+        if (fallback_typeface) {
+          return fallback_typeface;
+        }
+      }
+    }
+    return nullptr;
   }
 
  private:
@@ -775,6 +793,13 @@ class FontManagerAndroid : public FontManager {
       nameToFamily->emplace_back(NameToFamily{name, newSet});
     }
     style_sets_.emplace_back(std::move(newSet));
+  }
+
+  void FindDefaultStyleSet() {
+    default_style_set_ = OnMatchFamily(DEFAULT_FONT_NAME);
+    if (!default_style_set_ && !style_sets_.empty()) {
+      default_style_set_ = style_sets_[0];
+    }
   }
 
   bool FindThemeTypeface(const FontFamily& family) {
@@ -873,6 +898,7 @@ class FontManagerAndroid : public FontManager {
 
   bool valid_ = false;
   std::vector<std::shared_ptr<FontStyleSetAndroid>> style_sets_;
+  std::shared_ptr<FontStyleSet> default_style_set_ = nullptr;
   std::vector<NameToFamily> name_to_family_map_;
   std::vector<NameToFamily> fallback_name_to_family_map_;
 
