@@ -64,7 +64,7 @@ struct AtlasGlyphDrawParams {
 // The target may consume this view synchronously, never retain it.
 struct DirectGlyphDraw {
   const AtlasGlyphDrawParams& params;
-  const std::vector<GlyphRect>& quads;
+  const AtlasGlyphBatch& batch;
   const Paint& paint;
   const TextGeometryData::BatchedTexture& textures;
   const std::shared_ptr<GPUSampler>& sampler;

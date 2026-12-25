@@ -55,6 +55,14 @@ std::string HWGeometryFSKeyTypeToName(HWGeometryFSKeyType::Value value) {
       return "TextColor";
     case HWGeometryFSKeyType::kTextColorSwizzleRB:
       return "TextColorSwizzleRB";
+    case HWGeometryFSKeyType::kTextA8SinglePage:
+      return "TextA8SinglePage";
+    case HWGeometryFSKeyType::kTextSDFSinglePage:
+      return "TextSDFSinglePage";
+    case HWGeometryFSKeyType::kTextColorSinglePage:
+      return "TextColorSinglePage";
+    case HWGeometryFSKeyType::kTextColorSwizzleRBSinglePage:
+      return "TextColorSwizzleRBSinglePage";
     default:
       return "UnknownGeometryFS";
   }

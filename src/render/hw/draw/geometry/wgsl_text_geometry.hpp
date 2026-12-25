@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <skity/graphic/color.hpp>
@@ -57,6 +58,8 @@ struct TextGeometryData {
   TextAtlasEffect effect = TextAtlasEffect::kA8Coverage;
   // Maps layer-space positions back to the paint shader's draw-local space.
   std::optional<Matrix> layer_to_local;
+  // Union of pages referenced by the quads, independent of allocated textures.
+  uint8_t used_texture_mask = 0;
 
   std::vector<GlyphRect> quads{};
   // Spans cover quads in draw order. Keep the first inline so a single
@@ -101,7 +104,10 @@ class WGSLTextGeometry : public HWWGSLGeometry {
                   float clip_depth, Command* stencil_cmd) override;
 
  private:
+  const char* AtlasSample() const;
+
   const TextGeometryData& data_;
+  const std::optional<uint32_t> single_texture_index_;
 };
 
 }  // namespace skity

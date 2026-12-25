@@ -7,20 +7,19 @@
 
 #include <optional>
 #include <skity/graphic/paint.hpp>
-#include <vector>
 
 #include "src/render/hw/draw/geometry/wgsl_text_geometry.hpp"
 #include "src/render/hw/draw/hw_dynamic_draw.hpp"
 
 namespace skity {
 
+struct AtlasGlyphBatch;
 struct DirectGlyphDraw;
 
 class HWDynamicTextDraw : public HWDynamicDraw {
  public:
   HWDynamicTextDraw(Matrix draw_transform, const Matrix& glyph_transform,
-                    const std::vector<GlyphRect>& glyph_rects,
-                    const Paint& paint,
+                    const AtlasGlyphBatch& batch, const Paint& paint,
                     TextGeometryData::BatchedTexture textures,
                     std::shared_ptr<GPUSampler> sampler, TextAtlasEffect effect,
                     bool is_stroke,

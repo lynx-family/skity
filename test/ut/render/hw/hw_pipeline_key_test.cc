@@ -26,6 +26,7 @@
 #include "src/render/hw/draw/hw_dynamic_rrect_draw.hpp"
 #include "src/render/hw/draw/hw_wgsl_fragment.hpp"
 #include "src/render/hw/draw/hw_wgsl_geometry.hpp"
+#include "src/render/hw/draw/hw_wgsl_shader_writer.hpp"
 #include "src/render/hw/draw/step/color_step.hpp"
 #include "src/render/hw/draw/wgx_programmable_blending.hpp"
 #include "src/utils/arena_allocator.hpp"
@@ -737,6 +738,7 @@ TEST(HWPipelineKey, Text) {
   for (const auto& [effect, fs_key] : effects) {
     TextGeometryData data;
     data.effect = effect;
+    data.used_texture_mask = 0b1111;
     WGSLTextGeometry geometry(data);
     ColorStep step(&geometry, &fragment, CoverageType::kNone);
     EXPECT_EQ(geometry.GetMainKey(), HWGeometryKeyType::kText);
@@ -747,6 +749,33 @@ TEST(HWPipelineKey, Text) {
     EXPECT_EQ(step.GetFragmentKey(),
               MakeFunctionBaseKey(HWFragmentKeyType::kSolidVertex, fs_key));
   }
+}
+
+TEST(HWPipelineKey, TextSharesKeysAcrossSinglePages) {
+  WGSLSolidVertexColor fragment;
+  auto key = [&](uint8_t mask, bool mapped) {
+    TextGeometryData data;
+    data.used_texture_mask = mask;
+    if (mapped) {
+      data.layer_to_local = Matrix{};
+    }
+    WGSLTextGeometry geometry(data);
+    return HWWGSLShaderWriter(&geometry, &fragment).GetPipelineKey();
+  };
+  for (bool mapped : {false, true}) {
+    const auto single = key(1, mapped);
+    const auto multi = key(0b1111, mapped);
+    EXPECT_EQ(single.GetVertexBaseKey(), multi.GetVertexBaseKey());
+    EXPECT_NE(single.GetFragmentBaseKey(), multi.GetFragmentBaseKey());
+    for (uint8_t mask = 1; mask <= 0b1111; ++mask) {
+      const bool one_page = mask == 1 || mask == 2 || mask == 4 || mask == 8;
+      EXPECT_EQ(key(mask, mapped), one_page ? single : multi)
+          << static_cast<int>(mask);
+    }
+  }
+  EXPECT_NE(key(1, false).GetVertexBaseKey(), key(1, true).GetVertexBaseKey());
+  EXPECT_EQ(key(1, false).GetFragmentBaseKey(),
+            key(1, true).GetFragmentBaseKey());
 }
 
 TEST(HWPipelineKey, TextLayerToLocalUsesDistinctVertexKey) {

@@ -320,6 +320,34 @@ TEST_F(AtlasCorrectnessMetalTest, ScrollAfterRestMatchesDirectAcrossAtlasTexture
   EXPECT_EQ(stats.glyph_hits + stats.glyph_misses, 2u * kColumns);
 }
 
+TEST_F(AtlasCorrectnessMetalTest, SinglePageAndCrossPageDrawsMatchFreshAtlas) {
+  constexpr uint32_t width = 2 * kCell;
+  auto target = MakeTarget(*context_, width, kCell);
+  ASSERT_TRUE(target.surface);
+  context_->SetEnableMergingDrawCall(true);
+  // Allocate all four pages. Each large glyph occupies one tile.
+  auto& atlas = GetAtlas();
+  const uint32_t last = 3 * atlas.GetConfig().max_num_bitmap_per_texture;
+  auto* canvas = target.Begin();
+  Draw(canvas, 0, last + 1);
+  target.Flush(canvas);
+  ASSERT_NE(atlas.GetGPUTexture(0)[3], nullptr);
+
+  // A fresh context places both glyphs on page zero. In the warm context
+  // they straddle pages two and three, even when submitted separately.
+  for (uint32_t count : {1u, 2u, 1u}) {
+    const uint32_t first = last + 1 - count;
+    auto expected = Reference(first, count, width, kCell);
+    CheckInk(expected, width, count);
+    canvas = target.Begin();
+    for (uint32_t i = 0; i < count; ++i) {
+      Draw(canvas, first + i, 1, i);
+    }
+    target.Flush(canvas);
+    ExpectPixels(Read(target), expected, width);
+  }
+}
+
 TEST_F(AtlasCorrectnessMetalTest, StaticCJKPageIsPixelExactAcrossFrames) {
   constexpr uint32_t width = kColumns * kCell;
   constexpr uint32_t height = 4 * kCell;

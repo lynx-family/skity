@@ -12,6 +12,7 @@
 
 #include "src/render/hw/draw/hw_dynamic_text_draw.hpp"
 #include "src/render/text/atlas/atlas_manager.hpp"
+#include "src/render/text/atlas_glyph_run.hpp"
 #include "test/ut/gpu/fake_gpu_context.hpp"
 #include "test/ut/text/emoji_test_glyph.hpp"
 #include "test/ut/text/recording_glyph_draw_target.hpp"
@@ -21,11 +22,12 @@ namespace transformed_mask {
 
 namespace {
 
-std::vector<GlyphRect> MakeGlyphRects() {
-  std::vector<GlyphRect> result;
-  result.emplace_back(Vec4{0.f, 0.f, 10.f, 10.f}, Vec2{0.f, 0.f},
-                      Vec2{10.f, 10.f});
-  return result;
+AtlasGlyphBatch MakeGlyphBatch() {
+  AtlasGlyphBatch batch{0, GlyphFormat::A8, {}};
+  batch.used_texture_mask = 1;
+  batch.quads.emplace_back(Vec4{0.f, 0.f, 10.f, 10.f}, Vec2{0.f, 0.f},
+                           Vec2{10.f, 10.f});
+  return batch;
 }
 
 }  // namespace
@@ -224,9 +226,9 @@ TEST(TransformedMaskGlyphRunTest, MergesTextDrawsWithSamePerspectiveTransform) {
   perspective.SetPersp0(0.002f);
   Matrix transform = Matrix::Translate(120.f, 80.f) * perspective *
                      Matrix::RotateDeg(-35.f, Vec3{1.f, 0.f, 0.f});
-  HWDynamicTextDraw first_draw(transform, Matrix{}, MakeGlyphRects(), Paint{},
+  HWDynamicTextDraw first_draw(transform, Matrix{}, MakeGlyphBatch(), Paint{},
                                {}, nullptr, TextAtlasEffect::kColor, false);
-  HWDynamicTextDraw second_draw(transform, Matrix{}, MakeGlyphRects(), Paint{},
+  HWDynamicTextDraw second_draw(transform, Matrix{}, MakeGlyphBatch(), Paint{},
                                 {}, nullptr, TextAtlasEffect::kColor, false);
   first_draw.SetLayerSpaceBounds(Rect::MakeLTRB(0.f, 0.f, 10.f, 10.f));
   second_draw.SetLayerSpaceBounds(Rect::MakeLTRB(20.f, 20.f, 30.f, 30.f));
@@ -241,10 +243,10 @@ TEST(TransformedMaskGlyphRunTest, RejectsTextDrawsWithDifferentTransforms) {
   first_transform.SetPersp0(0.002f);
   Matrix second_transform = first_transform;
   second_transform.PostTranslate(1.f, 0.f);
-  HWDynamicTextDraw first_draw(first_transform, Matrix{}, MakeGlyphRects(),
+  HWDynamicTextDraw first_draw(first_transform, Matrix{}, MakeGlyphBatch(),
                                Paint{}, {}, nullptr, TextAtlasEffect::kColor,
                                false);
-  HWDynamicTextDraw second_draw(second_transform, Matrix{}, MakeGlyphRects(),
+  HWDynamicTextDraw second_draw(second_transform, Matrix{}, MakeGlyphBatch(),
                                 Paint{}, {}, nullptr, TextAtlasEffect::kColor,
                                 false);
 
@@ -252,10 +254,10 @@ TEST(TransformedMaskGlyphRunTest, RejectsTextDrawsWithDifferentTransforms) {
 }
 
 TEST(TransformedMaskGlyphRunTest, KeepsIdentityTextDrawMerging) {
-  HWDynamicTextDraw first_draw(Matrix{}, Matrix{}, MakeGlyphRects(), Paint{},
+  HWDynamicTextDraw first_draw(Matrix{}, Matrix{}, MakeGlyphBatch(), Paint{},
                                {}, nullptr, TextAtlasEffect::kA8Coverage,
                                false);
-  HWDynamicTextDraw second_draw(Matrix{}, Matrix{}, MakeGlyphRects(), Paint{},
+  HWDynamicTextDraw second_draw(Matrix{}, Matrix{}, MakeGlyphBatch(), Paint{},
                                 {}, nullptr, TextAtlasEffect::kA8Coverage,
                                 false);
 
@@ -263,14 +265,14 @@ TEST(TransformedMaskGlyphRunTest, KeepsIdentityTextDrawMerging) {
 }
 
 TEST(TransformedMaskGlyphRunTest, EnforcesNonOverlappingDrawConstraint) {
-  HWDynamicTextDraw first_draw(Matrix{}, Matrix{}, MakeGlyphRects(), Paint{},
+  HWDynamicTextDraw first_draw(Matrix{}, Matrix{}, MakeGlyphBatch(), Paint{},
                                {}, nullptr, TextAtlasEffect::kColor, false);
-  HWDynamicTextDraw overlapping_draw(Matrix{}, Matrix{}, MakeGlyphRects(),
+  HWDynamicTextDraw overlapping_draw(Matrix{}, Matrix{}, MakeGlyphBatch(),
                                      Paint{}, {}, nullptr,
                                      TextAtlasEffect::kColor, false);
-  HWDynamicTextDraw disjoint_draw(Matrix{}, Matrix{}, MakeGlyphRects(), Paint{},
+  HWDynamicTextDraw disjoint_draw(Matrix{}, Matrix{}, MakeGlyphBatch(), Paint{},
                                   {}, nullptr, TextAtlasEffect::kColor, false);
-  HWDynamicTextDraw regular_draw(Matrix{}, Matrix{}, MakeGlyphRects(), Paint{},
+  HWDynamicTextDraw regular_draw(Matrix{}, Matrix{}, MakeGlyphBatch(), Paint{},
                                  {}, nullptr, TextAtlasEffect::kColor, false);
 
   first_draw.SetLayerSpaceBounds(Rect::MakeLTRB(0.f, 0.f, 10.f, 10.f));

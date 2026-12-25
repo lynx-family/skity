@@ -2425,22 +2425,32 @@ TEST(ShaderWriter, TextGeometryEffectsProduceDistinctValidShaders) {
   struct TestCase {
     skity::TextAtlasEffect effect;
     skity::HWGeometryFSKeyType::Value key;
+    skity::HWGeometryFSKeyType::Value single_key;
     const char* expected;
   };
   const TestCase cases[] = {
       {skity::TextAtlasEffect::kA8Coverage, skity::HWGeometryFSKeyType::kTextA8,
+       skity::HWGeometryFSKeyType::kTextA8SinglePage,
        "mask_alpha = get_text_atlas_color"},
       {skity::TextAtlasEffect::kSDFCoverage,
-       skity::HWGeometryFSKeyType::kTextSDF, "mask_alpha = smoothstep"},
+       skity::HWGeometryFSKeyType::kTextSDF,
+       skity::HWGeometryFSKeyType::kTextSDFSinglePage,
+       "mask_alpha = smoothstep"},
       {skity::TextAtlasEffect::kColor, skity::HWGeometryFSKeyType::kTextColor,
+       skity::HWGeometryFSKeyType::kTextColorSinglePage,
        "color = get_text_atlas_color"},
       {skity::TextAtlasEffect::kColorSwizzleRB,
-       skity::HWGeometryFSKeyType::kTextColorSwizzleRB, "color = color.bgra"},
+       skity::HWGeometryFSKeyType::kTextColorSwizzleRB,
+       skity::HWGeometryFSKeyType::kTextColorSwizzleRBSinglePage,
+       "color = color.bgra"},
   };
 
-  for (const auto& test : cases) {
+  auto check = [&](const TestCase& test, bool single_page) {
+    SCOPED_TRACE(single_page);
+    SCOPED_TRACE(static_cast<int>(test.effect));
     skity::TextGeometryData data;
     data.effect = test.effect;
+    data.used_texture_mask = single_page ? 0b1000 : 0b1001;
     skity::WGSLTextGeometry geometry(data);
     EXPECT_TRUE(geometry.AffectsFragment());
     EXPECT_EQ(geometry.AffectsFragmentColor(),
@@ -2451,9 +2461,19 @@ TEST(ShaderWriter, TextGeometryEffectsProduceDistinctValidShaders) {
     const auto fs =
         writer.GenFSSourceWGSL(skity::HWBlendOutput::kSourceTimesCoverage);
 
-    EXPECT_EQ(writer.GetFSKey(),
-              skity::MakeFunctionBaseKey(skity::HWFragmentKeyType::kSolidVertex,
-                                         test.key));
+    EXPECT_EQ(writer.GetFSKey(), skity::MakeFunctionBaseKey(
+                                     skity::HWFragmentKeyType::kSolidVertex,
+                                     single_page ? test.single_key : test.key));
+    EXPECT_NE(vs.find("output.v_txt_index = get_texture_index(uv.x)"),
+              std::string::npos);
+    EXPECT_NE(vs.find("u & 0x3FFF"), std::string::npos);
+    EXPECT_EQ(
+        fs.find("get_text_atlas_color(0, input.v_uv)") != std::string::npos,
+        single_page);
+    EXPECT_EQ(fs.find("get_text_atlas_color(input.v_txt_index, input.v_uv)") ==
+                  std::string::npos,
+              single_page);
+    EXPECT_NE(fs.find("uTextAtlas3"), std::string::npos);
     EXPECT_NE(fs.find(test.expected), std::string::npos);
     if (test.effect == skity::TextAtlasEffect::kColor ||
         test.effect == skity::TextAtlasEffect::kColorSwizzleRB) {
@@ -2480,6 +2500,12 @@ TEST(ShaderWriter, TextGeometryEffectsProduceDistinctValidShaders) {
     auto fs_msl = fs_program->WriteToMsl("fs_main", wgx::MslOptions{});
     EXPECT_TRUE(fs_msl.success);
     EXPECT_NE(fs_msl.content.find("metal::level("), std::string::npos);
+    // Both variants retain the same sampler and four atlas slots.
+    auto msl_group = std::find_if(
+        fs_msl.bind_groups.begin(), fs_msl.bind_groups.end(),
+        [](const wgx::BindGroup& group) { return group.group == 3; });
+    ASSERT_NE(msl_group, fs_msl.bind_groups.end());
+    EXPECT_EQ(msl_group->entries.size(), 5u);
     EXPECT_TRUE(vs_program->WriteToMsl("vs_main", wgx::MslOptions{}).success);
     auto fs_glsl = fs_program->WriteToGlsl("fs_main", wgx::GlslOptions{});
     EXPECT_TRUE(fs_glsl.success);
@@ -2497,6 +2523,10 @@ TEST(ShaderWriter, TextGeometryEffectsProduceDistinctValidShaders) {
         fs_program->WriteToSpirv("fs_main", wgx::SpirvOptions{}).success);
     EXPECT_TRUE(
         vs_program->WriteToSpirv("vs_main", wgx::SpirvOptions{}).success);
+  };
+  for (const auto& test : cases) {
+    check(test, true);
+    check(test, false);
   }
 }
 
@@ -2510,6 +2540,7 @@ TEST(ShaderWriter, TextGeometryComposesWithGenericGradient) {
   skity::WGSLGradientFragment fragment(info, type, 1.f,
                                        shader->GetLocalMatrix());
   skity::TextGeometryData data;
+  data.used_texture_mask = 0b0011;
   data.layer_to_local = skity::Matrix{};
   skity::WGSLTextGeometry geometry(data);
   skity::HWWGSLShaderWriter writer(&geometry, &fragment);
