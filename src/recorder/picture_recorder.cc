@@ -10,6 +10,12 @@ namespace skity {
 
 PictureRecorder::PictureRecorder()
     : dp_builder_(), canvas_(std::make_unique<RecordingCanvas>()) {}
+
+PictureRecorder::PictureRecorder(DLAllocator allocator) : PictureRecorder() {
+  CHECK(allocator.realloc && allocator.free);
+  allocator_ = allocator;
+}
+
 PictureRecorder::~PictureRecorder() {}
 
 void PictureRecorder::BeginRecording() {
@@ -23,7 +29,8 @@ void PictureRecorder::BeginRecording(const Rect& bounds) {
 
 void PictureRecorder::BeginRecording(const Rect& bounds,
                                      const DisplayListBuildOptions& options) {
-  dp_builder_ = std::make_unique<DisplayListBuilder>(bounds, options);
+  dp_builder_ =
+      std::make_unique<DisplayListBuilder>(bounds, options, allocator_);
   canvas_->BindDisplayListBuilder(dp_builder_.get());
 }
 

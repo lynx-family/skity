@@ -207,21 +207,19 @@ DisplayList::DisplayList(DisplayListStorage &&storage, size_t byte_count,
       properties_(properties) {}
 
 DisplayList::~DisplayList() {
-  uint8_t *ptr = const_cast<DisplayListStorage &>(storage_).get();
-  DisposeOps(ptr, ptr + byte_count_);
+  if (auto* ptr = const_cast<DisplayListStorage&>(storage_).get()) {
+    DisposeOps(ptr, ptr + byte_count_);
+  }
 }
 
 Paint *DisplayList::GetOpPaintByOffset(RecordedOpOffset offset) {
-  if (!offset.IsValid()) {
+  if (!offset.IsValid() ||
+      static_cast<size_t>(offset.GetValue()) >= byte_count_) {
     return nullptr;
   }
 
   uint8_t *start = const_cast<DisplayListStorage &>(storage_).get();
-  uint8_t *end = start + byte_count_;
   uint8_t *ptr = start + offset.GetValue();
-  if (ptr < start || ptr >= end) {
-    return nullptr;
-  }
 
   auto op = reinterpret_cast<RecordedOp *>(ptr);
   switch (op->type) {
@@ -287,6 +285,9 @@ Paint *DisplayList::GetOpPaintByOffset(RecordedOpOffset offset) {
 }
 
 void DisplayList::PreparePathCaches() {
+  if (Empty()) {
+    return;
+  }
   auto prepare = [](const Path &path) {
     path.GetBounds();
     path.GetConvexityType();
@@ -323,7 +324,7 @@ std::vector<Rect> DisplayList::SearchNonOverlappingDrawnRects(
   return rtree_->SearchNonOverlappingDrawnRects(rect);
 }
 
-void DisplayList::DisposeOps(uint8_t *ptr, uint8_t *end) {
+void DisplayList::DisposeRecordedOps(uint8_t *ptr, uint8_t *end) {
   while (ptr < end) {
     auto op = reinterpret_cast<const RecordedOp *>(ptr);
     ptr += op->size;
@@ -345,8 +346,12 @@ void DisplayList::DisposeOps(uint8_t *ptr, uint8_t *end) {
   }
 }
 
+void DisplayList::DisposeOps(uint8_t* ptr, uint8_t* end) {
+  DisposeRecordedOps(ptr, end);
+}
+
 void DisplayList::Draw(Canvas *canvas) const {
-  if (canvas == nullptr) {
+  if (canvas == nullptr || Empty()) {
     return;
   }
 
