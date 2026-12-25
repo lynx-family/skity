@@ -191,6 +191,8 @@ constexpr GLint ExternalFormatFrom(GPUTextureFormat format) {
       return GL_RGB;
     case GPUTextureFormat::kRGBA8Unorm:
       return GL_RGBA;
+    case GPUTextureFormat::kRGBA32Float:
+      return GL_RGBA;
     case GPUTextureFormat::kRGBA16Uint:
       return GL_RGBA_INTEGER;
     case GPUTextureFormat::kBGRA8Unorm:
@@ -219,6 +221,8 @@ constexpr GLint ExternalTypeFrom(GPUTextureFormat format) {
       return GL_UNSIGNED_BYTE;
     case GPUTextureFormat::kRGBA16Uint:
       return GL_UNSIGNED_SHORT;
+    case GPUTextureFormat::kRGBA32Float:
+      return GL_FLOAT;
   }
 }
 
@@ -235,6 +239,8 @@ constexpr GLint InternalFormatFrom(GPUTextureFormat format) {
       return GL_RGBA8;
     case GPUTextureFormat::kRGBA16Uint:
       return GL_RGBA16UI;
+    case GPUTextureFormat::kRGBA32Float:
+      return GL_RGBA32F;
     case GPUTextureFormat::kStencil8:
     case GPUTextureFormat::kDepth24Stencil8:
       return GL_DEPTH24_STENCIL8;

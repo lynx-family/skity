@@ -75,6 +75,8 @@ VkFormat ConvertToVkFormat(GPUTextureFormat format) {
       return VK_FORMAT_R8G8B8A8_UNORM;
     case GPUTextureFormat::kRGBA16Uint:
       return VK_FORMAT_R16G16B16A16_UINT;
+    case GPUTextureFormat::kRGBA32Float:
+      return VK_FORMAT_R32G32B32A32_SFLOAT;
     case GPUTextureFormat::kBGRA8Unorm:
       return VK_FORMAT_B8G8R8A8_UNORM;
     case GPUTextureFormat::kStencil8:

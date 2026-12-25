@@ -19,6 +19,7 @@ enum class GPUTextureFormat {
   kRGB565Unorm,
   kRGBA8Unorm,
   kRGBA16Uint,
+  kRGBA32Float,
   kBGRA8Unorm,
   kStencil8,
   kDepth24Stencil8,
@@ -37,6 +38,8 @@ constexpr unsigned int GetTextureFormatBytesPerPixel(GPUTextureFormat format) {
       return 4;
     case GPUTextureFormat::kRGBA16Uint:
       return 8;
+    case GPUTextureFormat::kRGBA32Float:
+      return 16;
     case GPUTextureFormat::kBGRA8Unorm:
       return 4;
     case GPUTextureFormat::kStencil8:

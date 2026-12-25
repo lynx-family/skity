@@ -36,4 +36,10 @@ TEST(TextureFormatMapping, ToGPUTextureFormatMapsSupportedFormats) {
   EXPECT_EQ(ToGPUTextureFormat(TextureFormat::kS), GPUTextureFormat::kStencil8);
 }
 
+TEST(TextureFormatMapping, BytesPerPixelIncludesRGBA32Float) {
+  EXPECT_EQ(GetTextureFormatBytesPerPixel(GPUTextureFormat::kRGBA8Unorm), 4u);
+  EXPECT_EQ(GetTextureFormatBytesPerPixel(GPUTextureFormat::kRGBA16Uint), 8u);
+  EXPECT_EQ(GetTextureFormatBytesPerPixel(GPUTextureFormat::kRGBA32Float), 16u);
+}
+
 }  // namespace skity

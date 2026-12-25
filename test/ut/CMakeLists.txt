@@ -155,6 +155,7 @@ if(${SKITY_GL_BACKEND})
         gpu/gl/gpu_buffer_gl_test.cc
         gpu/gl/gpu_driver_info_gl_test.cc
         gpu/gl/gpu_render_pass_gl_test.cc
+        gpu/gl/gpu_texture_gl_test.cc
     )
 endif()
 
@@ -369,9 +370,11 @@ target_link_libraries(skity_unit_test PRIVATE wgsl-cross)
 if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND SKITY_MTL_BACKEND)
   target_sources(skity_unit_test PRIVATE
       gpu/mtl/gpu_storage_mtl_test.mm
+      gpu/mtl/gpu_texture_mtl_test.mm
       wgx/wgx_metal_storage_test.mm)
   set_source_files_properties(
       gpu/mtl/gpu_storage_mtl_test.mm
+      gpu/mtl/gpu_texture_mtl_test.mm
       wgx/wgx_metal_storage_test.mm
       PROPERTIES COMPILE_FLAGS "-fobjc-arc")
   target_link_libraries(skity_unit_test PRIVATE "-framework Metal")
