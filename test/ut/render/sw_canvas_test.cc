@@ -2087,6 +2087,31 @@ TEST(SWCanvas, GradientClampedEndTakesTheLastColor) {
   EXPECT_EQ(bitmap.GetPixel(63, 4), skity::Color_RED);
 }
 
+// Concentric circles whose radius shrinks from r0 to r1: t runs from 0 on
+// the outer circle to 1 on the inner one, like the GPU's signed radius
+// difference.
+TEST(SWCanvas, GradientShrinkingConcentricConicalRunsInward) {
+  const skity::Vec4 stops[2] = {{1.f, 0.f, 0.f, 1.f}, {0.f, 0.f, 1.f, 1.f}};
+  skity::Bitmap bitmap(96, 8, skity::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  skity::Paint paint;
+  paint.SetShader(skity::Shader::MakeTwoPointConical(
+      skity::Point{48.f, 4.f, 0.f, 1.f}, 40.f,
+      skity::Point{48.f, 4.f, 0.f, 1.f}, 8.f, stops, nullptr, 2,
+      skity::TileMode::kClamp, 0));
+  canvas->DrawRect(skity::Rect::MakeWH(96.f, 8.f), paint);
+
+  // Red outside the outer circle, blue inside the inner one, and in between
+  // a red that fades to blue toward the center.
+  EXPECT_EQ(bitmap.GetPixel(0, 4), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(90, 4), skity::Color_RED);
+  EXPECT_NE(bitmap.GetPixel(70, 4), skity::Color_RED);
+  EXPECT_NE(bitmap.GetPixel(70, 4), skity::Color_BLUE);
+  EXPECT_EQ(bitmap.GetPixel(48, 4), skity::Color_BLUE);
+  EXPECT_EQ(bitmap.GetPixel(54, 4), skity::Color_BLUE);
+}
+
 // ---------------------------------------------------------------------------
 // Software canvas options
 

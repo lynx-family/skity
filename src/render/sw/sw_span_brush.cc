@@ -402,8 +402,10 @@ class ConicalGradientColorBrush : public GradientColorBrush {
 
     if (radial_) {
       if (!strip_) {
+        // t runs from 0 on the r0 circle to 1 on the r1 circle, so a radius
+        // that shrinks (r1 < r0) walks the stops the other way round.
         scale_ = 1.0 / delta_radius_;
-        scale_sign_ = delta_radius_ < 0 ? -1.f : 1.f;
+        scale_sign_ = r1_ < r0_ ? -1.f : 1.f;
         bias_ = r0_ / delta_radius_;
       }
     } else if (strip_) {
@@ -439,7 +441,7 @@ class ConicalGradientColorBrush : public GradientColorBrush {
         return Colors::kTransparent;
       }
       Vec2 pt = (p - FromPoint(c0_)) * scale_;
-      t = pt.Length() * scale_sign_ - bias_;
+      t = (pt.Length() - bias_) * scale_sign_;
     } else if (strip_) {
       // degenerate case 2: codes from shader
       float r = r0_ / delta_center_;
