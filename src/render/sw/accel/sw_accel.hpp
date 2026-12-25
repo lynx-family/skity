@@ -14,18 +14,14 @@
 
 #include "src/render/sw/sw_subpixel.hpp"
 
-// Shared builds expose the runtime switch to examples, tests and benchmarks.
-// Windows also exports the kernel entry points through skity.dll. On other
-// platforms in-tree callers link the hidden kernel objects directly.
-// Unified builds keep both sets of C++ symbols private.
+// Windows exports the kernel entry points through skity.dll. On other
+// platforms in-tree callers link the hidden kernel objects directly. Unified
+// builds keep the C++ symbols private.
 #if defined(SKITY_HIDE_CXX_API)
-#define SW_ACCEL_API
 #define SW_ACCEL_ENTRY_API
 #elif defined(SKITY_WIN) || defined(_MSC_VER)
-#define SW_ACCEL_API SKITY_API
 #define SW_ACCEL_ENTRY_API SKITY_API
 #else
-#define SW_ACCEL_API __attribute__((visibility("default")))
 #define SW_ACCEL_ENTRY_API
 #endif
 
@@ -43,13 +39,6 @@ SW_ACCEL_ENTRY_API bool Validate();
 // when this returns false.
 SW_ACCEL_ENTRY_API bool Available();
 
-// The runtime switch lives in skity so tests and benchmarks that also link
-// the kernel objects toggle the same state as the renderer. It defaults to
-// enabled. Disable it to compare against the scalar path within one binary.
-// SKITY_SW_ACCEL=OFF excludes the accelerator at build time.
-SW_ACCEL_API void SetEnabled(bool enabled);
-SW_ACCEL_API bool IsEnabled();
-
 // Fills a span list into a premul destination with a constant premul color.
 // Coverage follows the scalar brush's write-side chain: a full-coverage
 // span blends the color as is; a partial one (an AA edge) blends the full
@@ -60,8 +49,8 @@ SW_ACCEL_API bool IsEnabled();
 // Spans are clamped to [0, width) x [0, height) like SWSpanBrush::Brush.
 //
 // Supported modes today: every blend mode (including the kDst no-op). The
-// caller must check IsEnabled() first (the kernels do not read the runtime
-// switch; the state lives in the skity target). Returns false (and does
+// caller must have the accelerator enabled on its canvas (the kernels do
+// not read the canvas' settings). Returns false (and does
 // nothing) when the mode is unsupported or the accelerator is unavailable
 // (Validate fuse), in which case the caller must use the legacy brush path.
 SW_ACCEL_ENTRY_API bool FillSolidSpans(BlendMode mode, uint32_t src_pm,
@@ -153,10 +142,10 @@ SW_ACCEL_ENTRY_API const uint32_t* AcquireGradientLUT(
 // and blends it through the per-pixel-src engines - the row-buffer handoff
 // keeps one blend call per chunk instead of per-pixel virtual work. The
 // cross-channel HSL modes keep a scalar blend. Like FillSolidSpans, the
-// caller must check IsEnabled() first. Returns false (without touching
-// pixels) when the gradient type or blend mode is unsupported or the
-// accelerator is unavailable (Validate fuse), in which case the caller must
-// use the legacy brush path.
+// caller must have the accelerator enabled on its canvas. Returns false
+// (without touching pixels) when the gradient type or blend mode is
+// unsupported or the accelerator is unavailable (Validate fuse), in which
+// case the caller must use the legacy brush path.
 SW_ACCEL_ENTRY_API bool FillGradientSpans(const GradientParams& params,
                                           BlendMode mode, uint8_t* dst_base,
                                           size_t row_bytes, int32_t width,
@@ -212,8 +201,9 @@ SW_ACCEL_ENTRY_API bool SupportsImageMode(BlendMode mode);
 // surface). Bit-exact with the legacy scalar brush for every supported
 // configuration; kSrc / kSrcOver only.
 //
-// Like FillSolidSpans, the caller must check IsEnabled() first. Returns
-// false (without touching pixels) when the configuration is unsupported or
+// Like FillSolidSpans, the caller must have the accelerator enabled on
+// its canvas. Returns false (without touching pixels) when the configuration
+// is unsupported or
 // the accelerator is unavailable (Validate fuse), in which case the caller
 // must use the legacy brush path.
 SW_ACCEL_ENTRY_API bool FillImageSpans(const ImageParams& params,
@@ -237,9 +227,10 @@ SW_ACCEL_ENTRY_API bool SupportsMaskMode(BlendMode mode);
 // The rect is clipped to the destination surface and the mask pointer
 // follows the clip, so the caller may pass the unclipped rect with the mask
 // covering it. kSrc / kSrcOver only. Like FillSolidSpans, the caller must
-// check IsEnabled() first. Returns false (without touching pixels) when the
-// configuration is unsupported or the accelerator is unavailable (Validate
-// fuse), in which case the caller must use the scalar mask blend.
+// have the accelerator enabled on its canvas. Returns false (without
+// touching pixels) when the configuration is unsupported or the accelerator
+// is unavailable (Validate fuse), in which case the caller must use the
+// scalar mask blend.
 SW_ACCEL_ENTRY_API bool BlendMaskRect(BlendMode mode, uint32_t src_pm,
                                       uint8_t* dst_base, size_t row_bytes,
                                       int32_t dst_width, int32_t dst_height,

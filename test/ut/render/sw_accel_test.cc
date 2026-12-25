@@ -33,6 +33,10 @@ using skity::BlendMode;
 using skity::Span;
 using skity::sw_accel::FillSolidSpans;
 
+// The canvas settings of a legacy arm: it draws through the scalar paths of
+// the same binary, on a single thread.
+constexpr skity::SoftwareCanvasOptions kScalarCanvas{false, 1};
+
 uint32_t NextRandom(uint32_t& state) {
   state ^= state << 13;
   state ^= state >> 17;
@@ -284,10 +288,8 @@ TEST(SWAccel, SolidCanvasAntialiasedFillFollowsScalarBrush) {
   };
 
   for (BlendMode mode : AllBlendModes()) {
-    skity::sw_accel::SetEnabled(false);
     skity::Bitmap scalar(kW, kH, skity::AlphaType::kPremul_AlphaType);
-    draw(skity::Canvas::MakeSoftwareCanvas(&scalar).get(), mode);
-    skity::sw_accel::SetEnabled(true);
+    draw(skity::Canvas::MakeSoftwareCanvas(&scalar, kScalarCanvas).get(), mode);
     skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
     draw(skity::Canvas::MakeSoftwareCanvas(&accel).get(), mode);
 
@@ -323,10 +325,8 @@ TEST(SWAccel, SolidCanvasPartialSpansMatchScalarBrush) {
   };
 
   for (BlendMode mode : AllBlendModes()) {
-    skity::sw_accel::SetEnabled(false);
     skity::Bitmap scalar(kW, kH, skity::AlphaType::kPremul_AlphaType);
-    draw(skity::Canvas::MakeSoftwareCanvas(&scalar).get(), mode);
-    skity::sw_accel::SetEnabled(true);
+    draw(skity::Canvas::MakeSoftwareCanvas(&scalar, kScalarCanvas).get(), mode);
     skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
     draw(skity::Canvas::MakeSoftwareCanvas(&accel).get(), mode);
     EXPECT_EQ(Words(scalar), Words(accel)) << static_cast<int>(mode);
@@ -338,34 +338,6 @@ TEST(SWAccel, SupportsSolidModeCoversEveryMode) {
   for (int m = 0; m <= static_cast<int>(BlendMode::kLastMode); m++) {
     EXPECT_TRUE(skity::sw_accel::SupportsSolidMode(static_cast<BlendMode>(m)));
   }
-}
-
-TEST(SWAccel, RuntimeSwitchTogglesFallback) {
-  std::vector<uint32_t> bitmap(kWidth, 0xffffffffu);
-  Span span{0, 0, 4, 255};
-
-  skity::sw_accel::SetEnabled(true);
-  EXPECT_TRUE(skity::sw_accel::IsEnabled());
-  EXPECT_TRUE(FillSolidSpans(BlendMode::kSrc, 0xff00ff00u,
-                             reinterpret_cast<uint8_t*>(bitmap.data()),
-                             kWidth * 4, kWidth, 1, &span, 1));
-
-  // Disabled at runtime: the brush layer checks IsEnabled() and falls back
-  // to the legacy path; the raw kernel entry points still run the dispatched
-  // SIMD target (they only honor the Validate fuse). The renderer-level
-  // effect of the toggle is covered end to end by
-  // GradientCanvasAccelMatchesLegacy, whose arms must differ.
-  skity::sw_accel::SetEnabled(false);
-  EXPECT_FALSE(skity::sw_accel::IsEnabled());
-  EXPECT_TRUE(FillSolidSpans(BlendMode::kSrc, 0xff00ff00u,
-                             reinterpret_cast<uint8_t*>(bitmap.data()),
-                             kWidth * 4, kWidth, 1, &span, 1));
-
-  // Restore for the other tests.
-  skity::sw_accel::SetEnabled(true);
-  EXPECT_TRUE(FillSolidSpans(BlendMode::kSrc, 0xff00ff00u,
-                             reinterpret_cast<uint8_t*>(bitmap.data()),
-                             kWidth * 4, kWidth, 1, &span, 1));
 }
 
 // ---------------------------------------------------------------------------
@@ -933,10 +905,9 @@ TEST(SWAccel, GradientLUTCacheKeysOnStopDomain) {
 // source is the LUT interpolation, about 2 per channel; horizontal blending
 // is scalar on every architecture (the legacy NEON run blender, which
 // differed from the scalar formula by +/-1, was removed with M2-0).
-// The test also asserts the switch actually reaches the renderer: if the
-// toggle were again confined to a static mirror that the renderer never
-// reads (the M1 defect), both arms would be pixel-identical and the
-// differing-pixel assertion below would fail.
+// The test also asserts the canvas setting actually reaches the renderer:
+// if the accelerator option were ignored, both arms would be pixel-identical
+// and the differing-pixel assertion below would fail.
 // The scalar brush's paint alpha fold (BrushH): MulDiv255Round per channel.
 // Works on memory words too - every byte is scaled on its own.
 uint32_t FoldPaintAlpha(uint32_t word, uint32_t alpha) {
@@ -1128,12 +1099,11 @@ TEST(SWAccel, GradientCanvasAccelMatchesLegacy) {
   constexpr int32_t kH = 72;
   const uint32_t background = skity::ColorSetA(skity::Color_GRAY, 255);
 
-  skity::sw_accel::SetEnabled(false);
   skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
-  auto legacy_canvas = skity::Canvas::MakeSoftwareCanvas(&legacy);
+  auto legacy_canvas =
+      skity::Canvas::MakeSoftwareCanvas(&legacy, kScalarCanvas);
   legacy_canvas->DrawColor(background);
   DrawGradientScene(legacy_canvas.get());
-  skity::sw_accel::SetEnabled(true);
 
   skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
   auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
@@ -1184,12 +1154,12 @@ TEST(SWAccel, GradientCanvasAccelMatchesLegacy) {
   EXPECT_LE(total_diff / (pixel_count * 4), 2) << "mean per-channel difference";
   EXPECT_LE(large * 100 / pixel_count, 1)
       << "percent of pixels with a channel difference over 8";
-  // Non-noop guard for the runtime switch: the LUT fetch and the scalar
+  // Non-noop guard for the canvas setting: the LUT fetch and the scalar
   // chain round differently on real gradient interiors, so the arms must
-  // differ somewhere. Pixel-identical arms mean the toggle never reached
-  // the renderer (the two-mirror defect this test exists to catch).
+  // differ somewhere. Pixel-identical arms mean the setting never reached
+  // the renderer.
   EXPECT_GT(differing, 0) << "accel and legacy arms are pixel-identical; "
-                             "the runtime switch did not reach the renderer";
+                             "the canvas setting did not reach the renderer";
   EXPECT_GT(legacy_gradient_pixels, pixel_count / 4)
       << "the scalar gradient fallback did not paint";
 }
@@ -1241,12 +1211,11 @@ TEST(SWAccel, GradientAdvancedModesAccelMatchesLegacy) {
   constexpr int32_t kH = 72;
   const uint32_t background = skity::ColorSetA(skity::Color_GRAY, 255);
 
-  skity::sw_accel::SetEnabled(false);
   skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
-  auto legacy_canvas = skity::Canvas::MakeSoftwareCanvas(&legacy);
+  auto legacy_canvas =
+      skity::Canvas::MakeSoftwareCanvas(&legacy, kScalarCanvas);
   legacy_canvas->DrawColor(background);
   DrawGradientAdvancedScene(legacy_canvas.get());
-  skity::sw_accel::SetEnabled(true);
 
   skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
   auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
@@ -1512,11 +1481,10 @@ TEST(SWAccel, ImageCanvasAccelMatchesLegacy) {
   constexpr int32_t kW = 96;
   constexpr int32_t kH = 72;
 
-  skity::sw_accel::SetEnabled(false);
   skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
-  auto legacy_canvas = skity::Canvas::MakeSoftwareCanvas(&legacy);
+  auto legacy_canvas =
+      skity::Canvas::MakeSoftwareCanvas(&legacy, kScalarCanvas);
   DrawImageScene(legacy_canvas.get());
-  skity::sw_accel::SetEnabled(true);
 
   skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
   auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
@@ -1652,12 +1620,11 @@ TEST(SWAccel, TextCanvasAccelMatchesLegacy) {
   constexpr int32_t kW = 128;
   constexpr int32_t kH = 128;
 
-  skity::sw_accel::SetEnabled(false);
   skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
-  auto legacy_canvas = skity::Canvas::MakeSoftwareCanvas(&legacy);
+  auto legacy_canvas =
+      skity::Canvas::MakeSoftwareCanvas(&legacy, kScalarCanvas);
   legacy_canvas->DrawColor(skity::ColorSetARGB(255, 240, 240, 240));
   DrawTextScene(legacy_canvas.get());
-  skity::sw_accel::SetEnabled(true);
 
   skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
   auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);

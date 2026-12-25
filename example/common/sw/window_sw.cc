@@ -9,10 +9,6 @@
 #include <string>
 #include <vector>
 
-#ifdef SKITY_SW_ACCEL
-#include "src/render/sw/accel/sw_accel.hpp"
-#endif
-
 namespace skity {
 namespace example {
 
@@ -192,13 +188,19 @@ GLFWwindow* WindowSW::CreateWindowHandler() {
 
 #ifdef SKITY_SW_ACCEL
   // Dev switch: press S to toggle the SIMD-accelerated SW path and compare
-  // rendering results / performance against the legacy brush live.
+  // rendering results / performance against the legacy brush live. The
+  // setting is fixed when a canvas is created, so the canvas is recreated.
+  glfwSetWindowUserPointer(window, this);
   glfwSetKeyCallback(window, [](GLFWwindow* w, int key, int, int action, int) {
     if (action != GLFW_PRESS || key != GLFW_KEY_S) {
       return;
     }
-    const bool enabled = !skity::sw_accel::IsEnabled();
-    skity::sw_accel::SetEnabled(enabled);
+    auto* window = static_cast<WindowSW*>(glfwGetWindowUserPointer(w));
+    const bool enabled = !window->accel_enabled_;
+    window->accel_enabled_ = enabled;
+    if (window->bitmap_) {
+      window->RecreateCanvas();
+    }
     std::string title = glfwGetWindowTitle(w);
     for (const char* tag : {" | SW: accel", " | SW: legacy"}) {
       const size_t pos = title.rfind(tag);
@@ -343,7 +345,13 @@ void WindowSW::OnShow() {
   bitmap_ = std::make_unique<skity::Bitmap>(
       GetWidth(), GetHeight(), skity::AlphaType::kPremul_AlphaType);
 
-  canvas_ = skity::Canvas::MakeSoftwareCanvas(bitmap_.get());
+  RecreateCanvas();
+}
+
+void WindowSW::RecreateCanvas() {
+  skity::SoftwareCanvasOptions options;
+  options.enable_accelerator = accel_enabled_;
+  canvas_ = skity::Canvas::MakeSoftwareCanvas(bitmap_.get(), options);
 }
 
 skity::Canvas* WindowSW::AquireCanvas() {

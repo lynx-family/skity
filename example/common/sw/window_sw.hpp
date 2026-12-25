@@ -34,8 +34,13 @@ class WindowSW : public Window {
   void OnTerminate() override;
 
  private:
+  // Creates the canvas with the current accelerator setting.
+  void RecreateCanvas();
+
   std::unique_ptr<skity::Bitmap> bitmap_;
   std::unique_ptr<skity::Canvas> canvas_;
+  // Dev switch (the S key): whether the canvas uses the SIMD accelerator.
+  bool accel_enabled_ = true;
 
   float screen_scale_ = 1.f;
 

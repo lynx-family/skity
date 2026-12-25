@@ -573,7 +573,7 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
     // params (including the LUT build) are constructed here, once, lazily -
     // and only when the accelerator would actually run, so the legacy
     // fallback arm never pays for them.
-    if (!params_built_ && sw_accel::IsEnabled() && sw_accel::Available()) {
+    if (!params_built_ && sw_accel::Available()) {
       // Same intermediate-state guard as the solid-fill integration: until
       // the series unifies coverage application with the scalar formula,
       // only full-coverage span lists take the kernels (folding partial
@@ -698,9 +698,11 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
 std::unique_ptr<GradientColorBrush> GradientColorBrush::MakeGradientColorBrush(
     std::vector<Span> const& spans, Bitmap* bitmap, ColorFilter* color_filter,
     BlendMode blend, Shader::GradientInfo info, Shader::GradientType type,
-    const Matrix& device_to_local, float global_alpha) {
+    const Matrix& device_to_local, float global_alpha,
+    [[maybe_unused]] bool accel_enabled) {
 #ifdef SKITY_SW_ACCEL
-  if (color_filter == nullptr && sw_accel::SupportsGradientMode(blend) &&
+  if (accel_enabled && color_filter == nullptr &&
+      sw_accel::SupportsGradientMode(blend) &&
       (type == Shader::GradientType::kLinear ||
        type == Shader::GradientType::kRadial) &&
       info.colors.size() >= 2 &&
@@ -740,7 +742,8 @@ PixmapBrush::PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
                          const Matrix& points_to_unit,
                          const SamplingOptions& sampling, TileMode x_tile_mode,
                          TileMode y_tile_mode,
-                         const std::shared_ptr<const ColorSpace>& target_space)
+                         const std::shared_ptr<const ColorSpace>& target_space,
+                         [[maybe_unused]] bool accel_enabled)
     : SWSpanBrush(spans, bitmap, color_filter, blend, global_alpha),
       texture_(new Bitmap(std::move(pixmap))),
       points_to_unit_(points_to_unit),
@@ -778,9 +781,10 @@ PixmapBrush::PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
   for (float entry : matrix) {
     finite = finite && std::isfinite(entry);
   }
-  accel_ok_ = color_filter == nullptr && sw_accel::SupportsImageMode(blend) &&
-              texture_->Width() >= 1 && texture_->Height() >= 1 &&
-              offsets_fit && finite && !sampling.UseCubic() &&
+  accel_ok_ = accel_enabled && color_filter == nullptr &&
+              sw_accel::SupportsImageMode(blend) && texture_->Width() >= 1 &&
+              texture_->Height() >= 1 && offsets_fit && finite &&
+              !sampling.UseCubic() &&
               texture_->GetColorType() == ColorType::kRGBA &&
               bitmap_sampler_.ColorTransformIsNoop();
   if (accel_ok_) {
@@ -998,9 +1002,9 @@ void PixmapBrush::Brush() {
   // pass when the draw matches the accelerated configurations built by the
   // constructor; the kernel reproduces the scalar chain bit-exactly. The
   // scalar fallback (including the accelerator-less builds' NEON/SSE2
-  // nearest fast lane in BrushH) keeps the draw when the switch is off or
-  // the kernel rejects the configuration at draw time.
-  if (accel_ok_ && sw_accel::IsEnabled() && sw_accel::Available()) {
+  // nearest fast lane in BrushH) keeps the draw when the canvas has the
+  // accelerator off or the kernel rejects the configuration at draw time.
+  if (accel_ok_ && sw_accel::Available()) {
     Bitmap* bitmap = CurrentBitmap();
     // The kernels write premul RGBA memory directly; other target formats
     // go through BlendPixelH's format-aware scalar path.

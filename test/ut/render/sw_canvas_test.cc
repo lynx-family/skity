@@ -2,6 +2,8 @@
 // Licensed under the Apache License Version 2.0 that can be found in the
 // LICENSE file in the root directory of this source tree.
 
+#include "src/render/sw/sw_canvas.hpp"
+
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -20,6 +22,7 @@
 #include <skity/text/font_manager.hpp>
 #include <skity/text/text_blob.hpp>
 #include <skity/text/typeface.hpp>
+#include <thread>
 
 #include "src/graphic/color_priv.hpp"
 #include "src/graphic/path_priv.hpp"
@@ -2083,3 +2086,122 @@ TEST(SWCanvas, GradientClampedEndTakesTheLastColor) {
   EXPECT_EQ(bitmap.GetPixel(32, 4), skity::Color_RED);
   EXPECT_EQ(bitmap.GetPixel(63, 4), skity::Color_RED);
 }
+
+// ---------------------------------------------------------------------------
+// Software canvas options
+
+TEST(SWCanvas, ThreadCountAndAcceleratorOptionsAreFixedAtCreation) {
+  skity::Bitmap bitmap(8, 8, skity::kPremul_AlphaType);
+  // Nothing asked for: every draw stays on the calling thread.
+  skity::SWCanvas default_canvas(&bitmap);
+  EXPECT_EQ(1u, default_canvas.ThreadCount());
+  EXPECT_TRUE(default_canvas.AccelEnabled());
+
+  // 0 asks for the hardware thread count, and never goes below one thread.
+  const uint32_t hardware = std::thread::hardware_concurrency();
+  skity::SoftwareCanvasOptions options;
+  options.thread_count = 0;
+  skity::SWCanvas automatic(&bitmap, options);
+  EXPECT_EQ(automatic.ThreadCount(), hardware == 0 ? 1u : hardware);
+
+  options.enable_accelerator = false;
+  options.thread_count = 4;
+  skity::SWCanvas custom(&bitmap, options);
+  EXPECT_EQ(4u, custom.ThreadCount());
+  EXPECT_FALSE(custom.AccelEnabled());
+}
+
+#ifdef SKITY_SW_ACCEL
+namespace {
+
+// A linear gradient whose interior rounds differently through the LUT fetch
+// and the scalar chain, which is what makes the two paths observable.
+void DrawOptionGradientRect(skity::Canvas* canvas, const skity::Rect& rect) {
+  const skity::Vec4 colors[] = {
+      skity::Vec4{0.f, 1.f, 1.f, 0.f},
+      skity::Vec4{1.f, 0.f, 0.f, 1.f},
+  };
+  skity::Point pts[] = {{4.f, 4.f, 0.f, 1.f}, {88.f, 64.f, 0.f, 1.f}};
+  skity::Paint paint;
+  paint.SetAntiAlias(true);
+  paint.SetShader(skity::Shader::MakeLinear(pts, colors, nullptr, 2,
+                                            skity::TileMode::kClamp, 0));
+  canvas->DrawRect(rect, paint);
+}
+
+// Draws the scene through a canvas without the accelerator and through one
+// with it, and returns how many pixels differ.
+template <typename Draw>
+int64_t CountAcceleratedDifference(Draw draw) {
+  constexpr int32_t kW = 96;
+  constexpr int32_t kH = 72;
+  skity::Bitmap legacy(kW, kH, skity::kPremul_AlphaType);
+  skity::SoftwareCanvasOptions options;
+  options.enable_accelerator = false;
+  draw(skity::Canvas::MakeSoftwareCanvas(&legacy, options).get());
+  skity::Bitmap accel(kW, kH, skity::kPremul_AlphaType);
+  draw(skity::Canvas::MakeSoftwareCanvas(&accel).get());
+
+  const uint32_t* legacy_pixels =
+      reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
+  const uint32_t* accel_pixels =
+      reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
+  int64_t differing = 0;
+  int64_t painted = 0;
+  for (size_t i = 0; i < static_cast<size_t>(kW) * kH; i++) {
+    painted += legacy_pixels[i] != 0;
+    if (legacy_pixels[i] == accel_pixels[i]) {
+      continue;
+    }
+    differing++;
+    EXPECT_LE(ChannelDiff(legacy_pixels[i], accel_pixels[i]), 4)
+        << "pixel " << i;
+  }
+  // The scalar arm really drew.
+  EXPECT_GT(painted, static_cast<int64_t>(kW) * kH / 4);
+  return differing;
+}
+
+}  // namespace
+
+// A canvas created without the accelerator draws its gradients through the
+// scalar brushes of the same binary. Pixel-identical arms would mean the
+// option never reached the renderer.
+TEST(SWCanvas, AcceleratorOptionSelectsTheScalarGradients) {
+  const int64_t differing = CountAcceleratedDifference([](skity::Canvas* c) {
+    DrawOptionGradientRect(c, skity::Rect::MakeXYWH(2.f, 2.f, 92.f, 68.f));
+  });
+  EXPECT_GT(differing, 0);
+}
+
+// The canvas of a layer takes the option over from its parent.
+TEST(SWCanvas, LayerCanvasTakesTheAcceleratorOption) {
+  const int64_t differing = CountAcceleratedDifference([](skity::Canvas* c) {
+    c->SaveLayer(skity::Rect::MakeXYWH(8.f, 8.f, 80.f, 56.f), skity::Paint{});
+    DrawOptionGradientRect(c, skity::Rect::MakeXYWH(10.f, 10.f, 76.f, 52.f));
+    c->Restore();
+  });
+  EXPECT_GT(differing, 0);
+}
+
+// The solid fill fast path takes the option too. Its full-coverage DstIn
+// kernel truncates where the scalar brush rounds, so a translucent fill over
+// a gray ramp comes out one level different on part of the ramp; the other
+// modes come out the same on both paths for this fill.
+TEST(SWCanvas, AcceleratorOptionReachesSolidFill) {
+  const int64_t differing = CountAcceleratedDifference([](skity::Canvas* c) {
+    // A gray ramp background: one opaque column per level.
+    skity::Paint paint;
+    for (int32_t x = 0; x < 96; x++) {
+      const auto gray = static_cast<uint8_t>(x * 255 / 95);
+      paint.SetColor(skity::ColorSetARGB(255, gray, gray, gray));
+      c->DrawRect(skity::Rect::MakeXYWH(x, 0.f, 1.f, 72.f), paint);
+    }
+    paint.SetColor(skity::ColorSetARGB(0x80, 0x33, 0x77, 0x99));
+    paint.SetBlendMode(skity::BlendMode::kDstIn);
+    c->DrawRect(skity::Rect::MakeWH(96.f, 72.f), paint);
+  });
+  EXPECT_GT(differing, static_cast<int64_t>(96) * 72 / 8);
+}
+
+#endif  // SKITY_SW_ACCEL

@@ -237,9 +237,6 @@ if(${SKITY_SW_ACCEL})
       target_compile_definitions(skity_sw_accel PRIVATE HWY_DISABLED_TARGETS=512)
     endif()
     target_link_libraries(skity PRIVATE skity_sw_accel)
-    # Tests and benchmarks can also link the kernel objects directly.
-    # Keep the runtime switch in skity so they toggle the renderer's state.
-    target_sources(skity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/render/sw/accel/sw_accel_switch.cc)
     target_compile_definitions(skity PUBLIC -DSKITY_SW_ACCEL=1)
   else()
     message(STATUS

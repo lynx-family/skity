@@ -104,11 +104,13 @@ class GradientColorBrush : public SWSpanBrush {
  public:
   // global_alpha is the paint alpha (paint.GetAlphaF()); BrushH folds it into
   // every color like the GPU's gradient uniform, and the accelerated brush
-  // hands it to the kernels.
+  // hands it to the kernels. accel_enabled is the canvas' accelerator
+  // setting: off keeps every gradient on the scalar brushes.
   static std::unique_ptr<GradientColorBrush> MakeGradientColorBrush(
       std::vector<Span> const& spans, Bitmap* bitmap, ColorFilter* color_filter,
       BlendMode blend, Shader::GradientInfo info, Shader::GradientType type,
-      const Matrix& device_to_local, float global_alpha = 1.f);
+      const Matrix& device_to_local, float global_alpha = 1.f,
+      bool accel_enabled = true);
 
   GradientColorBrush(std::vector<Span> const& spans, Bitmap* bitmap,
                      ColorFilter* color_filter, BlendMode blend,
@@ -151,7 +153,8 @@ class PixmapBrush : public SWSpanBrush {
               std::shared_ptr<Pixmap> pixmap, const Matrix& points_to_unit,
               const SamplingOptions& sampling, TileMode x_tile_mode,
               TileMode y_tile_mode,
-              const std::shared_ptr<const ColorSpace>& target_space = {});
+              const std::shared_ptr<const ColorSpace>& target_space = {},
+              bool accel_enabled = true);
 
   ~PixmapBrush() override = default;
 

@@ -15,6 +15,7 @@
 #include <skity/text/font.hpp>
 #include <skity/text/text_blob.hpp>
 #include <skity/text/text_run.hpp>
+#include <thread>
 
 #ifdef SKITY_SW_ACCEL
 #include "src/render/sw/accel/sw_accel.hpp"
@@ -38,6 +39,14 @@
 
 namespace skity {
 namespace {
+
+// The thread count of a canvas created with thread_count 0: the hardware
+// concurrency, or a single thread when it is unknown.
+uint32_t AutoThreadCount() {
+  uint32_t count = std::thread::hardware_concurrency();
+  return count == 0 ? 1 : count;
+}
+
 constexpr ColorType ToColorType(BitmapFormat bitmap_format) {
   switch (bitmap_format) {
     case BitmapFormat::kBGRA8:
@@ -112,8 +121,8 @@ std::shared_ptr<ColorFilter> ResolveColorFilterForTarget(
 // legacy brush when anything is unsupported.
 static bool TryAccelerateSolidFill(std::vector<Span> const& spans,
                                    const Paint& paint, bool stroke,
-                                   Bitmap* bitmap) {
-  if (!sw_accel::IsEnabled() || spans.empty() || paint.GetShader() ||
+                                   Bitmap* bitmap, bool accel_enabled) {
+  if (!accel_enabled || spans.empty() || paint.GetShader() ||
       paint.GetColorFilter() ||
       !sw_accel::SupportsSolidMode(paint.GetBlendMode()) ||
       bitmap->GetAlphaType() != AlphaType::kPremul_AlphaType ||
@@ -146,6 +155,11 @@ static Rect ComputeBoundsIfStroke(Rect bounds, const Paint& paint) {
 }
 
 std::unique_ptr<Canvas> Canvas::MakeSoftwareCanvas(Bitmap* bitmap) {
+  return MakeSoftwareCanvas(bitmap, SoftwareCanvasOptions{});
+}
+
+std::unique_ptr<Canvas> Canvas::MakeSoftwareCanvas(
+    Bitmap* bitmap, const SoftwareCanvasOptions& options) {
   if (bitmap == nullptr) {
     return {};
   }
@@ -154,7 +168,7 @@ std::unique_ptr<Canvas> Canvas::MakeSoftwareCanvas(Bitmap* bitmap) {
     return {};
   }
 
-  return std::make_unique<SWCanvas>(bitmap);
+  return std::make_unique<SWCanvas>(bitmap, options);
 }
 
 void SWCanvas::LayerState::Init(SWCanvas* parent_canvas, Vec2 offset) {
@@ -177,7 +191,12 @@ void SWCanvas::LayerState::Init(SWCanvas* parent_canvas, Vec2 offset) {
   }
 }
 
-SWCanvas::SWCanvas(Bitmap* bitmap) : Canvas(), bitmap_(bitmap) {
+SWCanvas::SWCanvas(Bitmap* bitmap, const SoftwareCanvasOptions& options)
+    : Canvas(),
+      bitmap_(bitmap),
+      accel_enabled_(options.enable_accelerator),
+      thread_count_(options.thread_count != 0 ? options.thread_count
+                                              : AutoThreadCount()) {
   state_stack_.emplace_back(State());
 }
 
@@ -280,7 +299,7 @@ void SWCanvas::DoBrush(const SWRaster& raster, const Paint& paint,
   }
 
 #ifdef SKITY_SW_ACCEL
-  if (TryAccelerateSolidFill(*spans, paint, stroke, bitmap_)) {
+  if (TryAccelerateSolidFill(*spans, paint, stroke, bitmap_, AccelEnabled())) {
     return;
   }
 #endif
@@ -371,7 +390,7 @@ void SWCanvas::OnDrawPaint(const Paint& paint) {
     spans = &clipped;
   }
 #ifdef SKITY_SW_ACCEL
-  if (TryAccelerateSolidFill(*spans, paint, false, bitmap_)) {
+  if (TryAccelerateSolidFill(*spans, paint, false, bitmap_, AccelEnabled())) {
     return;
   }
 #endif
@@ -683,7 +702,7 @@ void SWCanvas::FillGlyphs(uint32_t count, const GlyphID* glyphs,
                                       int32_t height) {
 #ifdef SKITY_SW_ACCEL
             bool blended = false;
-            if (sw_accel::IsEnabled()) {
+            if (AccelEnabled()) {
               blended = sw_accel::BlendMaskRect(
                   paint.GetBlendMode(), color_pm, bitmap_->GetPixelAddr(),
                   bitmap_->RowBytes(), surface_w, surface_h, x, y, rows, stride,
@@ -927,7 +946,7 @@ std::unique_ptr<SWSpanBrush> SWCanvas::GenerateBrush(
 
       return GradientColorBrush::MakeGradientColorBrush(
           spans, bitmap_, color_filter.get(), paint.GetBlendMode(), info, type,
-          device_to_local, paint.GetAlphaF());
+          device_to_local, paint.GetAlphaF(), AccelEnabled());
     } else if (image_ptr) {
       const auto& image = *image_ptr;
       assert(image->GetPixmap());
@@ -959,7 +978,8 @@ std::unique_ptr<SWSpanBrush> SWCanvas::GenerateBrush(
           spans, bitmap_, color_filter.get(), paint.GetBlendMode(),
           paint.GetAlphaF(), std::move(pixmap), matrix,
           *pixmap_shader->GetSamplingOptions(), pixmap_shader->GetXTileMode(),
-          pixmap_shader->GetYTileMode(), bitmap_->GetPixmap()->GetColorSpace());
+          pixmap_shader->GetYTileMode(), bitmap_->GetPixmap()->GetColorSpace(),
+          AccelEnabled());
     }
   }
 
@@ -1110,7 +1130,9 @@ void SWCanvas::OnLayerRestore() {
 
 std::unique_ptr<SWCanvas> SWCanvas::CreateSubCanvas(Bitmap* bitmap,
                                                     const Vec2& global_offset) {
-  auto sub_canvas = std::make_unique<SWCanvas>(bitmap);
+  // The layer canvas draws with the settings of its parent.
+  auto sub_canvas = std::make_unique<SWCanvas>(
+      bitmap, SoftwareCanvasOptions{AccelEnabled(), ThreadCount()});
   sub_canvas->SetTracingCanvasState(false);
   sub_canvas->parent_canvas_ = this;
   sub_canvas->global_offset_ = global_offset;

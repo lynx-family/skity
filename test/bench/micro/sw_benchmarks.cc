@@ -15,23 +15,17 @@
 #include "src/graphic/color_priv.hpp"
 #include "src/render/sw/accel/sw_accel.hpp"
 
-// Scopes one A/B arm of the accelerator runtime switch; the global state is
-// restored on exit so other benchmarks are unaffected.
-class AccelToggle {
- public:
-  explicit AccelToggle(bool enabled) : previous_(skity::sw_accel::IsEnabled()) {
-    skity::sw_accel::SetEnabled(enabled);
-  }
-  ~AccelToggle() { skity::sw_accel::SetEnabled(previous_); }
-
- private:
-  bool previous_;
-};
+// The canvas settings of the legacy A/B arm: it draws through the scalar
+// paths of the same binary, on a single thread. The accelerated arm uses the
+// defaults.
+constexpr skity::SoftwareCanvasOptions kLegacyCanvas{false, 1};
 #endif
 
-static void RunExamplePremulScene(benchmark::State& state) {
+static void RunExamplePremulScene(
+    benchmark::State& state,
+    const skity::SoftwareCanvasOptions& canvas_options = {}) {
   skity::Bitmap bitmap(1000, 800, skity::AlphaType::kPremul_AlphaType);
-  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap, canvas_options);
   skity::Paint paint;
   paint.SetColor(skity::Color_WHITE);
   for (auto _ : state) {
@@ -51,8 +45,7 @@ BENCHMARK(BM_SWExamplePremulAlpha)->Unit(benchmark::kMicrosecond);
 // accelerator's end-to-end effect (the scene still contains gradient and
 // text draws which never take the solid-fill fast path).
 static void BM_SWExamplePremulAlphaLegacy(benchmark::State& state) {
-  AccelToggle toggle(false);
-  RunExamplePremulScene(state);
+  RunExamplePremulScene(state, kLegacyCanvas);
 }
 BENCHMARK(BM_SWExamplePremulAlphaLegacy)->Unit(benchmark::kMicrosecond);
 #endif
@@ -66,9 +59,11 @@ namespace {
 using SectionFn = void (*)(skity::Canvas*);
 
 template <SectionFn kSection, int32_t kTx, int32_t kTy>
-void RunExampleSection(benchmark::State& state) {
+void RunExampleSection(
+    benchmark::State& state,
+    const skity::SoftwareCanvasOptions& canvas_options = {}) {
   skity::Bitmap bitmap(1000, 800, skity::AlphaType::kPremul_AlphaType);
-  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap, canvas_options);
   for (auto _ : state) {
     canvas->Save();
     canvas->Translate(static_cast<float>(kTx), static_cast<float>(kTy));
@@ -79,15 +74,15 @@ void RunExampleSection(benchmark::State& state) {
 
 }  // namespace
 
-#define SKITY_BENCH_SECTION(name, fn, tx, ty)                         \
-  static void BM_SWSection_##name(benchmark::State& state) {          \
-    RunExampleSection<skity::example::basic::fn, tx, ty>(state);      \
-  }                                                                   \
-  BENCHMARK(BM_SWSection_##name)->Unit(benchmark::kMicrosecond);      \
-  static void BM_SWSection_##name##_Legacy(benchmark::State& state) { \
-    AccelToggle toggle(false);                                        \
-    RunExampleSection<skity::example::basic::fn, tx, ty>(state);      \
-  }                                                                   \
+#define SKITY_BENCH_SECTION(name, fn, tx, ty)                            \
+  static void BM_SWSection_##name(benchmark::State& state) {             \
+    RunExampleSection<skity::example::basic::fn, tx, ty>(state);         \
+  }                                                                      \
+  BENCHMARK(BM_SWSection_##name)->Unit(benchmark::kMicrosecond);         \
+  static void BM_SWSection_##name##_Legacy(benchmark::State& state) {    \
+    RunExampleSection<skity::example::basic::fn, tx, ty>(state,          \
+                                                         kLegacyCanvas); \
+  }                                                                      \
   BENCHMARK(BM_SWSection_##name##_Legacy)->Unit(benchmark::kMicrosecond);
 
 #ifdef SKITY_SW_ACCEL
@@ -347,13 +342,12 @@ static void BM_SWDrawImageScaledLinearLegacy(benchmark::State& state) {
   skity::example::basic::draw_canvas(canvas1.get());
 
   skity::Bitmap bitmap2(500, 400, skity::AlphaType::kPremul_AlphaType);
-  auto canvas2 = skity::Canvas::MakeSoftwareCanvas(&bitmap2);
+  auto canvas2 = skity::Canvas::MakeSoftwareCanvas(&bitmap2, kLegacyCanvas);
   std::shared_ptr<skity::Image> image =
       skity::Image::MakeImage(bitmap1.GetPixmap());
   skity::SamplingOptions options{skity::FilterMode::kLinear,
                                  skity::MipmapMode::kNone};
 
-  AccelToggle toggle(false);
   for (auto _ : state) {
     canvas2->DrawImage(image, skity::Rect::MakeWH(500.f, 400.f), options);
   }
@@ -395,10 +389,11 @@ BENCHMARK(BM_SWDrawManySmallRects)->Unit(benchmark::kMicrosecond);
 // has partial-coverage edge spans around an antialiased interior. The
 // accelerator used to hand such draws back to the scalar brush as a whole, so
 // the _Legacy arms (kernels disabled) are what these fills cost before.
-static void DrawAARects(benchmark::State& state, int cols, int rows, float w,
-                        float h) {
+static void DrawAARects(
+    benchmark::State& state, int cols, int rows, float w, float h,
+    const skity::SoftwareCanvasOptions& canvas_options = {}) {
   skity::Bitmap bitmap(1000, 800, skity::AlphaType::kPremul_AlphaType);
-  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap, canvas_options);
   skity::Paint paint;
   paint.SetColor(skity::Color_BLUE);
   paint.SetAntiAlias(true);
@@ -432,14 +427,12 @@ BENCHMARK(BM_SWDrawLargeAARects)->Unit(benchmark::kMicrosecond);
 
 #ifdef SKITY_SW_ACCEL
 static void BM_SWDrawManySmallAARects_Legacy(benchmark::State& state) {
-  AccelToggle toggle(false);
-  DrawAARects(state, 100, 100, 6.5f, 5.2f);
+  DrawAARects(state, 100, 100, 6.5f, 5.2f, kLegacyCanvas);
 }
 BENCHMARK(BM_SWDrawManySmallAARects_Legacy)->Unit(benchmark::kMicrosecond);
 
 static void BM_SWDrawLargeAARects_Legacy(benchmark::State& state) {
-  AccelToggle toggle(false);
-  DrawAARects(state, 10, 8, 96.5f, 96.2f);
+  DrawAARects(state, 10, 8, 96.5f, 96.2f, kLegacyCanvas);
 }
 BENCHMARK(BM_SWDrawLargeAARects_Legacy)->Unit(benchmark::kMicrosecond);
 #endif
@@ -448,9 +441,11 @@ BENCHMARK(BM_SWDrawLargeAARects_Legacy)->Unit(benchmark::kMicrosecond);
 // exercises the partial-coverage kernels (the fused SrcOver one, and the
 // staged blend + interpolation of the modes whose kernel is the brush's
 // formula). _Legacy = kernels off.
-static void DrawHairlines(benchmark::State& state, skity::BlendMode mode) {
+static void DrawHairlines(
+    benchmark::State& state, skity::BlendMode mode,
+    const skity::SoftwareCanvasOptions& canvas_options = {}) {
   skity::Bitmap bitmap(1000, 800, skity::AlphaType::kPremul_AlphaType);
-  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap, canvas_options);
   skity::Paint paint;
   paint.SetColor(skity::ColorSetARGB(200, 30, 90, 220));
   paint.SetAntiAlias(true);
@@ -482,8 +477,7 @@ SKITY_BENCH_HAIRLINES(Multiply, kMultiply)
 #ifdef SKITY_SW_ACCEL
 #define SKITY_BENCH_HAIRLINES_LEGACY(name, mode)                            \
   static void BM_SWSolidHairlines##name##_Legacy(benchmark::State& state) { \
-    AccelToggle toggle(false);                                              \
-    DrawHairlines(state, skity::BlendMode::mode);                           \
+    DrawHairlines(state, skity::BlendMode::mode, kLegacyCanvas);            \
   }                                                                         \
   BENCHMARK(BM_SWSolidHairlines##name##_Legacy)->Unit(benchmark::kMicrosecond);
 
@@ -605,7 +599,7 @@ BENCHMARK(BM_SWDrawGradientMultiply)->Unit(benchmark::kMicrosecond);
 #ifdef SKITY_SW_ACCEL
 static void BM_SWDrawGradientMultiplyLegacy(benchmark::State& state) {
   skity::Bitmap bitmap(400, 300, skity::AlphaType::kPremul_AlphaType);
-  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap, kLegacyCanvas);
 
   skity::Paint bg;
   bg.SetColor(skity::ColorSetARGB(255, 200, 180, 160));
@@ -625,7 +619,6 @@ static void BM_SWDrawGradientMultiplyLegacy(benchmark::State& state) {
   paint.SetShader(skity::Shader::MakeLinear(pts, colors, nullptr, 3,
                                             skity::TileMode::kClamp));
 
-  AccelToggle toggle(false);
   for (auto _ : state) {
     canvas->DrawRect(skity::Rect::MakeWH(400.f, 300.f), paint);
   }
