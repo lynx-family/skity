@@ -147,6 +147,7 @@ TEST(HWTextDrawTest, RemapsSlotZeroOnlyForSinglePageAfterMerging) {
   ctx.pipelineLib = gpu.GetPipelineLib();
   ctx.stageBuffer = &stage;
   ctx.static_buffer = &statics;
+  ctx.total_clip_depth = 3;
   TextGeometryData::BatchedTexture textures{};
   GPUTextureDescriptor desc{};
   desc.width = desc.height = atlas.GetConfig().max_texture_size;
@@ -174,6 +175,7 @@ TEST(HWTextDrawTest, RemapsSlotZeroOnlyForSinglePageAfterMerging) {
       ASSERT_TRUE(draw->MergeIfPossible(&other));
     }
     draw->SetScissorBox(Rect::MakeWH(32, 32));
+    draw->SetClipDepth(1);
     const auto state = draw->Prepare(&ctx);
     draw->GenerateCommand(&ctx, state);
     std::vector<uint32_t> counts;
@@ -183,6 +185,18 @@ TEST(HWTextDrawTest, RemapsSlotZeroOnlyForSinglePageAfterMerging) {
     const auto* cmd = pass.GetCommands().front();
     EXPECT_EQ(cmd->instance_count, 2u);
     EXPECT_EQ(cmd->sampler_bindings.size(), 1u);
+    ASSERT_EQ(cmd->uniform_bindings.size(), 1u);
+    const auto& binding = cmd->uniform_bindings.front();
+    ASSERT_EQ(binding.name, "common_slot");
+    const auto* entry = cmd->pipeline->GetBindingGroup(0)->GetEntry(0);
+    auto* common =
+        static_cast<wgx::StructDefinition*>(entry->type_definition.get());
+    const auto* extra = stage.ToInstance<Vec4>(
+        binding.buffer.offset + common->GetMember("extraInfo")->offset);
+    const auto& atlas_desc = textures[expected_pages[0]]->GetDescriptor();
+    EXPECT_FLOAT_EQ(extra->x, 0.25f);
+    EXPECT_FLOAT_EQ(extra->z, 1.f / atlas_desc.width);
+    EXPECT_FLOAT_EQ(extra->w, 1.f / atlas_desc.height);
     ASSERT_EQ(cmd->texture_bindings.size(), expected_pages.size());
     uint32_t slot = 0;
     for (const auto& binding : cmd->texture_bindings) {
@@ -205,6 +219,12 @@ TEST(HWTextDrawTest, RemapsSlotZeroOnlyForSinglePageAfterMerging) {
   check(1, 1, true, {1, 1, 1, 1});
   check(0, 1, true, {0, 1, 1, 1});
   check(1, 0, false, {0, 1, 1, 1});
+  // Make the remapped page distinguishable from page zero and from its
+  // transpose.
+  desc.width = 512;
+  desc.height = 256;
+  textures[1] = gpu.device()->CreateTexture(desc);
+  check(1, 1, false, {1, 1, 1, 1});
   EXPECT_EQ(gpu.device()->shader_function_count(), 3u);
   EXPECT_EQ(gpu.device()->render_pipeline_count(), 2u);
 }

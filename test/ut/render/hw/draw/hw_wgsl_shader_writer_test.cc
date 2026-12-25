@@ -2445,6 +2445,7 @@ TEST(ShaderWriter, TextGeometryEffectsProduceDistinctValidShaders) {
        "color = color.bgra"},
   };
 
+  std::string shared_vs;
   auto check = [&](const TestCase& test, bool single_page) {
     SCOPED_TRACE(single_page);
     SCOPED_TRACE(static_cast<int>(test.effect));
@@ -2467,6 +2468,27 @@ TEST(ShaderWriter, TextGeometryEffectsProduceDistinctValidShaders) {
     EXPECT_NE(vs.find("output.v_txt_index = get_texture_index(uv.x)"),
               std::string::npos);
     EXPECT_NE(vs.find("u & 0x3FFF"), std::string::npos);
+    EXPECT_NE(vs.find("texel_uv: vec2<f32> = get_texture_uv(uv)"),
+              std::string::npos);
+    EXPECT_NE(vs.find("atlas_size_inv: vec2<f32> = common_slot.extraInfo.zw"),
+              std::string::npos);
+    EXPECT_NE(vs.find("output.v_uv = texel_uv * atlas_size_inv"),
+              std::string::npos);
+    if (shared_vs.empty()) {
+      shared_vs = vs;
+    }
+    EXPECT_EQ(vs, shared_vs);
+    const auto varyings = geometry.GetVarings();
+    ASSERT_TRUE(varyings);
+    EXPECT_EQ(varyings->size(), 2u);
+    if (test.effect == skity::TextAtlasEffect::kSDFCoverage) {
+      EXPECT_NE(fs.find("textureDimensions(uTextAtlas0)"), std::string::npos);
+      EXPECT_NE(fs.find("texel_uv: vec2<f32> = input.v_uv * atlas_size"),
+                std::string::npos);
+      EXPECT_NE(fs.find("dFdx(texel_uv), dFdy(texel_uv)"), std::string::npos);
+    } else {
+      EXPECT_EQ(fs.find("textureDimensions("), std::string::npos);
+    }
     EXPECT_EQ(
         fs.find("get_text_atlas_color(0, input.v_uv)") != std::string::npos,
         single_page);
