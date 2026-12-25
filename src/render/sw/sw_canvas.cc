@@ -561,7 +561,7 @@ void SWCanvas::FillGlyphs(uint32_t count, const GlyphID* glyphs,
                           const float* position_x, const float* position_y,
                           const Font& font, const Paint& paint) {
   if (font.GetTypeface()->ContainsColorTable()) {
-    // Color glyphs render from their own RGBA images, unchanged.
+    // Color glyphs render from their own RGBA images.
     std::vector<const GlyphData*> glyphs_data(count);
     font.LoadGlyphPath(glyphs, count, glyphs_data.data());
     for (uint32_t k = 0; k < count; k++) {
@@ -594,8 +594,12 @@ void SWCanvas::FillGlyphs(uint32_t count, const GlyphID* glyphs,
           row_bytes, glyph_bitmap.width, glyph_bitmap.height,
           AlphaType::kPremul_AlphaType, ToColorType(glyph_bitmap.format));
 
+      // The glyph is its own source color, as on the GPU: only the paint
+      // alpha, color filter and blend mode apply to it.
       Paint bitmap_paint;
       bitmap_paint.SetAlphaF(paint.GetAlphaF());
+      bitmap_paint.SetColorFilter(paint.GetColorFilter());
+      bitmap_paint.SetBlendMode(paint.GetBlendMode());
       this->DrawImage(Image::MakeImage(pixmap),
                       skity::Rect::MakeXYWH(x, y, w, h), &bitmap_paint);
     }
