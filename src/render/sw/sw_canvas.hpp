@@ -58,8 +58,15 @@ class SWCanvas : public Canvas {
   };
 
  public:
-  explicit SWCanvas(Bitmap* bitmap);
+  explicit SWCanvas(Bitmap* bitmap, const SoftwareCanvasOptions& options = {});
   ~SWCanvas() override = default;
+
+  // The settings this canvas was created with; a layer canvas takes them
+  // over from its parent.
+  bool AccelEnabled() const { return accel_enabled_; }
+
+  // Threads this canvas may draw with, resolved: never less than 1.
+  uint32_t ThreadCount() const { return thread_count_; }
 
  protected:
   void OnDrawLine(float x0, float y0, float x1, float y1,
@@ -231,6 +238,10 @@ class SWCanvas : public Canvas {
 
  private:
   Bitmap* bitmap_;
+  // The creation-time settings (SoftwareCanvasOptions); every draw reads
+  // them from here.
+  bool accel_enabled_ = true;
+  uint32_t thread_count_ = 1;
   // TODO(tangruiwen) state can use copy on write time template
   std::vector<State> state_stack_;
   std::vector<std::unique_ptr<LayerState>> layer_stack_;

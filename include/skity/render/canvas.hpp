@@ -5,6 +5,7 @@
 #ifndef INCLUDE_SKITY_RENDER_CANVAS_HPP
 #define INCLUDE_SKITY_RENDER_CANVAS_HPP
 
+#include <cstdint>
 #include <memory>
 #include <skity/geometry/rect.hpp>
 #include <skity/graphic/image.hpp>
@@ -24,6 +25,26 @@ class TextBlob;
 class Font;
 
 constexpr Rect kMaxCullRect = Rect::MakeLTRB(-1E9F, -1E9F, 1E9F, 1E9F);
+
+/**
+ * Settings of a software (CPU) canvas. They are fixed when the canvas is
+ * created; the canvas of a layer takes them over from its parent.
+ */
+struct SoftwareCanvasOptions {
+  /**
+   * Whether the SIMD accelerator may be used on this canvas. Off makes the
+   * canvas take the scalar drawing paths of the same binary, for A/B
+   * comparisons. Builds without the accelerator always take them.
+   */
+  bool enable_accelerator = true;
+
+  /**
+   * Number of threads this canvas may use to draw in parallel. The default 1
+   * keeps every draw on the calling thread. 0 picks the hardware thread count,
+   * or 1 when it is unknown.
+   */
+  uint32_t thread_count = 1;
+};
 
 /**
  * @class Canvas
@@ -355,6 +376,13 @@ class SKITY_API Canvas {
   Rect GetLocalClipBounds() const;
 
   static std::unique_ptr<Canvas> MakeSoftwareCanvas(Bitmap* bitmap);
+
+  /**
+   * Creates a software canvas with the given settings; the overload above
+   * uses the defaults.
+   */
+  static std::unique_ptr<Canvas> MakeSoftwareCanvas(
+      Bitmap* bitmap, const SoftwareCanvasOptions& options);
 
   bool QuickReject(const Rect& rect) const;
 
