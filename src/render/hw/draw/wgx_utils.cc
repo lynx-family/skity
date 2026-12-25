@@ -128,7 +128,8 @@ fn get_vertex_position(a_pos: vec2<f32>, cs: CommonSlot) -> vec4<f32> {
 }
 
 bool SetupCommonInfo(const wgx::BindGroupEntry* entry, const Matrix& mvp,
-                     const Matrix& user_transform, float clip_depth) {
+                     const Matrix& user_transform, float clip_depth,
+                     Vec2 geometry_info) {
   if (entry == nullptr || entry->type_definition == nullptr ||
       entry->type_definition->name != "CommonSlot") {
     return false;
@@ -141,13 +142,14 @@ bool SetupCommonInfo(const wgx::BindGroupEntry* entry, const Matrix& mvp,
   common_info->GetMember("userTransform")
       ->type->SetData(&user_transform, sizeof(Matrix));
   common_info->GetMember("extraInfo")
-      ->type->SetData(std::array<float, 4>{clip_depth, 0.f, 0.f, 0.f});
+      ->type->SetData(Vec4{clip_depth, 0.f, geometry_info.x, geometry_info.y});
 
   return true;
 }
 
 bool UploadCommonInfo(Command* cmd, HWDrawContext* context,
-                      const Matrix& transform, float clip_depth) {
+                      const Matrix& transform, float clip_depth,
+                      Vec2 geometry_info) {
   if (cmd->pipeline == nullptr) {
     return false;
   }
@@ -158,7 +160,8 @@ bool UploadCommonInfo(Command* cmd, HWDrawContext* context,
   }
 
   auto* entry = group->GetEntry(0);
-  if (!SetupCommonInfo(entry, context->mvp, transform, clip_depth)) {
+  if (!SetupCommonInfo(entry, context->mvp, transform, clip_depth,
+                       geometry_info)) {
     return false;
   }
 
