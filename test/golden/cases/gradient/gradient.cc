@@ -225,6 +225,46 @@ TEST(GradientGolden, RadialGradient) {
   EXPECT_TRUE(CompareGradientGolden(recorder, 300, 300, "radial_gradient.png"));
 }
 
+TEST(GradientGolden, SweepGradient) {
+  static constexpr float kCaseSize = 300;
+
+  skity::Vec4 colors[] = {skity::Color4fFromColor(skity::Color_RED),
+                          skity::Color4fFromColor(skity::Color_GREEN),
+                          skity::Color4fFromColor(skity::Color_BLUE),
+                          skity::Color4fFromColor(skity::Color_YELLOW)};
+  float positions[] = {0.f, 0.3f, 0.7f, 1.f};
+
+  // Partial arcs exercise the bias/scale pair (MakeSweepFull: bias = -t0,
+  // scale = 1/(t1 - t0)); the full arc and the mirrored tiles pin the
+  // angle domain and the wrap seam.
+  skity::Paint paint;
+  paint.SetAntiAlias(true);
+  paint.SetStyle(skity::Paint::kFill_Style);
+
+  skity::PictureRecorder recorder;
+  recorder.BeginRecording(skity::Rect::MakeWH(kCaseSize, kCaseSize));
+  auto canvas = recorder.GetRecordingCanvas();
+
+  paint.SetShader(skity::Shader::MakeSweep(
+      80.f, 80.f, 0.f, 360.f, colors, positions, 4, skity::TileMode::kClamp));
+  canvas->DrawRect(skity::Rect::MakeXYWH(0, 0, 150, 150), paint);
+
+  paint.SetShader(skity::Shader::MakeSweep(
+      230.f, 80.f, 45.f, 315.f, colors, positions, 4, skity::TileMode::kClamp));
+  canvas->DrawRect(skity::Rect::MakeXYWH(150, 0, 150, 150), paint);
+
+  paint.SetShader(skity::Shader::MakeSweep(
+      80.f, 230.f, 0.f, 360.f, colors, nullptr, 4, skity::TileMode::kMirror));
+  canvas->DrawRect(skity::Rect::MakeXYWH(0, 150, 150, 150), paint);
+
+  paint.SetShader(skity::Shader::MakeSweep(230.f, 230.f, 0.f, 360.f, colors,
+                                           positions, 4,
+                                           skity::TileMode::kRepeat));
+  canvas->DrawRect(skity::Rect::MakeXYWH(150, 150, 150, 150), paint);
+
+  EXPECT_TRUE(CompareGradientGolden(recorder, 300, 300, "sweep_gradient.png"));
+}
+
 TEST(GradientGolden, RadialGradient2) {
   static constexpr float kCaseSize = 300;
 
