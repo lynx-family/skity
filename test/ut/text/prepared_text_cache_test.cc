@@ -322,7 +322,8 @@ TEST_F(PreparedTextCacheTest, ReplayedBatchMatchesDirectRunAndStaysOwned) {
    public:
     explicit AppendingTarget(const GlyphRect* expected) : expected_(expected) {}
     bool TryAppendDirect(const DirectGlyphDraw& incoming) override {
-      EXPECT_EQ(incoming.quads.data(), expected_);
+      EXPECT_EQ(incoming.batch.quads.data(), expected_);
+      EXPECT_EQ(incoming.batch.used_texture_mask, 1u);
       ++appends;
       return true;
     }
@@ -621,11 +622,12 @@ TEST_F(PreparedTextCacheTest, NestedReplayCannotOverwriteBorrowedQuads) {
   class Target final : public RecordingGlyphDrawTarget {
    public:
     bool TryAppendDirect(const DirectGlyphDraw& incoming) override {
-      const auto original = incoming.quads;
+      const auto original = incoming.batch.quads;
+      EXPECT_EQ(incoming.batch.used_texture_mask, 1u);
       nested();
-      EXPECT_EQ(original.size(), incoming.quads.size());
+      EXPECT_EQ(original.size(), incoming.batch.quads.size());
       EXPECT_EQ(original.front().vertex_coord,
-                incoming.quads.front().vertex_coord);
+                incoming.batch.quads.front().vertex_coord);
       return true;
     }
     std::function<void()> nested;

@@ -33,9 +33,10 @@ void AppendColorSpan(TextGeometryData& data, TextGeometryData::ColorSpan span) {
   }
 }
 
-void AppendGlyphs(TextGeometryData& data,
-                  const std::vector<GlyphRect>& glyph_rects,
+void AppendGlyphs(TextGeometryData& data, const AtlasGlyphBatch& batch,
                   const Matrix& glyph_transform, const Paint& paint) {
+  data.used_texture_mask |= batch.used_texture_mask;
+  const auto& glyph_rects = batch.quads;
   auto& quads = data.quads;
   if (glyph_transform.IsIdentity()) {
     quads.insert(quads.end(), glyph_rects.begin(), glyph_rects.end());
@@ -59,7 +60,7 @@ void AppendGlyphs(TextGeometryData& data,
 
 HWDynamicTextDraw::HWDynamicTextDraw(Matrix draw_transform,
                                      const Matrix& glyph_transform,
-                                     const std::vector<GlyphRect>& glyph_rects,
+                                     const AtlasGlyphBatch& batch,
                                      const Paint& paint,
                                      TextGeometryData::BatchedTexture textures,
                                      std::shared_ptr<GPUSampler> sampler,
@@ -72,7 +73,7 @@ HWDynamicTextDraw::HWDynamicTextDraw(Matrix draw_transform,
       shader_local_matrix_(
           paint.GetShader() ? paint.GetShader()->GetLocalMatrix() : Matrix{}),
       is_stroke_(is_stroke) {
-  AppendGlyphs(geometry_data_, glyph_rects, glyph_transform, paint);
+  AppendGlyphs(geometry_data_, batch, glyph_transform, paint);
 }
 
 void HWDynamicTextDraw::OnGenerateDrawStep(ArrayList<HWDrawStep*, 2>& steps,
@@ -146,7 +147,7 @@ bool HWDynamicTextDraw::TryAppendDirect(const DirectGlyphDraw& draw) {
                     draw.textures, draw.sampler, std::nullopt, draw.paint)) {
     return false;
   }
-  AppendGlyphs(geometry_data_, draw.quads, draw.params.quad_transform,
+  AppendGlyphs(geometry_data_, draw.batch, draw.params.quad_transform,
                draw.paint);
   return true;
 }
@@ -161,6 +162,7 @@ bool HWDynamicTextDraw::OnMergeIfPossible(HWDraw* draw) {
     return false;
   }
 
+  data.used_texture_mask |= other_data.used_texture_mask;
   data.quads.insert(data.quads.end(), other_data.quads.begin(),
                     other_data.quads.end());
   AppendColorSpan(data, std::move(other_data.first_span));

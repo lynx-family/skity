@@ -49,7 +49,11 @@ struct HWGeometryFSKeyType {
     kTextSDF = kFragmentOnlyStart + 2,
     kTextColor = kFragmentOnlyStart + 3,
     kTextColorSwizzleRB = kFragmentOnlyStart + 4,
-    kLast = kTextColorSwizzleRB,
+    kTextA8SinglePage = kFragmentOnlyStart + 5,
+    kTextSDFSinglePage = kFragmentOnlyStart + 6,
+    kTextColorSinglePage = kFragmentOnlyStart + 7,
+    kTextColorSwizzleRBSinglePage = kFragmentOnlyStart + 8,
+    kLast = kTextColorSwizzleRBSinglePage,
   };
 };
 static_assert(HWGeometryKeyType::Value::kLast <

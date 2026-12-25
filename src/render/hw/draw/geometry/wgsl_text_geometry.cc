@@ -18,6 +18,15 @@ namespace {
 
 constexpr HWFunctionBaseKey kHasLayerToLocal = 1;
 
+std::optional<uint32_t> SingleTextureIndex(const TextGeometryData& data) {
+  for (uint32_t i = 0; i < data.textures.size(); ++i) {
+    if (data.used_texture_mask == (1u << i)) {
+      return i;
+    }
+  }
+  return std::nullopt;
+}
+
 struct Instance {
   Vec4 vertex_coord;
   Vec4 texture_coord;
@@ -36,7 +45,8 @@ WGSLTextGeometry::WGSLTextGeometry(const TextGeometryData& data)
                        data.effect == TextAtlasEffect::kColorSwizzleRB)
                           ? Flags::kAffectsFragmentColor
                           : 0)),
-      data_(data) {}
+      data_(data),
+      single_texture_index_(SingleTextureIndex(data)) {}
 
 std::vector<GPUVertexBufferLayout> WGSLTextGeometry::GetBufferLayout() {
   return std::vector<GPUVertexBufferLayout>{
@@ -83,13 +93,18 @@ HWFunctionBaseKey WGSLTextGeometry::GetMainKey() const {
 HWFunctionBaseKey WGSLTextGeometry::GetFSSubKey() const {
   switch (data_.effect) {
     case TextAtlasEffect::kA8Coverage:
-      return HWGeometryFSKeyType::kTextA8;
+      return single_texture_index_ ? HWGeometryFSKeyType::kTextA8SinglePage
+                                   : HWGeometryFSKeyType::kTextA8;
     case TextAtlasEffect::kSDFCoverage:
-      return HWGeometryFSKeyType::kTextSDF;
+      return single_texture_index_ ? HWGeometryFSKeyType::kTextSDFSinglePage
+                                   : HWGeometryFSKeyType::kTextSDF;
     case TextAtlasEffect::kColor:
-      return HWGeometryFSKeyType::kTextColor;
+      return single_texture_index_ ? HWGeometryFSKeyType::kTextColorSinglePage
+                                   : HWGeometryFSKeyType::kTextColor;
     case TextAtlasEffect::kColorSwizzleRB:
-      return HWGeometryFSKeyType::kTextColorSwizzleRB;
+      return single_texture_index_
+                 ? HWGeometryFSKeyType::kTextColorSwizzleRBSinglePage
+                 : HWGeometryFSKeyType::kTextColorSwizzleRB;
   }
   return HWGeometryFSKeyType::kNone;
 }
@@ -190,16 +205,22 @@ void WGSLTextGeometry::WriteFSUniforms(std::stringstream& ss) const {
 )";
 }
 
+const char* WGSLTextGeometry::AtlasSample() const {
+  // Keep the four texture references for binding reflection. A literal page
+  // lets the fragment compiler fold the selection without changing the VS.
+  return single_texture_index_
+             ? "get_text_atlas_color(0, input.v_uv)"
+             : "get_text_atlas_color(input.v_txt_index, input.v_uv)";
+}
+
 void WGSLTextGeometry::WriteFSColor(std::stringstream& ss) const {
   if (data_.effect != TextAtlasEffect::kColor &&
       data_.effect != TextAtlasEffect::kColorSwizzleRB) {
     return;
   }
 
-  ss << R"(
-  let text_paint_alpha: f32 = color.a;
-  color = get_text_atlas_color(input.v_txt_index, input.v_uv);
-)";
+  ss << "  let text_paint_alpha: f32 = color.a;\n";
+  ss << "  color = " << AtlasSample() << ";\n";
   if (data_.effect == TextAtlasEffect::kColorSwizzleRB) {
     ss << "  color = color.bgra;\n";
   }
@@ -208,12 +229,10 @@ void WGSLTextGeometry::WriteFSColor(std::stringstream& ss) const {
 
 void WGSLTextGeometry::WriteFSAlphaMask(std::stringstream& ss) const {
   if (data_.effect == TextAtlasEffect::kA8Coverage) {
-    ss << R"(
-  mask_alpha = get_text_atlas_color(input.v_txt_index, input.v_uv).r;
-)";
+    ss << "  mask_alpha = " << AtlasSample() << ".r;\n";
   } else if (data_.effect == TextAtlasEffect::kSDFCoverage) {
+    ss << "  var distance: f32 = " << AtlasSample() << ".r;\n";
     ss << R"(
-  var distance: f32 = get_text_atlas_color(input.v_txt_index, input.v_uv).r;
   distance = 7.96875 * (distance - 0.5019608);
 
   var dist_grad:vec2<f32> = vec2<f32>(dFdx(distance), dFdy(distance));
@@ -305,7 +324,9 @@ void WGSLTextGeometry::PrepareCMD(Command* cmd, HWDrawContext* context,
     UploadBindGroup(geometry_group->group, entry, cmd, context);
   }
 
-  if (data_.textures[0] == nullptr) {
+  // Only slot zero is remapped. Later slots keep their normal fallback.
+  size_t texture_index = single_texture_index_.value_or(0);
+  if (data_.textures[texture_index] == nullptr) {
     return;
   }
   auto sampler_entry = geometry_group->GetEntry(0);
@@ -315,20 +336,17 @@ void WGSLTextGeometry::PrepareCMD(Command* cmd, HWDrawContext* context,
   }
   UploadBindGroup(geometry_group->group, sampler_entry, cmd, data_.sampler);
 
-  std::shared_ptr<GPUTexture> last_texture;
   for (size_t i = 0; i < data_.textures.size(); ++i) {
     auto texture_entry = geometry_group->GetEntry(i + 1);
     if (texture_entry == nullptr ||
         texture_entry->type != wgx::BindingType::kTexture) {
       return;
     }
-    if (data_.textures[i] != nullptr) {
-      last_texture = data_.textures[i];
+    if (i > 0 && data_.textures[i]) {
+      texture_index = i;
     }
-    if (last_texture == nullptr) {
-      return;
-    }
-    UploadBindGroup(geometry_group->group, texture_entry, cmd, last_texture);
+    UploadBindGroup(geometry_group->group, texture_entry, cmd,
+                    data_.textures[texture_index]);
   }
 }
 

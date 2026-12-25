@@ -292,12 +292,6 @@ void PrecompileTextStep(HWDrawStepContext* ctx, const Paint& paint, bool sdf,
 
   const auto blend_plan = ResolvePrecompileBlendPlan(
       ctx->context, paint.GetBlendMode(), has_fragment_mask, source_is_opaque);
-  auto* data = arena->Make<TextGeometryData>();
-  data->effect = effect;
-  if (paint.GetShader() != nullptr && !emoji) {
-    data->layer_to_local = Matrix{};
-  }
-  auto* geometry = arena->Make<WGSLTextGeometry>(*data);
   HWWGSLFragment* fragment = nullptr;
   if (paint.GetShader() != nullptr &&
       paint.GetShader()->AsGradient(nullptr) == Shader::GradientType::kNone) {
@@ -310,8 +304,19 @@ void PrecompileTextStep(HWDrawStepContext* ctx, const Paint& paint, bool sdf,
         ctx->context, paint, paint.GetStyle() == Paint::kStroke_Style, false);
   }
   ConfigureShadingFragment(ctx->context, paint, blend_plan, fragment);
-  auto* step = arena->Make<ColorStep>(geometry, fragment, CoverageType::kNone);
-  PrecompileStepWithPlan(step, ctx, blend_plan);
+
+  TextGeometryData data;
+  data.effect = effect;
+  if (paint.GetShader() != nullptr && !emoji) {
+    data.layer_to_local = Matrix{};
+  }
+  // One representative mask per shader variant, without allocating an atlas.
+  for (auto mask : {0b0001, 0b1111}) {
+    data.used_texture_mask = mask;
+    WGSLTextGeometry geometry(data);
+    ColorStep step(&geometry, fragment, CoverageType::kNone);
+    PrecompileStepWithPlan(&step, ctx, blend_plan);
+  }
 }
 
 }  // namespace

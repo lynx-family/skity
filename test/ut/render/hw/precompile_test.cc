@@ -1853,8 +1853,8 @@ TEST(PrecompileDrawTest, TextPrecompilesDefaultBlendPlan) {
   const auto pipeline_count = device->render_pipeline_count();
   precompile_context->PrecompileDraw(PrecompileDrawType::kDrawText, paint);
 
-  // Precompile only the normal texture-copy plan for this device.
-  EXPECT_EQ(device->render_pipeline_count() - pipeline_count, 1u);
+  // Both page variants use the normal texture-copy plan for this device.
+  EXPECT_EQ(device->render_pipeline_count() - pipeline_count, 2u);
 }
 
 TEST(PrecompileDrawTest, SupportsGradientTextDraw) {
@@ -1884,6 +1884,7 @@ TEST(PrecompileDrawTest, SupportsTextureTextDrawWithoutGPUResources) {
   PrecompileDraw(context, false, PrecompileDrawType::kDrawText, paint);
 
   EXPECT_TRUE(device->HasFragmentFunctionLabel("FS_Texture_TextA8"));
+  EXPECT_TRUE(device->HasFragmentFunctionLabel("FS_Texture_TextA8SinglePage"));
   EXPECT_EQ(device->texture_count(), 0u);
   EXPECT_EQ(device->sampler_count(), 0u);
 }
@@ -1896,8 +1897,10 @@ TEST(PrecompileDrawTest, SupportsSDFTextDraw) {
   Paint paint;
   PrecompileDraw(context, false, PrecompileDrawType::kDrawSDFText, paint);
 
-  EXPECT_GT(device->shader_function_count(), 0u);
-  EXPECT_GT(device->render_pipeline_count(), 0u);
+  EXPECT_TRUE(device->HasFragmentFunctionLabel("FS_SolidVertexColor_TextSDF"));
+  EXPECT_TRUE(device->HasFragmentFunctionLabel(
+      "FS_SolidVertexColor_TextSDFSinglePage"));
+  EXPECT_EQ(device->render_pipeline_count(), 2u);
   EXPECT_EQ(device->texture_count(), 0u);
   EXPECT_EQ(device->sampler_count(), 0u);
 }
@@ -1940,8 +1943,8 @@ TEST(PrecompileDrawTest, EmojiPrecompilesDefaultBlendPlan) {
   const auto pipeline_count = device->render_pipeline_count();
   PrecompileDraw(context, false, PrecompileDrawType::kDrawEmojiText, paint);
 
-  // RGBA and BGRA each precompile the normal texture-copy plan.
-  EXPECT_EQ(device->render_pipeline_count() - pipeline_count, 2u);
+  // RGBA and BGRA each precompile both page variants for texture copy.
+  EXPECT_EQ(device->render_pipeline_count() - pipeline_count, 4u);
 }
 
 TEST(PrecompileDrawTest, SupportsGradientEmojiTextDraw) {

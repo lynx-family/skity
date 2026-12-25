@@ -104,8 +104,7 @@ bool RecordAtlasBatch(Atlas& atlas, const AtlasGlyphBatch& batch,
       !paint.GetMaskFilter() && !paint.GetPathEffect();
   if (direct) {
     // A fill-only draw already selects its source color and color space.
-    if (target.TryAppendDirect(
-            {params, batch.quads, paint, textures, sampler})) {
+    if (target.TryAppendDirect({params, batch, paint, textures, sampler})) {
       return true;
     }
   }
@@ -130,8 +129,8 @@ bool RecordAtlasBatch(Atlas& atlas, const AtlasGlyphBatch& batch,
 
   // Only a new draw takes a copy of the bindings, moved into its geometry.
   auto* draw = context.arena.Make<HWDynamicTextDraw>(
-      params.draw_transform, params.quad_transform, batch.quads, draw_paint,
-      textures, sampler, effect, is_stroke, layer_to_local);
+      params.draw_transform, params.quad_transform, batch, draw_paint, textures,
+      sampler, effect, is_stroke, layer_to_local);
   draw->SetDirectAppendEnabled(direct);
   target.SubmitAtlas({draw, paint.ComputeFastBounds(params.layer_bounds),
                       paint.GetBlendMode(), has_coverage,
