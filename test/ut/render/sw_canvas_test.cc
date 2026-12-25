@@ -2066,3 +2066,20 @@ TEST(SWCanvas, GradientHardStopTakesTheColorAfterIt) {
   EXPECT_EQ(bitmap.GetPixel(15, 4), skity::Color_WHITE);
   EXPECT_EQ(bitmap.GetPixel(63, 4), skity::Color_WHITE);
 }
+
+// A smooth table goes through the accelerated gradient lookup, where a hard
+// stop keeps the scalar brush. The clamped end of the gradient is the last
+// stop exactly, as with the scalar brush: the pixel on t = 1 as well as
+// everything past it.
+TEST(SWCanvas, GradientClampedEndTakesTheLastColor) {
+  const skity::Vec4 stops[2] = {{0.f, 0.f, 1.f, 1.f}, {1.f, 0.f, 0.f, 1.f}};
+  skity::Bitmap bitmap(64, 8, skity::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  DrawLinearStops(&bitmap, stops, nullptr, 2);
+
+  // Blue fading to red up to x = 30, red from x = 31 (t = 1) on.
+  EXPECT_NE(bitmap.GetPixel(30, 4), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(31, 4), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(32, 4), skity::Color_RED);
+  EXPECT_EQ(bitmap.GetPixel(63, 4), skity::Color_RED);
+}
