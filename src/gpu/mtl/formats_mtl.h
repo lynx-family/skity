@@ -36,6 +36,8 @@ constexpr MTLPixelFormat ToMTLTextureFormat(GPUTextureFormat format) {
       return MTLPixelFormatRGBA8Unorm;
     case GPUTextureFormat::kRGBA16Uint:
       return MTLPixelFormatRGBA16Uint;
+    case GPUTextureFormat::kRGBA32Float:
+      return MTLPixelFormatRGBA32Float;
     case GPUTextureFormat::kBGRA8Unorm:
       return MTLPixelFormatBGRA8Unorm;
     case GPUTextureFormat::kStencil8:

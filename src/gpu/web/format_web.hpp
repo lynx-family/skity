@@ -60,6 +60,8 @@ constexpr WGPUTextureFormat ToWGPUTextureFormat(GPUTextureFormat format) {
       return WGPUTextureFormat_RGBA8Unorm;
     case GPUTextureFormat::kRGBA16Uint:
       return WGPUTextureFormat_RGBA16Uint;
+    case GPUTextureFormat::kRGBA32Float:
+      return WGPUTextureFormat_RGBA32Float;
     case GPUTextureFormat::kBGRA8Unorm:
       return WGPUTextureFormat_BGRA8Unorm;
     case GPUTextureFormat::kStencil8:
