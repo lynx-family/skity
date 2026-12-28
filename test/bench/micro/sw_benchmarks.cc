@@ -358,7 +358,8 @@ BENCHMARK(BM_SWDrawImageScaledLinearLegacy)->Unit(benchmark::kMicrosecond);
 // the fetch goes through the kernels and the blend through the Multiply
 // engine; the _Legacy arm runs the scalar sampler and blend per pixel.
 static void DrawImageMultiply(benchmark::State& state,
-                              const skity::SoftwareCanvasOptions& options) {
+                              const skity::SoftwareCanvasOptions& options,
+                              bool color_filter = false) {
   skity::Bitmap source(512, 512, skity::AlphaType::kPremul_AlphaType);
   auto source_canvas = skity::Canvas::MakeSoftwareCanvas(&source);
   source_canvas->Clear(skity::Color_WHITE);
@@ -371,6 +372,11 @@ static void DrawImageMultiply(benchmark::State& state,
   canvas->DrawImage(image, skity::Rect::MakeWH(512.f, 512.f));
   skity::Paint paint;
   paint.SetBlendMode(skity::BlendMode::kMultiply);
+  if (color_filter) {
+    // A blend filter: the kernels composite it over each row themselves.
+    paint.SetColorFilter(skity::ColorFilters::Blend(
+        skity::ColorSetARGB(180, 60, 140, 220), skity::BlendMode::kSrcATop));
+  }
   skity::SamplingOptions sampling{skity::FilterMode::kLinear,
                                   skity::MipmapMode::kNone};
   for (auto _ : state) {
@@ -388,6 +394,19 @@ static void BM_SWDrawImageMultiplyLegacy(benchmark::State& state) {
   DrawImageMultiply(state, kLegacyCanvas);
 }
 BENCHMARK(BM_SWDrawImageMultiplyLegacy)->Unit(benchmark::kMicrosecond);
+
+// The same draw under a blend color filter: the row is filtered through the
+// solid kernels before the blend; the _Legacy arm filters per pixel.
+static void BM_SWDrawImageMultiplyColorFilter(benchmark::State& state) {
+  DrawImageMultiply(state, {}, true);
+}
+BENCHMARK(BM_SWDrawImageMultiplyColorFilter)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawImageMultiplyColorFilterLegacy(benchmark::State& state) {
+  DrawImageMultiply(state, kLegacyCanvas, true);
+}
+BENCHMARK(BM_SWDrawImageMultiplyColorFilterLegacy)
+    ->Unit(benchmark::kMicrosecond);
 
 // The 1:1 draw of BM_SWDrawBigImage with the kernels disabled, for the
 // accelerator's end-to-end effect on a plain blit.

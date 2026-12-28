@@ -4,6 +4,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
+
 #ifdef SKITY_SW_ACCEL
 
 #include <stdint.h>
@@ -11,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <skity/effect/color_filter.hpp>
 #include <skity/effect/shader.hpp>
 #include <skity/graphic/bitmap.hpp>
 #include <skity/graphic/paint.hpp>
@@ -2023,6 +2026,198 @@ TEST(SWAccel, ImageOneToOneBlitsMatchLegacyChain) {
   }
 }
 
+// The paint's color filter runs on the materialized rows: after the
+// sampler's premul and paint-alpha folds, before the blend, the brush's
+// order. A blend filter composites its color over the row - a kernel at full
+// coverage, the brush's formula per pixel on a partially covered span - and
+// any other filter is the row callback. So every mode must equal the
+// reference of the filtered words: bit-exact on partial spans, and on full
+// spans within the engines' rounding of the filter (the solid kernels'
+// scalar twin; kSrcOver takes the exact row kernel) and of the blend. The
+// draws are 1:1 and sampled, so both kinds of source row are filtered.
+void ScaleRowAlpha(uint32_t* row, size_t count, const void* ctx) {
+  const auto scale = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(ctx));
+  for (size_t i = 0; i < count; i++) {
+    row[i] = skity::PMColorSwapRB(
+        skity::PMColorMul(skity::PMColorSwapRB(row[i]),
+                          skity::ColorSetARGB(scale, scale, scale, scale)));
+  }
+}
+
+TEST(SWAccel, ImageRowsTakeTheColorFilter) {
+  using skity::sw_accel::ColorFilterKind;
+  using skity::sw_accel::ColorFilterParams;
+  // Translucent filter colors, premultiplied like the brush stores them. The
+  // first one's alpha is the single value at which the coeff engine's
+  // truncating SrcOver agrees with the exact one on every input; the second
+  // one tells the two apart.
+  const uint32_t filter_colors[] = {
+      skity::ColorToPMColor(skity::ColorSetARGB(0x80, 0x60, 0x80, 0xa0)),
+      skity::ColorToPMColor(skity::ColorSetARGB(0x66, 0x60, 0x80, 0xa0))};
+  const auto blend = [](skity::BlendMode mode, uint32_t color) {
+    ColorFilterParams cf{};
+    cf.kind = ColorFilterKind::kBlend;
+    cf.blend_color_pm = color;
+    cf.blend_mode = mode;
+    return cf;
+  };
+  const ColorFilterParams callback_cf = [] {
+    ColorFilterParams cf{};
+    cf.kind = ColorFilterKind::kCallback;
+    cf.callback = &ScaleRowAlpha;
+    cf.callback_ctx =
+        reinterpret_cast<const void*>(static_cast<uintptr_t>(0x5a));
+    return cf;
+  }();
+  const ColorFilterParams filters[] = {
+      blend(skity::BlendMode::kSrcOver, filter_colors[0]),
+      blend(skity::BlendMode::kSrcOver, filter_colors[1]),
+      // A coefficient mode whose engine truncates.
+      blend(skity::BlendMode::kSrcIn, filter_colors[0]),
+      blend(skity::BlendMode::kModulate, filter_colors[0]),
+      blend(skity::BlendMode::kPlus, filter_colors[0]),
+      callback_cf,
+  };
+  // The filter's result for one sampled pixel, as the brush computes it.
+  auto filter_word = [](const ColorFilterParams& filter, uint32_t src_pm,
+                        bool full) {
+    if (filter.kind != ColorFilterKind::kBlend) {
+      uint32_t word = skity::PMColorSwapRB(src_pm);
+      filter.callback(&word, 1, filter.callback_ctx);
+      return skity::PMColorSwapRB(word);
+    }
+    if (full && filter.blend_mode != skity::BlendMode::kSrcOver) {
+      // The solid kernels' scalar twin, which truncates a few modes.
+      return skity::sw_accel::CoeffBlendPM(filter.blend_color_pm, src_pm,
+                                           filter.blend_mode);
+    }
+    return skity::PorterDuffBlend(filter.blend_color_pm, src_pm,
+                                  filter.blend_mode);
+  };
+
+  skity::Bitmap texture(37, 23, skity::AlphaType::kPremul_AlphaType);
+  uint32_t state = 0x7e11a2u;
+  for (uint32_t y = 0; y < 23; y++) {
+    for (uint32_t x = 0; x < 37; x++) {
+      const uint32_t alpha = ((x * 7 + y * 5) % 8) * 36;
+      const uint32_t hash = NextRandom(state);
+      texture.SetPixel(x, y,
+                       skity::ColorSetARGB(alpha, hash % (alpha + 1),
+                                           (hash >> 8) % (alpha + 1),
+                                           (hash >> 16) % (alpha + 1)));
+    }
+  }
+  const float w = static_cast<float>(texture.Width());
+  const float h = static_cast<float>(texture.Height());
+  const skity::TileMode tile = skity::TileMode::kClamp;
+  // A 1:1 draw, a sampled one, and the 1:1 one at full alpha, where a
+  // premultiplied texture row is the filter's input as is.
+  const float matrices[2][6] = {{1.f / w, 0.f, -3.f / w, 0.f, 1.f / h, 2.f / h},
+                                {0.08f, 0.004f, -0.1f, 0.11f, 0.006f, -0.25f}};
+  struct Scene {
+    const float* m;
+    uint8_t alpha;
+  };
+  const Scene scenes[] = {
+      {matrices[0], 150}, {matrices[1], 150}, {matrices[0], 255}};
+  const std::vector<Span> random_spans = RandomSpans(state);
+
+  for (const Scene& scene : scenes) {
+    const float* m = scene.m;
+    const skity::sw_accel::ImageParams base = MakeImageParams(
+        &texture, m, tile, tile, skity::FilterMode::kNearest, scene.alpha);
+    std::vector<uint32_t> src(kWidth * kHeight);
+    for (int32_t y = 0; y < kHeight; y++) {
+      for (int32_t x = 0; x < kWidth; x++) {
+        src[static_cast<size_t>(y) * kWidth + x] =
+            ImagePixelRef(&texture, m, tile, tile, skity::FilterMode::kNearest,
+                          x, y, scene.alpha);
+      }
+    }
+    for (const ColorFilterParams& filter : filters) {
+      skity::sw_accel::ImageParams p = base;
+      p.color_filter = filter;
+      for (BlendMode mode : AllBlendModes()) {
+        // Pass 0 at full coverage, pass 1 with partial spans.
+        for (int pass = 0; pass < 2; pass++) {
+          std::vector<Span> spans = random_spans;
+          for (Span& span : spans) {
+            span.cover = pass == 0 ? 255 : 1 + span.cover % 254;
+          }
+          std::vector<uint32_t> actual(kWidth * kHeight);
+          for (auto& px : actual) {
+            px = RandomColor(state);
+          }
+          std::vector<uint32_t> expect = actual;
+          std::vector<int32_t> tolerance(kWidth * kHeight, 0);
+          ASSERT_TRUE(skity::sw_accel::FillImageSpans(
+              p, mode, reinterpret_cast<uint8_t*>(actual.data()), kWidth * 4,
+              kWidth, kHeight, spans.data(), spans.size()));
+          for (const Span& span : spans) {
+            int32_t x = span.x;
+            int32_t y = span.y;
+            int32_t len = span.len;
+            if (y < 0 || y >= kHeight || x >= kWidth || len <= 0) {
+              continue;
+            }
+            if (x < 0) {
+              len += x;
+              x = 0;
+            }
+            if (x + len > kWidth) {
+              len = kWidth - x;
+            }
+            if (len <= 0) {
+              continue;
+            }
+            const uint8_t cover = static_cast<uint8_t>(span.cover);
+            const bool row_blended =
+                mode == BlendMode::kSrc || mode == BlendMode::kSrcOver;
+            const int32_t span_tolerance = cover != 255 || row_blended     ? 0
+                                           : mode == BlendMode::kSoftLight ? 2
+                                           : mode >= BlendMode::kOverlay   ? 1
+                                                                           : 0;
+            for (int32_t i = 0; i < len; i++) {
+              const size_t idx = static_cast<size_t>(y) * kWidth + x + i;
+              const uint32_t filtered =
+                  filter_word(filter, src[idx], cover == 255);
+              expect[idx] =
+                  cover == 255 && !row_blended
+                      ? ReferenceBlend(mode, filtered, expect[idx])
+                      : ImageBlendRef(mode, filtered, expect[idx], cover);
+              tolerance[idx] += span_tolerance;
+            }
+          }
+          for (size_t idx = 0; idx < expect.size(); idx++) {
+            const uint32_t got = actual[idx];
+            // Streamed only when an assertion fails.
+            auto where = [&](int shift) {
+              return testing::Message()
+                     << " alpha " << static_cast<int>(scene.alpha)
+                     << " filter kind " << static_cast<int>(filter.kind)
+                     << " blend color " << filter.blend_color_pm
+                     << " blend mode " << static_cast<int>(filter.blend_mode)
+                     << " ctx " << filter.callback_ctx << " mode "
+                     << static_cast<int>(mode) << " pass " << pass << " pixel "
+                     << idx << " shift " << shift;
+            };
+            if (tolerance[idx] == 0) {
+              ASSERT_EQ(expect[idx], got) << where(0);
+            } else {
+              for (int shift = 0; shift < 32; shift += 8) {
+                const int32_t d =
+                    static_cast<int32_t>((got >> shift) & 0xff) -
+                    static_cast<int32_t>((expect[idx] >> shift) & 0xff);
+                ASSERT_LE(d < 0 ? -d : d, tolerance[idx]) << where(shift);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 void DrawImageScene(skity::Canvas* canvas) {
   // Every draw exercises a different gate: premul nearest/linear and an
   // unpremul texture through the accelerator, tile-mode shader rects, a
@@ -2085,6 +2280,19 @@ void DrawImageScene(skity::Canvas* canvas) {
   paint.SetAlphaF(0.5f);
   canvas->DrawImage(image_b, 84.f, 30.f, nearest, &paint);
   paint.SetAlphaF(1.f);
+  // The same 1:1 draws under a color filter: a blend filter, which the
+  // kernels composite over the row themselves, and a matrix filter, which
+  // runs the brush's FilterColor on the row.
+  paint.SetColorFilter(skity::ColorFilters::Blend(
+      skity::ColorSetARGB(0x80, 0x30, 0xc0, 0x50), skity::BlendMode::kSrcOver));
+  canvas->DrawImage(image_a, 66.f, 30.f);
+  const float swap_rb[20] = {0.f, 0.f, 1.f, 0.f, 0.f,  //
+                             0.f, 1.f, 0.f, 0.f, 0.f,  //
+                             1.f, 0.f, 0.f, 0.f, 0.f,  //
+                             0.f, 0.f, 0.f, 1.f, 0.f};
+  paint.SetColorFilter(skity::ColorFilters::Matrix(swap_rb));
+  canvas->DrawImage(image_a, 84.f, 38.f, nearest, &paint);
+  paint.SetColorFilter(nullptr);
 
   canvas->DrawImageRect(image_c, skity::Rect::MakeWH(4.f, 4.f),
                         skity::Rect::MakeXYWH(66.f, 48.f, 26.f, 20.f), linear);

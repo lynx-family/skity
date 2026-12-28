@@ -1567,41 +1567,111 @@ const uint32_t* AcquireGradientLUT(const GradientParams& params) {
 
 namespace {
 
+// The brush's row kernels for kSrc / kSrcOver rows that are blended as a
+// whole: the rows a color filter materializes, the rows read 1:1 from the
+// texture, and a gradient's partially covered spans. A path fills only the
+// ones its modes reach.
+struct RowKernels {
+  VariableKernelFn src_over = nullptr;
+  VariableCoverKernelFn src_over_cover = nullptr;
+  ApplyCoverFn apply_cover = nullptr;
+};
+
+// Filters one staged image row in place, the brush's own step between its
+// premul / paint-alpha folds and the blend. A blend color filter composites
+// its color over every pixel with its mode: a kernel at full coverage (a
+// few coefficient modes round one level differently there, as elsewhere;
+// kSrcOver takes the exact row kernel), the brush's formula per pixel on a
+// partially covered span so an antialiased edge never picks that up. Any
+// other filter runs the brush's row callback.
+// `src_over` is the exact row SrcOver kernel and `filter_row` a run of
+// the filter color as memory words for it, both for a kSrcOver blend filter.
+void ApplyColorFilterRow(uint32_t* staged, int32_t n,
+                         const ColorFilterParams& cf, bool partial,
+                         VariableKernelFn src_over,
+                         const uint32_t* filter_row) {
+  if (cf.kind == ColorFilterKind::kBlend) {
+    if (!partial) {
+      if (cf.blend_mode == BlendMode::kSrcOver && src_over != nullptr) {
+        // The exact row kernel where the solid one truncates.
+        src_over(reinterpret_cast<uint8_t*>(staged),
+                 reinterpret_cast<const uint8_t*>(filter_row),
+                 static_cast<size_t>(n));
+        return;
+      }
+      const RunKernelFn kernel = SelectRunKernel(cf.blend_mode);
+      kernel(reinterpret_cast<uint8_t*>(staged), static_cast<size_t>(n),
+             cf.blend_color_pm);
+      return;
+    }
+    for (int32_t k = 0; k < n; k++) {
+      staged[k] = PMColorSwapRB(PorterDuffBlend(
+          cf.blend_color_pm, PMColorSwapRB(staged[k]), cf.blend_mode));
+    }
+    return;
+  }
+  if (cf.kind == ColorFilterKind::kCallback) {
+    cf.callback(staged, static_cast<size_t>(n), cf.callback_ctx);
+  }
+}
+
+// Whether the image path can serve this color filter.
+bool ValidColorFilter(const ColorFilterParams& cf) {
+  switch (cf.kind) {
+    case ColorFilterKind::kNone:
+      return true;
+    case ColorFilterKind::kBlend:
+      return SelectRunKernel(cf.blend_mode) != nullptr;
+    case ColorFilterKind::kCallback:
+      return cf.callback != nullptr;
+  }
+  return false;
+}
+
 // Blends one chunk of a fetched gradient or image row (memory words
-// 0xAABBGGRR) into the destination with `mode`. A full-coverage chunk goes
-// through the variable-src engines, or the scalar blend for the
-// cross-channel HSL modes and kClear. A partially covered chunk follows the
-// scalar brush: the row is blended at full coverage, then the destination is
-// interpolated toward that by the coverage. kSrc and kSrcOver take that step
-// in SIMD, bit-exact with the brush (ApplyCoverRunKernel /
-// VariableRunSrcOverCoverKernel); the other modes run the brush formula per
-// pixel, because their engines round a few of them differently and an
-// antialiased edge must not pick that up.
+// 0xAABBGGRR) into the destination with `mode`. A kSrc / kSrcOver chunk takes
+// the brush's exact chain through the row kernels: the row blended at full
+// coverage, interpolated toward by the coverage otherwise. Every other
+// full-coverage chunk goes through the variable-src engines, or the scalar
+// blend for the cross-channel HSL modes and kClear. A partially covered
+// chunk follows the scalar brush: the row is blended at full coverage, then
+// the destination is interpolated toward that by the coverage - the brush
+// formula per pixel, so an antialiased edge never picks up an engine's
+// rounding.
 void BlendStagedChunk(BlendMode mode, uint8_t* dst, const uint32_t* staged,
                       int32_t n, uint32_t cover, VariableKernelFn variable,
-                      ApplyCoverFn apply_cover,
-                      VariableCoverKernelFn src_over_cover) {
+                      const RowKernels& rows) {
   uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
   const auto count = static_cast<size_t>(n);
+  const uint8_t* staged_bytes = reinterpret_cast<const uint8_t*>(staged);
+  if (mode == BlendMode::kSrc) {
+    // The texture may be the destination itself.
+    if (cover == 255) {
+      memmove(dst, staged_bytes, count * 4);
+    } else {
+      rows.apply_cover(dst, staged_bytes, count, cover);
+    }
+    return;
+  }
+  if (mode == BlendMode::kSrcOver) {
+    if (cover == 255) {
+      rows.src_over(dst, staged_bytes, count);
+    } else {
+      rows.src_over_cover(dst, staged_bytes, count, cover);
+    }
+    return;
+  }
   if (cover == 255) {
     if (mode == BlendMode::kClear) {
       memset(dst, 0, count * 4);
     } else if (variable != nullptr) {
-      variable(dst, reinterpret_cast<const uint8_t*>(staged), count);
+      variable(dst, staged_bytes, count);
     } else {
       for (int32_t k = 0; k < n; k++) {
         dst32[k] = PMColorSwapRB(PorterDuffBlend(
             PMColorSwapRB(staged[k]), PMColorSwapRB(dst32[k]), mode));
       }
     }
-    return;
-  }
-  if (apply_cover != nullptr) {
-    apply_cover(dst, reinterpret_cast<const uint8_t*>(staged), count, cover);
-    return;
-  }
-  if (src_over_cover != nullptr) {
-    src_over_cover(dst, reinterpret_cast<const uint8_t*>(staged), count, cover);
     return;
   }
   for (int32_t k = 0; k < n; k++) {
@@ -1657,18 +1727,14 @@ bool FillGradientSpans(const GradientParams& params, BlendMode mode,
       return false;
     }
   }
-  // The casts resolve the Caller -> function pointer conversion before the
-  // conditionals: MSVC rejects a conditional whose operands are a Highway
-  // Caller and nullptr (no conversion either way).
-  const ApplyCoverFn apply_cover =
-      mode == BlendMode::kSrc
-          ? static_cast<ApplyCoverFn>(HWY_DYNAMIC_DISPATCH(ApplyCoverRunKernel))
-          : nullptr;
-  const VariableCoverKernelFn src_over_cover =
-      mode == BlendMode::kSrcOver
-          ? static_cast<VariableCoverKernelFn>(
-                HWY_DYNAMIC_DISPATCH(VariableRunSrcOverCoverKernel))
-          : nullptr;
+  // The brush's write-side coverage step for a partially covered kSrc /
+  // kSrcOver span; the fully covered ones took the fused kernels above.
+  RowKernels rows;
+  if (mode == BlendMode::kSrc) {
+    rows.apply_cover = HWY_DYNAMIC_DISPATCH(ApplyCoverRunKernel);
+  } else if (mode == BlendMode::kSrcOver) {
+    rows.src_over_cover = HWY_DYNAMIC_DISPATCH(VariableRunSrcOverCoverKernel);
+  }
   // Stack staging for the dense color rows; long spans fetch and blend in
   // chunks so the buffer stays fixed-size. kClear blends to zero whatever
   // the source, so its rows are not fetched and the buffer stays zeroed.
@@ -1722,8 +1788,7 @@ bool FillGradientSpans(const GradientParams& params, BlendMode mode,
                      static_cast<size_t>(n), 255u);
       }
       BlendStagedChunk(mode, dst + static_cast<size_t>(off) * 4, staged, n,
-                       static_cast<uint32_t>(cover), variable, apply_cover,
-                       src_over_cover);
+                       static_cast<uint32_t>(cover), variable, rows);
     }
   }
   return true;
@@ -1749,7 +1814,8 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
                     int32_t height, const Span* spans, size_t span_count) {
   // Same contract as FillSolidSpans: the caller checked the canvas'
   // accelerator setting.
-  if (!Available() || !SupportsImageMode(mode)) {
+  if (!Available() || !SupportsImageMode(mode) ||
+      !ValidColorFilter(params.color_filter)) {
     return false;
   }
   // r = d: nothing to write.
@@ -1774,16 +1840,24 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
       return false;
     }
   }
-  // kSrc / kSrcOver fetch and blend in one fused kernel, bit-exact with the
-  // scalar brush at any coverage. Every other mode fetches its rows at full
-  // coverage into a staging buffer with the kSrc kernel first - the sampled
-  // color with its premul and paint-alpha folds - and blends that row the
-  // way the gradient path does: through the variable-src engines at full
-  // coverage, with the brush's write-side coverage step at partial coverage.
-  // kClear blends to zero whatever the source, so its rows are not fetched
-  // and the buffer stays zeroed.
-  const bool fused = mode == BlendMode::kSrc || mode == BlendMode::kSrcOver;
+  // The paint's color filter runs on a materialized row, after the sampler's
+  // premul and paint-alpha folds and before the blend, like the brush.
+  const bool has_filter = params.color_filter.kind != ColorFilterKind::kNone;
   const bool clear = mode == BlendMode::kClear;
+  // Without a filter, a sampled kSrc / kSrcOver span fetches and blends in
+  // one fused kernel, bit-exact with the scalar brush at any coverage. Every
+  // other draw
+  // fetches its rows at full coverage into a staging buffer with the kSrc
+  // kernel first - the sampled color with its premul and paint-alpha folds -
+  // and blends that row the way the gradient path does: through the
+  // variable-src engines at full coverage, with the brush's write-side
+  // coverage step at partial coverage. kClear blends to zero whatever the
+  // source, so its rows are neither fetched nor filtered and the buffer
+  // stays zeroed.
+  const bool fused =
+      !has_filter && (mode == BlendMode::kSrc || mode == BlendMode::kSrcOver);
+  const bool row_blended =
+      mode == BlendMode::kSrc || mode == BlendMode::kSrcOver;
   ImageKernelFn kernel = nullptr;
   ImageKernelFn fetch_kernel = nullptr;
   if (fused) {
@@ -1795,35 +1869,26 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
       (!fused && !clear && fetch_kernel == nullptr)) {
     return false;
   }
-  const bool hsl = !fused && !clear && mode >= BlendMode::kHue;
+  const bool hsl = !fused && !clear && !row_blended && mode >= BlendMode::kHue;
   VariableKernelFn variable = nullptr;
-  if (!fused && !clear && !hsl) {
+  if (!fused && !clear && !row_blended && !hsl) {
     variable = SelectVariableKernel(mode);
     if (variable == nullptr) {
       return false;
     }
   }
   // A draw that maps every texel onto one device pixel reads its source from
-  // the texture rows directly (CanBlit1To1); kSrc / kSrcOver keep the
-  // brush's exact chain on those rows too, through the row kernels.
+  // the texture rows directly (CanBlit1To1). The brush's kSrc / kSrcOver row
+  // kernels serve those rows and the rows a color filter materializes.
   int32_t blit_dx = 0;
   int32_t blit_dy = 0;
   const bool can_blit = CanBlit1To1(params, blit_dx, blit_dy);
-  // The casts resolve the Caller -> function pointer conversion before the
-  // conditionals: MSVC rejects a conditional whose operands are a Highway
-  // Caller and nullptr (no conversion either way).
-  const VariableKernelFn src_over =
-      can_blit ? static_cast<VariableKernelFn>(
-                     HWY_DYNAMIC_DISPATCH(VariableRunSrcOverKernel))
-               : nullptr;
-  const VariableCoverKernelFn src_over_cover =
-      can_blit ? static_cast<VariableCoverKernelFn>(
-                     HWY_DYNAMIC_DISPATCH(VariableRunSrcOverCoverKernel))
-               : nullptr;
-  const ApplyCoverFn apply_cover =
-      can_blit
-          ? static_cast<ApplyCoverFn>(HWY_DYNAMIC_DISPATCH(ApplyCoverRunKernel))
-          : nullptr;
+  RowKernels rows;
+  if (can_blit || has_filter) {
+    rows.src_over = HWY_DYNAMIC_DISPATCH(VariableRunSrcOverKernel);
+    rows.src_over_cover = HWY_DYNAMIC_DISPATCH(VariableRunSrcOverCoverKernel);
+    rows.apply_cover = HWY_DYNAMIC_DISPATCH(ApplyCoverRunKernel);
+  }
   // A premul texture at full paint alpha is its own source row; otherwise
   // the row is premultiplied and scaled first.
   const PrepareBlitRowFn prepare_row =
@@ -1834,6 +1899,15 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
   alignas(64) uint32_t staged[kStagedChunk];
   if (clear) {
     memset(staged, 0, sizeof(staged));
+  }
+  // The filter color as a source row, for a kSrcOver blend filter.
+  alignas(64) uint32_t filter_row[kStagedChunk];
+  if (has_filter && params.color_filter.kind == ColorFilterKind::kBlend &&
+      params.color_filter.blend_mode == BlendMode::kSrcOver) {
+    const uint32_t word = PMColorSwapRB(params.color_filter.blend_color_pm);
+    for (int32_t k = 0; k < kStagedChunk; k++) {
+      filter_row[k] = word;
+    }
   }
 
   for (size_t i = 0; i < span_count; i++) {
@@ -1863,61 +1937,50 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
     }
     uint8_t* dst = dst_base + static_cast<size_t>(y) * row_bytes +
                    static_cast<size_t>(x) * 4;
-    // The whole span inside the texture needs no tile addressing. A span
-    // that leaves it takes the regular kernel below.
-    if (can_blit && x + blit_dx >= 0 && x + len + blit_dx <= params.tex_width &&
-        y + blit_dy >= 0 && y + blit_dy < params.tex_height &&
-        x + len <= kMaxExactBlitCoord && y < kMaxExactBlitCoord) {
-      const uint8_t* src_row =
-          params.texels +
-          static_cast<size_t>(y + blit_dy) * params.tex_row_bytes +
-          static_cast<size_t>(x + blit_dx) * 4;
-      for (int32_t off = 0; off < len; off += kStagedChunk) {
-        const int32_t n = std::min(kStagedChunk, len - off);
-        const uint8_t* src = src_row + static_cast<size_t>(off) * 4;
-        uint8_t* chunk = dst + static_cast<size_t>(off) * 4;
-        if (prepare_row != nullptr) {
-          prepare_row(reinterpret_cast<uint8_t*>(staged), src,
-                      static_cast<size_t>(n), params.src_premul,
-                      params.global_alpha);
-          src = reinterpret_cast<const uint8_t*>(staged);
-        }
-        const size_t count = static_cast<size_t>(n);
-        const uint32_t cover32 = static_cast<uint32_t>(cover);
-        if (mode == BlendMode::kSrc) {
-          // The texture may be the destination itself.
-          if (cover == 255) {
-            memmove(chunk, src, count * 4);
-          } else {
-            apply_cover(chunk, src, count, cover32);
-          }
-        } else if (mode == BlendMode::kSrcOver) {
-          if (cover == 255) {
-            src_over(chunk, src, count);
-          } else {
-            src_over_cover(chunk, src, count, cover32);
-          }
-        } else {
-          BlendStagedChunk(mode, chunk, reinterpret_cast<const uint32_t*>(src),
-                           n, cover32, variable, nullptr, nullptr);
-        }
-      }
-      continue;
-    }
-    if (fused) {
+    // The whole span inside the texture needs no tile addressing and reads
+    // one texture row; a span that leaves it is sampled below.
+    const bool blit = can_blit && x + blit_dx >= 0 &&
+                      x + len + blit_dx <= params.tex_width &&
+                      y + blit_dy >= 0 && y + blit_dy < params.tex_height &&
+                      x + len <= kMaxExactBlitCoord && y < kMaxExactBlitCoord;
+    // A sampled kSrc / kSrcOver span takes its fused kernel; a blitted one
+    // the row kernels below, which skip the uv math and the texel gather.
+    if (fused && !blit) {
       kernel(dst, &params, x, y, static_cast<size_t>(len),
              static_cast<uint32_t>(cover));
       continue;
     }
+    const uint8_t* src_row =
+        blit ? params.texels +
+                   static_cast<size_t>(y + blit_dy) * params.tex_row_bytes +
+                   static_cast<size_t>(x + blit_dx) * 4
+             : nullptr;
     for (int32_t off = 0; off < len; off += kStagedChunk) {
       const int32_t n = std::min(kStagedChunk, len - off);
-      if (fetch_kernel != nullptr) {
-        fetch_kernel(reinterpret_cast<uint8_t*>(staged), &params, x + off, y,
-                     static_cast<size_t>(n), 255u);
+      uint8_t* chunk = dst + static_cast<size_t>(off) * 4;
+      uint8_t* staged_bytes = reinterpret_cast<uint8_t*>(staged);
+      const uint32_t* src = staged;
+      if (blit) {
+        const uint8_t* texels = src_row + static_cast<size_t>(off) * 4;
+        if (prepare_row != nullptr) {
+          prepare_row(staged_bytes, texels, static_cast<size_t>(n),
+                      params.src_premul, params.global_alpha);
+        } else if (has_filter) {
+          // The filter runs on a row of its own, never on the texture.
+          memcpy(staged_bytes, texels, static_cast<size_t>(n) * 4);
+        } else {
+          src = reinterpret_cast<const uint32_t*>(texels);
+        }
+      } else if (fetch_kernel != nullptr) {
+        fetch_kernel(staged_bytes, &params, x + off, y, static_cast<size_t>(n),
+                     255u);
       }
-      BlendStagedChunk(mode, dst + static_cast<size_t>(off) * 4, staged, n,
-                       static_cast<uint32_t>(cover), variable, nullptr,
-                       nullptr);
+      if (has_filter && !clear) {
+        ApplyColorFilterRow(staged, n, params.color_filter, cover != 255,
+                            rows.src_over, filter_row);
+      }
+      BlendStagedChunk(mode, chunk, src, n, static_cast<uint32_t>(cover),
+                       variable, rows);
     }
   }
   return true;

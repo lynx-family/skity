@@ -16,6 +16,7 @@
 #include <skity/graphic/bitmap.hpp>
 
 #include "src/base/base_macros.hpp"
+#include "src/effect/color_filter_base.hpp"
 #include "src/geometry/geometry.hpp"
 #include "src/graphic/color_priv.hpp"
 #include "src/tracing.hpp"
@@ -820,6 +821,20 @@ std::unique_ptr<GradientColorBrush> GradientColorBrush::MakeGradientColorBrush(
   }
 }
 
+#ifdef SKITY_SW_ACCEL
+namespace {
+
+// The brush's color filter over one materialized image row (memory words).
+void ApplyImageRowFilter(uint32_t* row, size_t count, const void* ctx) {
+  const auto* filter = static_cast<const ColorFilter*>(ctx);
+  for (size_t i = 0; i < count; i++) {
+    row[i] = PMColorSwapRB(filter->FilterColor(PMColorSwapRB(row[i])));
+  }
+}
+
+}  // namespace
+#endif
+
 PixmapBrush::PixmapBrush(PixmapBrushArgs args)
     : SWSpanBrush(args.draw),
       texture_(new Bitmap(std::move(args.pixmap))),
@@ -844,9 +859,9 @@ PixmapBrush::PixmapBrush(PixmapBrushArgs args)
                       args.y_tile_mode, args.target_space) {
 #ifdef SKITY_SW_ACCEL
   // Accelerated configurations: kRGBA textures without a color transform,
-  // nearest/linear filtering, any blend mode, a finite transform and a
-  // texture whose byte offsets fit the kernel's u32 math. Cubic sampling,
-  // color filters, exotic texture formats and degenerate textures keep the
+  // nearest/linear filtering, any blend mode and color filter, a finite
+  // transform and a texture whose byte offsets fit the kernel's u32 math.
+  // Cubic sampling, exotic texture formats and degenerate textures keep the
   // scalar sampler path.
   const bool offsets_fit =
       texture_->RowBytes() >= static_cast<size_t>(texture_->Width()) * 4 &&
@@ -859,7 +874,7 @@ PixmapBrush::PixmapBrush(PixmapBrushArgs args)
   for (float entry : matrix) {
     finite = finite && std::isfinite(entry);
   }
-  accel_ok_ = args.draw.accel_enabled && args.draw.color_filter == nullptr &&
+  accel_ok_ = args.draw.accel_enabled &&
               sw_accel::SupportsImageMode(args.draw.blend) &&
               texture_->Width() >= 1 && texture_->Height() >= 1 &&
               offsets_fit && finite && !args.sampling.UseCubic() &&
@@ -883,6 +898,23 @@ PixmapBrush::PixmapBrush(PixmapBrushArgs args)
         texture_->GetAlphaType() == AlphaType::kPremul_AlphaType;
     accel_params_.global_alpha =
         static_cast<uint8_t>(255 * args.draw.global_alpha);
+    // The brush filters every sampled color (BrushH); the kernels filter
+    // the materialized row instead. A blend filter is a constant color
+    // composited over the row, which the kernels do themselves; any other
+    // filter runs through FilterColor, the brush's own call.
+    if (args.draw.color_filter != nullptr) {
+      auto* base = As_CFB(args.draw.color_filter);
+      if (base->GetType() == ColorFilterType::kBlend) {
+        auto* blend = static_cast<BlendColorFilter*>(base);
+        accel_params_.color_filter.kind = sw_accel::ColorFilterKind::kBlend;
+        accel_params_.color_filter.blend_color_pm = blend->GetPMColor();
+        accel_params_.color_filter.blend_mode = blend->GetBlendMode();
+      } else {
+        accel_params_.color_filter.kind = sw_accel::ColorFilterKind::kCallback;
+        accel_params_.color_filter.callback = &ApplyImageRowFilter;
+        accel_params_.color_filter.callback_ctx = args.draw.color_filter;
+      }
+    }
   }
 #endif
 }
