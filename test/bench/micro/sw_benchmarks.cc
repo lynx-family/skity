@@ -353,6 +353,41 @@ static void BM_SWDrawImageScaledLinearLegacy(benchmark::State& state) {
   }
 }
 BENCHMARK(BM_SWDrawImageScaledLinearLegacy)->Unit(benchmark::kMicrosecond);
+
+// A 512x512 scene image multiplied over a copy of itself, 1:1 and linear:
+// the fetch goes through the kernels and the blend through the Multiply
+// engine; the _Legacy arm runs the scalar sampler and blend per pixel.
+static void DrawImageMultiply(benchmark::State& state,
+                              const skity::SoftwareCanvasOptions& options) {
+  skity::Bitmap source(512, 512, skity::AlphaType::kPremul_AlphaType);
+  auto source_canvas = skity::Canvas::MakeSoftwareCanvas(&source);
+  source_canvas->Clear(skity::Color_WHITE);
+  skity::example::basic::draw_canvas(source_canvas.get());
+  std::shared_ptr<skity::Image> image =
+      skity::Image::MakeImage(source.GetPixmap());
+
+  skity::Bitmap target(512, 512, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&target, options);
+  canvas->DrawImage(image, skity::Rect::MakeWH(512.f, 512.f));
+  skity::Paint paint;
+  paint.SetBlendMode(skity::BlendMode::kMultiply);
+  skity::SamplingOptions sampling{skity::FilterMode::kLinear,
+                                  skity::MipmapMode::kNone};
+  for (auto _ : state) {
+    canvas->DrawImage(image, skity::Rect::MakeWH(512.f, 512.f), sampling,
+                      &paint);
+  }
+}
+
+static void BM_SWDrawImageMultiply(benchmark::State& state) {
+  DrawImageMultiply(state, {});
+}
+BENCHMARK(BM_SWDrawImageMultiply)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawImageMultiplyLegacy(benchmark::State& state) {
+  DrawImageMultiply(state, kLegacyCanvas);
+}
+BENCHMARK(BM_SWDrawImageMultiplyLegacy)->Unit(benchmark::kMicrosecond);
 #endif
 
 // Per-draw overhead: ten thousand small shapes stress the fixed cost of one

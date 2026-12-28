@@ -1752,6 +1752,121 @@ TEST(SWAccel, ImageSpansMatchLegacySamplerChain) {
   }
 }
 
+// Every mode must blend the very words the fetch produced: a kSrc run at
+// full coverage captures the sampled rows, so the fused, staged, HSL, kClear
+// and kDst outputs must all equal the scalar reference of those words against
+// the destination. The fused kSrc / kSrcOver kernels are the brush's own
+// rounding (PorterDuffBlend), bit-exact. The staged modes go through the
+// integer coeff engines (their truncating scalar twin, which rounds a few
+// modes differently from PorterDuffBlend) and the scalar HSL loops,
+// bit-exact with those, within +/-1 per channel for the f32 advanced modes,
+// +/-2 for SoftLight's approximate Sqrt. A partially covered span is the
+// scalar brush's chain whatever the mode, so there the bound is bit-exact:
+// blend the same words at full coverage, then interpolate the destination by
+// the cover. The texture is drawn across a span longer than the 512 pixel
+// staging chunk, with both filters and the decal axis, so the chunked fetch
+// -> blend handoff and the transparent decal rows are covered too.
+TEST(SWAccel, ImageStagedModesBlendOwnFetch) {
+  uint32_t state = 0x51ee1e55u;
+  constexpr int32_t kW = 1030;
+  constexpr int32_t kH = 5;
+  skity::Bitmap texture(37, 5, skity::AlphaType::kPremul_AlphaType);
+  for (uint32_t y = 0; y < 5; y++) {
+    for (uint32_t x = 0; x < 37; x++) {
+      const uint32_t alpha = ((x * 7 + y * 5) % 8) * 36;
+      const uint32_t hash = NextRandom(state);
+      texture.SetPixel(x, y,
+                       skity::ColorSetARGB(alpha, hash % (alpha + 1),
+                                           (hash >> 8) % (alpha + 1),
+                                           (hash >> 16) % (alpha + 1)));
+    }
+  }
+  std::vector<BlendMode> modes;
+  for (int m = 0; m <= static_cast<int>(BlendMode::kLastMode); m++) {
+    modes.push_back(static_cast<BlendMode>(m));
+  }
+  const float m[6] = {0.0303f, 0.004f, -0.1f, 0.f, 0.19f, 0.05f};
+
+  for (skity::FilterMode filter :
+       {skity::FilterMode::kNearest, skity::FilterMode::kLinear}) {
+    for (skity::TileMode tile :
+         {skity::TileMode::kClamp, skity::TileMode::kRepeat,
+          skity::TileMode::kDecal}) {
+      const skity::sw_accel::ImageParams p =
+          MakeImageParams(&texture, m, tile, tile, filter, 255);
+      std::vector<Span> spans;
+      for (int32_t y = 0; y < kH; y++) {
+        spans.push_back(Span{0, y, kW, 255});
+      }
+
+      // The words every mode below blends.
+      std::vector<uint32_t> fetched(kW * kH);
+      ASSERT_TRUE(skity::sw_accel::FillImageSpans(
+          p, BlendMode::kSrc, reinterpret_cast<uint8_t*>(fetched.data()),
+          kW * 4, kW, kH, spans.data(), spans.size()));
+
+      for (const int32_t cover : {255, 137}) {
+        for (Span& span : spans) {
+          span.cover = cover;
+        }
+        for (BlendMode mode : modes) {
+          std::vector<uint32_t> actual(kW * kH);
+          for (auto& px : actual) {
+            px = RandomColor(state);
+          }
+          const std::vector<uint32_t> dst = actual;
+          ASSERT_TRUE(skity::sw_accel::FillImageSpans(
+              p, mode, reinterpret_cast<uint8_t*>(actual.data()), kW * 4, kW,
+              kH, spans.data(), spans.size()));
+          const int32_t tolerance = cover != 255                    ? 0
+                                    : mode == BlendMode::kSoftLight ? 2
+                                    : mode >= BlendMode::kOverlay   ? 1
+                                                                    : 0;
+          for (int32_t y = 0; y < kH; y++) {
+            for (int32_t x = 0; x < kW; x++) {
+              const size_t idx = static_cast<size_t>(y) * kW + x;
+              // The reference takes the source as a PMColor word.
+              const uint32_t src_pm = skity::PMColorSwapRB(fetched[idx]);
+              uint32_t want;
+              const uint32_t dst_pm = skity::PMColorSwapRB(dst[idx]);
+              if (cover == 255 && mode != BlendMode::kSrc &&
+                  mode != BlendMode::kSrcOver) {
+                want = ReferenceBlend(mode, src_pm, dst[idx]);
+              } else if (cover == 255) {
+                want = skity::PMColorSwapRB(
+                    skity::PorterDuffBlend(src_pm, dst_pm, mode));
+              } else {
+                want = skity::PMColorSwapRB(skity::ApplyCoverage(
+                    skity::PorterDuffBlend(src_pm, dst_pm, mode), dst_pm,
+                    static_cast<uint8_t>(cover)));
+              }
+              const uint32_t got = actual[idx];
+              // Streamed only when an assertion fails.
+              auto where = [&](int shift) {
+                return testing::Message()
+                       << "filter " << static_cast<int>(filter) << " tile "
+                       << static_cast<int>(tile) << " cover " << cover
+                       << " mode " << static_cast<int>(mode) << " pixel " << idx
+                       << " shift " << shift;
+              };
+              if (tolerance == 0) {
+                ASSERT_EQ(want, got) << where(0);
+              } else {
+                for (int shift = 0; shift < 32; shift += 8) {
+                  const int32_t d =
+                      static_cast<int32_t>((got >> shift) & 0xff) -
+                      static_cast<int32_t>((want >> shift) & 0xff);
+                  ASSERT_LE(d < 0 ? -d : d, tolerance) << where(shift);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 void DrawImageScene(skity::Canvas* canvas) {
   // Every draw exercises a different gate: premul nearest/linear and an
   // unpremul texture through the accelerator, tile-mode shader rects, a

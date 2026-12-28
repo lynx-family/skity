@@ -197,11 +197,10 @@ SW_ACCEL_ENTRY_API bool FillGradientSpans(const GradientParams& params,
 SW_ACCEL_ENTRY_API bool SupportsGradientMode(BlendMode mode);
 
 // Precomputed, POD description of one image draw, built by the software
-// brush from the shader's pixmap, transform and sampling options. The
-// kernel reproduces the legacy PixmapBrush chain bit-exactly (the sampled
-// color, its premul fold, the coverage fold and the blend), so accelerated
-// and legacy output are identical - unlike the gradient LUT, there is no
-// rounding headroom.
+// brush from the shader's pixmap, transform and sampling options. The fetch
+// reproduces the legacy PixmapBrush chain bit-exactly (the sampled color and
+// its premul fold), so accelerated and legacy output are identical for
+// kSrc / kSrcOver - unlike the gradient LUT, there is no rounding headroom.
 struct ImageParams {
   // Texture base pointer, ColorType::kRGBA memory (bytes [R, G, B, A],
   // little-endian u32 0xAABBGGRR) with tex_row_bytes stride.
@@ -232,14 +231,17 @@ struct ImageParams {
   uint8_t global_alpha = 255;
 };
 
-// Returns true when FillImageSpans supports the blend mode (kSrc/kSrcOver).
+// Returns true when FillImageSpans supports the blend mode (every mode).
 SW_ACCEL_ENTRY_API bool SupportsImageMode(BlendMode mode);
 
 // Fills a span list with image colors fetched per pixel (nearest or bilinear
 // filtering) and blended with the given mode. Destination contract is the
 // same as FillSolidSpans (premul ColorType::kRGBA; spans clamped to the
-// surface). Bit-exact with the legacy scalar brush for every supported
-// configuration; kSrc / kSrcOver only.
+// surface). kSrc / kSrcOver are bit-exact with the legacy scalar brush at any
+// coverage. The other modes blend a fetched row like FillGradientSpans does:
+// at full coverage through the engines (which round a few coefficient modes
+// one level differently from the brush), at partial coverage with the
+// brush's own write-side chain.
 //
 // Like FillSolidSpans, the caller must have the accelerator enabled on
 // its canvas. Returns false (without touching pixels) when the configuration
