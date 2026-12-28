@@ -14,6 +14,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <mutex>
 
 #include "src/graphic/blend_mode_priv.hpp"
@@ -58,8 +59,16 @@ HWY_EXPORT(ApplyCoverRunKernel);
 
 HWY_EXPORT(GradientRunLinearSrcKernel);
 HWY_EXPORT(GradientRunRadialSrcKernel);
+HWY_EXPORT(GradientRunSweepSrcKernel);
+HWY_EXPORT(GradientRunConicalGeneralSrcKernel);
+HWY_EXPORT(GradientRunConicalRadialSrcKernel);
+HWY_EXPORT(GradientRunConicalStripSrcKernel);
 HWY_EXPORT(GradientRunLinearSrcOverKernel);
 HWY_EXPORT(GradientRunRadialSrcOverKernel);
+HWY_EXPORT(GradientRunSweepSrcOverKernel);
+HWY_EXPORT(GradientRunConicalGeneralSrcOverKernel);
+HWY_EXPORT(GradientRunConicalRadialSrcOverKernel);
+HWY_EXPORT(GradientRunConicalStripSrcOverKernel);
 
 HWY_EXPORT(VariableRunDstOverKernel);
 HWY_EXPORT(VariableRunSrcInKernel);
@@ -131,16 +140,33 @@ bool StagedAtEdges(BlendMode mode) {
 using GradientKernelFn = void (*)(uint8_t*, const GradientParams*, int32_t,
                                   int32_t, size_t, uint32_t);
 
+// The fused kSrc / kSrcOver kernel of a gradient type, or null. The staged
+// modes fetch their rows with the kSrc kernel of the same name.
 GradientKernelFn SelectGradientKernel(const GradientParams& params,
                                       BlendMode mode) {
-  const bool radial = params.type == 1;
-  switch (mode) {
-    case BlendMode::kSrc:
-      return radial ? HWY_DYNAMIC_DISPATCH(GradientRunRadialSrcKernel)
-                    : HWY_DYNAMIC_DISPATCH(GradientRunLinearSrcKernel);
-    case BlendMode::kSrcOver:
-      return radial ? HWY_DYNAMIC_DISPATCH(GradientRunRadialSrcOverKernel)
-                    : HWY_DYNAMIC_DISPATCH(GradientRunLinearSrcOverKernel);
+  const bool src = mode == BlendMode::kSrc;
+  if (!src && mode != BlendMode::kSrcOver) {
+    return nullptr;
+  }
+  switch (params.type) {
+    case 0:  // linear
+      return src ? HWY_DYNAMIC_DISPATCH(GradientRunLinearSrcKernel)
+                 : HWY_DYNAMIC_DISPATCH(GradientRunLinearSrcOverKernel);
+    case 1:  // radial
+      return src ? HWY_DYNAMIC_DISPATCH(GradientRunRadialSrcKernel)
+                 : HWY_DYNAMIC_DISPATCH(GradientRunRadialSrcOverKernel);
+    case 2:  // sweep
+      return src ? HWY_DYNAMIC_DISPATCH(GradientRunSweepSrcKernel)
+                 : HWY_DYNAMIC_DISPATCH(GradientRunSweepSrcOverKernel);
+    case 3:  // conical, general
+      return src ? HWY_DYNAMIC_DISPATCH(GradientRunConicalGeneralSrcKernel)
+                 : HWY_DYNAMIC_DISPATCH(GradientRunConicalGeneralSrcOverKernel);
+    case 4:  // conical, concentric circles
+      return src ? HWY_DYNAMIC_DISPATCH(GradientRunConicalRadialSrcKernel)
+                 : HWY_DYNAMIC_DISPATCH(GradientRunConicalRadialSrcOverKernel);
+    case 5:  // conical, equal radii
+      return src ? HWY_DYNAMIC_DISPATCH(GradientRunConicalStripSrcKernel)
+                 : HWY_DYNAMIC_DISPATCH(GradientRunConicalStripSrcOverKernel);
     default:
       return nullptr;
   }
@@ -382,15 +408,63 @@ uint32_t ReferenceGradientColor(const GradientParams& p, float t) {
 }
 
 // Computes the gradient parameter t exactly like the legacy MapPoint path.
+// NaN marks a pixel the legacy chain paints transparent before the stop
+// lookup (a conical discriminant or xt below zero).
 float ReferenceGradientT(const GradientParams& p, int32_t x, int32_t y) {
   const float fx = x + 0.5f;
   const float fy = y + 0.5f;
   const float u = fx * p.m00 + fy * p.m01 + p.m02;
+  if (p.type == 0) {
+    return u;
+  }
+  const float v = fx * p.m10 + fy * p.m11 + p.m12;
   if (p.type == 1) {
-    const float v = fx * p.m10 + fy * p.m11 + p.m12;
     return std::sqrt(u * u + v * v);
   }
-  return u;
+  if (p.type == 2) {
+    constexpr float k1Over2Pi = 0.1591549430918f;
+    return (std::atan2(-v, -u) * k1Over2Pi + 0.5f + p.sweep_bias) *
+           p.sweep_scale;
+  }
+  if (p.type == 4) {
+    const float px = (u - p.conical_c0x) * p.conical_scale;
+    const float py = (v - p.conical_c0y) * p.conical_scale;
+    return (std::sqrt(px * px + py * py) - p.conical_bias) * p.conical_sign;
+  }
+  // Conical types 3 and 5: the case map applies after the device-to-local
+  // map.
+  const float u2 = u * p.n00 + v * p.n01 + p.n02;
+  const float v2 = u * p.n10 + v * p.n11 + p.n12;
+  if (p.type == 5) {
+    const float disc = p.conical_r2 - v2 * v2;
+    if (disc < 0.f) {
+      return std::numeric_limits<float>::quiet_NaN();
+    }
+    return u2 + std::sqrt(disc);
+  }
+  // General two-point conical, in the legacy branch order.
+  float xt = -1.f;
+  if (p.conical_r1_kind == 0) {
+    xt = (u2 * u2 + v2 * v2) / 2;
+  } else {
+    const float m = p.conical_r1sq - 1.f;
+    const float delta = m * v2 * v2 + p.conical_r1sq * u2 * u2;
+    if (p.conical_r1_kind == 1) {
+      xt = (std::sqrt(delta) - u2) / m;
+    } else if (delta > 0.f) {
+      const float xt1 = (std::sqrt(delta) - u2) / m;
+      const float xt2 = (-std::sqrt(delta) - u2) / m;
+      xt = 1.f - p.conical_f < 0 ? std::min(xt1, xt2) : std::max(xt1, xt2);
+    }
+    if (xt < 0.f) {
+      return std::numeric_limits<float>::quiet_NaN();
+    }
+  }
+  float t = p.conical_f + (1.f - p.conical_f) * xt;
+  if (p.conical_swap01 != 0) {
+    t = 1.f - t;
+  }
+  return t;
 }
 
 // Scalar mirrors of the legacy image chain (PixmapBrush::CalculateColor via
@@ -886,6 +960,116 @@ bool ValidateGradients() {
     rad.lut = rad_lut;
     rad.lut_entries = 512;
 
+    // Sweep: bias / scale in the MakeSweepFull arc convention. The rows sweep
+    // (u, v) through all four quadrants around the origin, so every Atan2
+    // branch runs.
+    GradientParams sw{};
+    sw.type = 2;
+    sw.tile_mode = tile;
+    sw.m00 = 0.05f;
+    sw.m01 = 0.011f;
+    sw.m02 = -0.9f;
+    sw.m10 = 0.017f;
+    sw.m11 = 0.031f;
+    sw.m12 = -0.55f;
+    sw.sweep_bias = 0.1f;
+    sw.sweep_scale = 1.3f;
+    sw.use_offsets = false;
+    sw.color_count = 3;
+    sw.seg_start = seg3s;
+    sw.seg_end = seg3e;
+    sw.colors = colors3;
+    uint32_t sw_lut[512];
+    if (!BuildGradientLUT(sw, sw_lut)) {
+      return false;
+    }
+    sw.lut = sw_lut;
+    sw.lut_entries = 512;
+
+    // Conical: one fixture per kernel case, classified like the software
+    // brush classifies them. They share the offsets stop table and a device
+    // matrix that maps the rows next to the circles.
+    GradientParams con[6]{};
+    for (GradientParams& c : con) {
+      c.tile_mode = tile;
+      c.m00 = 0.04f;
+      c.m02 = -0.7f;
+      c.m11 = 0.04f;
+      c.m12 = -0.9f;
+      c.use_offsets = true;
+      c.first_offset = 0.20f;
+      c.color_count = 4;
+      c.seg_start = seg4s;
+      c.seg_end = seg4e;
+      c.colors = colors4;
+    }
+    // The brush's unit-x map between two points (PointsToUnit in
+    // sw_span_brush.cc), reduced to the entries the kernels read.
+    auto set_case_map = [](GradientParams& c, float ax, float ay, float bx,
+                           float by) {
+      const float dx = bx - ax;
+      const float dy = by - ay;
+      const float scale = 1.f / std::sqrt(dx * dx + dy * dy);
+      const float ux = dx * scale;
+      const float uy = dy * scale;
+      c.n00 = ux * scale;
+      c.n01 = uy * scale;
+      c.n02 = -(ux * ax + uy * ay) * scale;
+      c.n10 = -uy * scale;
+      c.n11 = ux * scale;
+      c.n12 = -(-uy * ax + ux * ay) * scale;
+    };
+    // General case, c0 = (0, 0) r0 = 0.25 and c1 = (1, 0) r1 = 0.75: f = -0.5,
+    // the focal point at (-0.5, 0), r1 renormalized to 0.5 (two roots).
+    con[0].type = 3;
+    con[0].conical_f = 0.25f / (0.25f - 0.75f);
+    con[0].conical_r1sq = 0.5f * 0.5f;
+    con[0].conical_r1_kind = 2;
+    set_case_map(con[0], -0.5f, 0.f, 1.f, 0.f);
+    // General case with the ends swapped, r0 = 1 and r1 = 0: after the swap
+    // r1 renormalizes to exactly 1 (the near-one root).
+    con[1].type = 3;
+    con[1].conical_r1sq = 1.f;
+    con[1].conical_r1_kind = 0;
+    con[1].conical_swap01 = 1;
+    set_case_map(con[1], 1.f, 0.f, 0.f, 0.f);
+    // General case, c0 = (0, 0) r0 = 3 and c1 = (1, 0) r1 = 1: f = 1.5, the
+    // focal point at (1.5, 0), r1 renormalized to 2 (a single root).
+    con[2].type = 3;
+    con[2].conical_f = 3.f / (3.f - 1.f);
+    con[2].conical_r1sq = 2.f * 2.f;
+    con[2].conical_r1_kind = 1;
+    set_case_map(con[2], 1.5f, 0.f, 1.f, 0.f);
+    // Concentric circles around (0.3, -0.2), r0 = 0.2 growing to r1 = 0.6...
+    con[3].type = 4;
+    con[3].conical_scale = 2.5f;
+    con[3].conical_sign = 1.f;
+    con[3].conical_bias = 0.2f / 0.4f;
+    con[3].conical_c0x = 0.3f;
+    con[3].conical_c0y = -0.2f;
+    con[3].global_alpha = 128;
+    // ...and r0 = 0.6 shrinking to r1 = 0.2, at a third of the alpha.
+    con[4].type = 4;
+    con[4].conical_scale = 2.5f;
+    con[4].conical_sign = -1.f;
+    con[4].conical_bias = 0.6f / 0.4f;
+    con[4].conical_c0x = 0.3f;
+    con[4].conical_c0y = -0.2f;
+    con[4].global_alpha = 81;
+    // Equal radii r = 0.5, centers (0, 0) and (1, 0): the rows cross the
+    // strip and its transparent sides.
+    con[5].type = 5;
+    con[5].conical_r2 = 0.5f * 0.5f;
+    set_case_map(con[5], 0.f, 0.f, 1.f, 0.f);
+    uint32_t con_luts[6][512];
+    for (int i = 0; i < 6; i++) {
+      if (!BuildGradientLUT(con[i], con_luts[i])) {
+        return false;
+      }
+      con[i].lut = con_luts[i];
+      con[i].lut_entries = 512;
+    }
+
     struct GEntry {
       const GradientParams* p;
       GradientKernelFn k;
@@ -895,6 +1079,20 @@ bool ValidateGradients() {
         {&lin, HWY_DYNAMIC_DISPATCH(GradientRunLinearSrcOverKernel)},
         {&rad, HWY_DYNAMIC_DISPATCH(GradientRunRadialSrcKernel)},
         {&rad, HWY_DYNAMIC_DISPATCH(GradientRunRadialSrcOverKernel)},
+        {&sw, HWY_DYNAMIC_DISPATCH(GradientRunSweepSrcKernel)},
+        {&sw, HWY_DYNAMIC_DISPATCH(GradientRunSweepSrcOverKernel)},
+        {&con[0], HWY_DYNAMIC_DISPATCH(GradientRunConicalGeneralSrcKernel)},
+        {&con[0], HWY_DYNAMIC_DISPATCH(GradientRunConicalGeneralSrcOverKernel)},
+        {&con[1], HWY_DYNAMIC_DISPATCH(GradientRunConicalGeneralSrcKernel)},
+        {&con[1], HWY_DYNAMIC_DISPATCH(GradientRunConicalGeneralSrcOverKernel)},
+        {&con[2], HWY_DYNAMIC_DISPATCH(GradientRunConicalGeneralSrcKernel)},
+        {&con[2], HWY_DYNAMIC_DISPATCH(GradientRunConicalGeneralSrcOverKernel)},
+        {&con[3], HWY_DYNAMIC_DISPATCH(GradientRunConicalRadialSrcKernel)},
+        {&con[3], HWY_DYNAMIC_DISPATCH(GradientRunConicalRadialSrcOverKernel)},
+        {&con[4], HWY_DYNAMIC_DISPATCH(GradientRunConicalRadialSrcKernel)},
+        {&con[4], HWY_DYNAMIC_DISPATCH(GradientRunConicalRadialSrcOverKernel)},
+        {&con[5], HWY_DYNAMIC_DISPATCH(GradientRunConicalStripSrcKernel)},
+        {&con[5], HWY_DYNAMIC_DISPATCH(GradientRunConicalStripSrcOverKernel)},
     };
     uint32_t out[29];
     for (const GEntry& e : gentries) {
@@ -904,6 +1102,14 @@ bool ValidateGradients() {
           e.k(reinterpret_cast<uint8_t*>(out), e.p, 0, y, 29, cover);
           for (int32_t i = 0; i < 29; i++) {
             const float t = ReferenceGradientT(*e.p, i, y);
+            if (std::isnan(t)) {
+              // Transparent before the stop lookup (conical): the kernel
+              // zeroes the whole word.
+              if (out[i] != 0) {
+                return false;
+              }
+              continue;
+            }
             if (e.p->tile_mode == static_cast<int32_t>(TileMode::kRepeat) &&
                 std::abs(t - 1.f) <= 4.f / (1 << 12)) {
               // Left-limit convention at the kRepeat wrap seam (see
@@ -1267,9 +1473,11 @@ bool FillGradientSpans(const GradientParams& params, BlendMode mode,
   const bool fetch = !fused && mode != BlendMode::kClear;
   GradientKernelFn fetch_kernel = nullptr;
   if (fetch) {
-    fetch_kernel = params.type == 1
-                       ? HWY_DYNAMIC_DISPATCH(GradientRunRadialSrcKernel)
-                       : HWY_DYNAMIC_DISPATCH(GradientRunLinearSrcKernel);
+    // The fetch needs the type's kSrc kernel.
+    fetch_kernel = SelectGradientKernel(params, BlendMode::kSrc);
+    if (fetch_kernel == nullptr) {
+      return false;
+    }
   }
   // Stack staging for the dense color rows; long spans fetch and blend in
   // chunks so the buffer stays fixed-size.

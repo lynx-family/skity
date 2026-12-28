@@ -402,8 +402,10 @@ class ConicalGradientColorBrush : public GradientColorBrush {
 
     if (radial_) {
       if (!strip_) {
+        // t runs from 0 on the r0 circle to 1 on the r1 circle, so a radius
+        // that shrinks (r1 < r0) walks the stops the other way round.
         scale_ = 1.0 / delta_radius_;
-        scale_sign_ = delta_radius_ < 0 ? -1.f : 1.f;
+        scale_sign_ = r1_ < r0_ ? -1.f : 1.f;
         bias_ = r0_ / delta_radius_;
       }
     } else if (strip_) {
@@ -439,7 +441,7 @@ class ConicalGradientColorBrush : public GradientColorBrush {
         return Colors::kTransparent;
       }
       Vec2 pt = (p - FromPoint(c0_)) * scale_;
-      t = pt.Length() * scale_sign_ - bias_;
+      t = (pt.Length() - bias_) * scale_sign_;
     } else if (strip_) {
       // degenerate case 2: codes from shader
       float r = r0_ / delta_center_;
@@ -513,9 +515,11 @@ class ConicalGradientColorBrush : public GradientColorBrush {
 // OnPreBrush and hands the whole span list to sw_accel::FillGradientSpans in
 // one pass. kSrc/kSrcOver are fused fetch+blend kernels bit-exact with the
 // scalar brush up to the LUT interpolation; every other mode goes through
-// the staged row handoff. Configurations the kernels do not serve
-// (sweep/conical, unpremul or non-RGBA surfaces, color filters, degenerate
-// gradients) keep the legacy path.
+// the staged row handoff. All four gradient types are served: sweep
+// evaluates Highway's vector Atan2, conical runs the scalar brush's cases
+// through the same LUT. Configurations the kernels do not serve (unpremul
+// or non-RGBA surfaces, color filters, and what BuildParams declines - hard
+// stops, degenerate gradients) keep the legacy path.
 class AcceleratedGradientColorBrush : public GradientColorBrush {
  public:
   explicit AcceleratedGradientColorBrush(const GradientBrushArgs& args)
@@ -524,13 +528,19 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
         global_alpha(args.draw.global_alpha) {
     // The scalar twin that renders when the accelerator is disabled, trips
     // its Validate fuse, or rejects this configuration at draw time. The
-    // factory only creates this brush for linear / radial gradients, so the
+    // factory only creates this brush for the four gradient types, so the
     // fallback is always the matching real legacy brush - falling through
     // to the base SWSpanBrush loop would call GradientColorBrush's
     // transparent unsupported-type stub instead and draw nothing.
     switch (args.type) {
       case Shader::GradientType::kRadial:
         fallback_ = std::make_unique<RadialGradientColorBrush>(args);
+        break;
+      case Shader::GradientType::kSweep:
+        fallback_ = std::make_unique<SweepGradientColorBrush>(args);
+        break;
+      case Shader::GradientType::kConical:
+        fallback_ = std::make_unique<ConicalGradientColorBrush>(args);
         break;
       default:
         fallback_ = std::make_unique<LinearGradientColorBrush>(args);
@@ -609,11 +619,26 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
     params_.m12 = m.GetTranslateY();
     const float values[6] = {params_.m00, params_.m01, params_.m02,
                              params_.m10, params_.m11, params_.m12};
+    // Degenerate transforms make t non-finite.
+    bool finite = true;
     for (float v : values) {
-      // Degenerate transforms make t non-finite.
-      if (!std::isfinite(v)) {
+      finite = finite && std::isfinite(v);
+    }
+    if (type_ == Shader::GradientType::kSweep) {
+      // Sweep bias / scale ride GradientInfo::radius (MakeSweepFull: bias =
+      // -t0, scale = 1 / (t1 - t0)).
+      params_.type = 2;
+      params_.sweep_bias = info_.radius[0];
+      params_.sweep_scale = info_.radius[1];
+      finite = finite && std::isfinite(params_.sweep_bias) &&
+               std::isfinite(params_.sweep_scale);
+    } else if (type_ == Shader::GradientType::kConical) {
+      if (!ClassifyConical(&finite)) {
         return false;
       }
+    }
+    if (!finite) {
+      return false;
     }
     params_.tile_mode = static_cast<int32_t>(info_.tile_mode);
     // The paint alpha, as the same byte the scalar brush folds in BrushH.
@@ -655,6 +680,81 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
     return true;
   }
 
+  // Splits a two-point conical gradient into the kernels' cases with the
+  // scalar brush's float expression order (ConicalGradientColorBrush's
+  // OnPreBrush), so both classify a gradient alike. Every parameter goes
+  // through keep(), which flags a non-finite one. Returns false for the
+  // gradients the scalar brush paints transparent: a negative radius, or
+  // concentric circles of one radius.
+  bool ClassifyConical(bool* finite) {
+    auto keep = [finite](float v) { *finite = *finite && std::isfinite(v); };
+    Point c0 = info_.point[0];
+    Point c1 = info_.point[1];
+    float r0 = info_.radius[0];
+    float r1 = info_.radius[1];
+    if (r0 < 0 || r1 < 0) {
+      return false;
+    }
+    const float delta_center = (c1 - c0).Length();
+    const float delta_radius = std::abs(r1 - r0);
+    auto set_case_map = [&](const Point& a, const Point& b) {
+      const Matrix case_m = PointsToUnit(a, b);
+      params_.n00 = case_m.GetScaleX();
+      params_.n01 = case_m.GetSkewX();
+      params_.n02 = case_m.GetTranslateX();
+      params_.n10 = case_m.GetSkewY();
+      params_.n11 = case_m.GetScaleY();
+      params_.n12 = case_m.GetTranslateY();
+      keep(params_.n00);
+      keep(params_.n01);
+      keep(params_.n02);
+      keep(params_.n10);
+      keep(params_.n11);
+      keep(params_.n12);
+    };
+    if (delta_center < kNearlyZero) {
+      if (delta_radius < kNearlyZero) {
+        return false;
+      }
+      params_.type = 4;
+      params_.conical_scale = 1.0 / delta_radius;
+      params_.conical_sign = r1 < r0 ? -1.f : 1.f;
+      params_.conical_bias = r0 / delta_radius;
+      params_.conical_c0x = c0.x;
+      params_.conical_c0y = c0.y;
+    } else if (delta_radius < kNearlyZero) {
+      params_.type = 5;
+      set_case_map(c0, c1);
+      const float r = r0 / delta_center;
+      params_.conical_r2 = r * r;
+      keep(params_.conical_r2);
+    } else {
+      params_.type = 3;
+      const bool swap01 = r1 < kNearlyZero;
+      if (swap01) {
+        std::swap(c0, c1);
+        std::swap(r0, r1);
+      }
+      const float f = r0 / (r0 - r1);
+      const Point cf = c0 * (1.f - f) + c1 * f;
+      const float r1n = r1 / (c1 - cf).Length();
+      params_.conical_f = f;
+      params_.conical_r1sq = r1n * r1n;
+      params_.conical_r1_kind =
+          std::abs(r1n - 1.f) < kNearlyZero ? 0 : (r1n > 1.f ? 1 : 2);
+      params_.conical_swap01 = swap01 ? 1 : 0;
+      set_case_map(cf, c1);
+    }
+    keep(params_.conical_scale);
+    keep(params_.conical_sign);
+    keep(params_.conical_bias);
+    keep(params_.conical_c0x);
+    keep(params_.conical_c0y);
+    keep(params_.conical_f);
+    keep(params_.conical_r1sq);
+    return true;
+  }
+
   Matrix device_to_local_ = {};
   float global_alpha = 1.f;
   // Matching real legacy brush; renders whenever the kernels do not.
@@ -673,7 +773,9 @@ std::unique_ptr<GradientColorBrush> GradientColorBrush::MakeGradientColorBrush(
   if (args.draw.accel_enabled && args.draw.color_filter == nullptr &&
       sw_accel::SupportsGradientMode(args.draw.blend) &&
       (args.type == Shader::GradientType::kLinear ||
-       args.type == Shader::GradientType::kRadial) &&
+       args.type == Shader::GradientType::kRadial ||
+       args.type == Shader::GradientType::kSweep ||
+       args.type == Shader::GradientType::kConical) &&
       args.info.colors.size() >= 2 &&
       args.draw.bitmap->GetAlphaType() == AlphaType::kPremul_AlphaType &&
       args.draw.bitmap->GetColorType() == ColorType::kRGBA) {
