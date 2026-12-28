@@ -280,7 +280,9 @@ SW_ACCEL_ENTRY_API bool FillImageSpans(const ImageParams& params,
                                        int32_t height, const Span* spans,
                                        size_t span_count);
 
-// Returns true when BlendMaskRect supports the blend mode (kSrc/kSrcOver).
+// Returns true when BlendMaskRect serves the blend mode: kSrc / kSrcOver,
+// kDst, and the separable modes whose full-coverage kernel rounds like the
+// brush (not the cross-channel HSL ones, whose kernels are scalar loops).
 SW_ACCEL_ENTRY_API bool SupportsMaskMode(BlendMode mode);
 
 // Blends a dense A8 glyph mask (one coverage byte per pixel, mask_stride
@@ -294,11 +296,12 @@ SW_ACCEL_ENTRY_API bool SupportsMaskMode(BlendMode mode);
 //
 // The rect is clipped to the destination surface and the mask pointer
 // follows the clip, so the caller may pass the unclipped rect with the mask
-// covering it. kSrc / kSrcOver only. Like FillSolidSpans, the caller must
-// have the accelerator enabled on its canvas. Returns false (without
-// touching pixels) when the configuration is unsupported or the accelerator
-// is unavailable (Validate fuse), in which case the caller must use the
-// scalar mask blend.
+// covering it. Like FillSolidSpans, the caller must have the accelerator
+// enabled on its canvas. Returns false (without touching pixels) when the
+// mode is one of those whose kernel rounds differently from the brush at
+// full coverage, the arguments are invalid, or the accelerator is
+// unavailable (Validate fuse), in which case the caller must use the scalar
+// mask blend. kDst returns true and writes nothing.
 SW_ACCEL_ENTRY_API bool BlendMaskRect(BlendMode mode, uint32_t src_pm,
                                       uint8_t* dst_base, size_t row_bytes,
                                       int32_t dst_width, int32_t dst_height,

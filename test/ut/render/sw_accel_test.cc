@@ -2342,16 +2342,44 @@ uint32_t MaskPixelRef(skity::BlendMode mode, uint32_t src_pm, uint8_t coverage,
       skity::PorterDuffBlend(src_pm, dst_pm, mode), dst_pm, coverage));
 }
 
+// The modes BlendMaskRect is expected to serve, spelled out so a shrunk
+// dispatch table cannot pass together with the test: the two fused modes,
+// kDst, and the separable modes whose full-coverage kernel is the brush's
+// formula. Everything else stays on the scalar chain.
+bool MaskServedExpected(skity::BlendMode mode) {
+  switch (mode) {
+    case skity::BlendMode::kClear:
+    case skity::BlendMode::kSrc:
+    case skity::BlendMode::kDst:
+    case skity::BlendMode::kSrcOver:
+    case skity::BlendMode::kPlus:
+    case skity::BlendMode::kModulate:
+    case skity::BlendMode::kScreen:
+    case skity::BlendMode::kOverlay:
+    case skity::BlendMode::kDarken:
+    case skity::BlendMode::kLighten:
+    case skity::BlendMode::kHardLight:
+    case skity::BlendMode::kDifference:
+    case skity::BlendMode::kExclusion:
+    case skity::BlendMode::kMultiply:
+      return true;
+    default:
+      return false;
+  }
+}
+
 // The mask kernels must agree to the bit with BlendGlyphMaskRect, and both
-// with the contract above: both supported modes, an opaque and a translucent
-// source (the paint alpha is part of the premul color), coverage edges on
-// rows longer than any vector plus a tail, and a rect extending past the
-// surface with negative offsets.
+// with the contract above, in every mode the accelerator serves: an opaque
+// and a translucent source (the paint alpha is part of the premul color),
+// coverage edges on rows longer than two staged chunks, and a rect that
+// leaves the surface at the top and on the right. A mode it does not serve
+// gets false with the pixels untouched.
 TEST(SWAccel, MaskRectMatchesScalarChain) {
-  constexpr int32_t kMaskW = 37;
-  constexpr int32_t kMaskH = 9;
-  constexpr int32_t kDstW = 64;
-  constexpr int32_t kDstH = 24;
+  constexpr int32_t kMaskW = 1100;
+  constexpr int32_t kMaskH = 3;
+  constexpr int32_t kDstW = 1088;
+  constexpr int32_t kDstH = 8;
+  constexpr int32_t kY = -1;
   std::vector<uint8_t> mask(kMaskW * kMaskH);
   uint32_t state = 0x9e3779b9u;
   for (auto& value : mask) {
@@ -2359,40 +2387,45 @@ TEST(SWAccel, MaskRectMatchesScalarChain) {
     value = kEdges[(NextRandom(state)) % 7];
   }
 
-  for (skity::BlendMode mode :
-       {skity::BlendMode::kSrc, skity::BlendMode::kSrcOver}) {
+  for (skity::BlendMode mode : AllBlendModes()) {
+    EXPECT_EQ(MaskServedExpected(mode), skity::sw_accel::SupportsMaskMode(mode))
+        << "mode " << static_cast<int>(mode);
+    const bool served = MaskServedExpected(mode);
     for (uint32_t src_pm : {0xff204060u, 0x80304050u, 0x01010203u}) {
-      for (int32_t x0 : {0, -4}) {
+      for (int32_t x0 : {0, -4, 100}) {
         std::vector<uint32_t> initial(kDstW * kDstH);
         for (auto& px : initial) {
           px = RandomColor(state);
         }
         // The contract, pixel by pixel, where the clipped rect lands.
         std::vector<uint32_t> expect = initial;
-        for (int32_t y = std::max(-2, 0); y < std::min(kMaskH - 2, kDstH);
+        for (int32_t y = std::max(kY, 0); y < std::min(kY + kMaskH, kDstH);
              y++) {
           for (int32_t x = std::max(x0, 0); x < std::min(x0 + kMaskW, kDstW);
                x++) {
             const uint8_t coverage =
-                mask[static_cast<size_t>(y + 2) * kMaskW + (x - x0)];
+                mask[static_cast<size_t>(y - kY) * kMaskW + (x - x0)];
             expect[static_cast<size_t>(y) * kDstW + x] =
                 MaskPixelRef(mode, src_pm, coverage,
                              initial[static_cast<size_t>(y) * kDstW + x]);
           }
         }
         std::vector<uint32_t> scalar = initial;
-        skity::BlendGlyphMaskRect(mask.data(), kMaskW, x0, -2, kMaskW, kMaskH,
+        skity::BlendGlyphMaskRect(mask.data(), kMaskW, x0, kY, kMaskW, kMaskH,
                                   reinterpret_cast<uint8_t*>(scalar.data()),
                                   kDstW * 4, kDstW, kDstH, src_pm, mode);
         std::vector<uint32_t> kernel = initial;
-        ASSERT_TRUE(skity::sw_accel::BlendMaskRect(
-            mode, src_pm, reinterpret_cast<uint8_t*>(kernel.data()), kDstW * 4,
-            kDstW, kDstH, x0, -2, mask.data(), kMaskW, kMaskW, kMaskH));
+        EXPECT_EQ(served,
+                  skity::sw_accel::BlendMaskRect(
+                      mode, src_pm, reinterpret_cast<uint8_t*>(kernel.data()),
+                      kDstW * 4, kDstW, kDstH, x0, kY, mask.data(), kMaskW,
+                      kMaskW, kMaskH))
+            << "mode " << static_cast<int>(mode);
         for (size_t i = 0; i < expect.size(); i++) {
           ASSERT_EQ(expect[i], scalar[i])
               << "scalar mode " << static_cast<int>(mode) << " src " << std::hex
               << src_pm << std::dec << " x0 " << x0 << " pixel " << i;
-          ASSERT_EQ(expect[i], kernel[i])
+          ASSERT_EQ(served ? expect[i] : initial[i], kernel[i])
               << "kernel mode " << static_cast<int>(mode) << " src " << std::hex
               << src_pm << std::dec << " x0 " << x0 << " pixel " << i;
         }
@@ -2478,6 +2511,61 @@ TEST(SWAccel, TextCanvasAccelMatchesLegacy) {
         << "pixel " << i << " (x " << (i % kW) << ", y " << (i / kW) << ")"
         << std::hex << ": legacy " << lp[i] << " accel " << ap[i];
   }
+}
+
+// Text in every blend mode over a backdrop with varied color and alpha: the
+// glyph mask blend takes the kernels in the served modes and the scalar
+// chain in the others, and both arms must come out pixel-identical.
+TEST(SWAccel, TextCanvasAccelMatchesLegacyInEveryMode) {
+  auto typeface = skity::Typeface::GetDefaultTypeface();
+  if (typeface == nullptr) {
+    GTEST_SKIP() << "no default typeface on this host";
+  }
+  constexpr int32_t kW = 160;
+  constexpr int32_t kH = 40;
+  skity::Paint text;
+  text.SetTypeface(typeface);
+  text.SetTextSize(24.f);
+  text.SetAntiAlias(true);
+  text.SetColor(skity::ColorSetARGB(0xc0, 0x30, 0x80, 0xe0));
+  auto blob =
+      skity::TextBlobBuilder().BuildTextBlob("Glyphs in every mode", text);
+  ASSERT_TRUE(blob);
+
+  for (skity::BlendMode mode : AllBlendModes()) {
+    SCOPED_TRACE(testing::Message() << "mode " << static_cast<int>(mode));
+    const auto draw = [&](skity::Canvas* c) {
+      for (int32_t x = 0; x < kW; x++) {
+        const auto v = static_cast<uint8_t>(x * 255 / (kW - 1));
+        skity::Paint backdrop;
+        backdrop.SetColor(skity::ColorSetARGB(static_cast<uint8_t>(60 + x), v,
+                                              static_cast<uint8_t>(255 - v),
+                                              static_cast<uint8_t>(v / 2)));
+        c->DrawRect(skity::Rect::MakeXYWH(x, 0.f, 1.f, static_cast<float>(kH)),
+                    backdrop);
+      }
+      skity::Paint paint = text;
+      paint.SetBlendMode(mode);
+      c->DrawTextBlob(blob.get(), 2.f, 28.f, paint);
+    };
+    skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
+    draw(skity::Canvas::MakeSoftwareCanvas(&legacy, kScalarCanvas).get());
+    skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
+    draw(skity::Canvas::MakeSoftwareCanvas(&accel).get());
+
+    const uint32_t* lp =
+        reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
+    const uint32_t* ap =
+        reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
+    for (size_t i = 0; i < static_cast<size_t>(kW) * kH; i++) {
+      ASSERT_EQ(lp[i], ap[i])
+          << "pixel " << i << " (x " << (i % kW) << ", y " << (i / kW) << ")"
+          << std::hex << ": legacy " << lp[i] << " accel " << ap[i];
+    }
+  }
+  // A staged mode takes the kernels; the HSL ones stay on the scalar chain.
+  EXPECT_TRUE(skity::sw_accel::SupportsMaskMode(skity::BlendMode::kPlus));
+  EXPECT_FALSE(skity::sw_accel::SupportsMaskMode(skity::BlendMode::kColor));
 }
 
 #endif  // SKITY_SW_ACCEL

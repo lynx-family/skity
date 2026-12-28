@@ -101,6 +101,7 @@ HWY_EXPORT(ImageRunLinearSrcOverKernel);
 HWY_EXPORT(PrepareBlitRowKernel);
 HWY_EXPORT(MaskRunSrcKernel);
 HWY_EXPORT(MaskRunSrcOverKernel);
+HWY_EXPORT(ApplyMaskRunKernel);
 
 namespace {
 
@@ -112,6 +113,9 @@ using CoverKernelFn = void (*)(uint8_t*, size_t, uint32_t, uint32_t);
 // dst = lerp(dst, blended, cover) for the staged partial-coverage path.
 using ApplyCoverFn = void (*)(uint8_t*, const uint8_t*, size_t, uint32_t);
 
+// dst = lerp(dst, blended, mask[i]) for the staged path under a glyph mask.
+using ApplyMaskFn = void (*)(uint8_t*, const uint8_t*, const uint8_t*, size_t);
+
 // Pixels per staged row chunk (the solid and gradient paths blend partial
 // rows and fetched rows through stack buffers of this size).
 constexpr int32_t kStagedChunk = 512;
@@ -119,9 +123,10 @@ constexpr int32_t kStagedChunk = 512;
 // The modes whose full-coverage kernel is the brush's formula word for word
 // (the startup check verifies it). Their partial spans can blend a staged
 // copy of the row through the kernel and interpolate it with the row - the
-// brush's own chain, in SIMD. The coeff modes that truncate, and kSoftLight
-// with its approximate Sqrt, run the brush's chain per pixel instead;
-// kSrcOver has a fused cover kernel.
+// brush's own chain, in SIMD. The coeff modes that truncate, kColorDodge and
+// kColorBurn (their division rounds a hair off the scalar float chain on
+// rare inputs), and kSoftLight with its approximate Sqrt, run the brush's
+// chain per pixel instead; kSrcOver has a fused cover kernel.
 bool StagedAtEdges(BlendMode mode) {
   switch (mode) {
     case BlendMode::kDstOver:
@@ -132,6 +137,8 @@ bool StagedAtEdges(BlendMode mode) {
     case BlendMode::kSrcATop:
     case BlendMode::kDstATop:
     case BlendMode::kXor:
+    case BlendMode::kColorDodge:
+    case BlendMode::kColorBurn:
     case BlendMode::kSoftLight:
     case BlendMode::kSrcOver:
       return false;
@@ -777,6 +784,14 @@ MaskKernelFn SelectMaskKernel(BlendMode mode) {
   return nullptr;
 }
 
+// The modes whose mask blend takes the staged path: the row kernels that
+// are the brush's formula, except the cross-channel HSL ones. Those run a
+// scalar loop per pixel anyway, and staging their rows only adds a copy and
+// an interpolation pass - glyph rows are short.
+bool MaskStagedAtEdges(BlendMode mode) {
+  return StagedAtEdges(mode) && mode < BlendMode::kHue;
+}
+
 // Scalar mirror of the glyph-mask blend chain: the real PorterDuffBlend on
 // the full-coverage color, then the real ApplyCoverage weighted sum with
 // the mask byte. Zero coverage is the identity. Over memory words.
@@ -788,10 +803,9 @@ uint32_t ReferenceMaskBlend(BlendMode mode, uint32_t src_pm, uint8_t coverage,
 }
 
 bool ValidateMasks() {
-  // Mask kernels against the scalar chain: both supported modes, a
-  // translucent and an opaque source, and rows with every coverage edge
-  // (0, 1, 64, 128, 200, 254, 255) longer than any vector plus a tail.
-  // Bit-exact.
+  // Mask kernels against the scalar chain: both fused modes, a translucent
+  // and an opaque source, and rows with every coverage edge (0, 1, 64, 128,
+  // 200, 254, 255) longer than any vector plus a tail. Bit-exact.
   uint8_t mask[71];
   for (size_t i = 0; i < sizeof(mask); i++) {
     static const uint8_t kEdgeValues[] = {0, 1, 64, 128, 200, 254, 255};
@@ -811,6 +825,29 @@ bool ValidateMasks() {
         if (dst[i] != expect[i]) {
           return false;
         }
+      }
+    }
+  }
+  {
+    // The staged path's per-pixel interpolation, against ApplyCoverage on
+    // rows already blended at full coverage. The kernels that produce those
+    // rows are checked against the brush's formula where Validate() checks
+    // every mode that takes a staged path.
+    const ApplyMaskFn apply_mask = HWY_DYNAMIC_DISPATCH(ApplyMaskRunKernel);
+    uint32_t dst[71];
+    uint32_t blended[71];
+    uint32_t expect[71];
+    for (size_t i = 0; i < 71; i++) {
+      dst[i] = ColorToPMColor(static_cast<uint32_t>(i * 2654435761u));
+      blended[i] = ColorToPMColor(static_cast<uint32_t>(i * 40503u + 7919u));
+      expect[i] = PMColorSwapRB(ApplyCoverage(PMColorSwapRB(blended[i]),
+                                              PMColorSwapRB(dst[i]), mask[i]));
+    }
+    apply_mask(reinterpret_cast<uint8_t*>(dst),
+               reinterpret_cast<const uint8_t*>(blended), mask, 71);
+    for (size_t i = 0; i < 71; i++) {
+      if (dst[i] != expect[i]) {
+        return false;
       }
     }
   }
@@ -1987,7 +2024,12 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
 }
 
 bool SupportsMaskMode(BlendMode mode) {
-  return mode == BlendMode::kSrc || mode == BlendMode::kSrcOver;
+  // kSrc / kSrcOver through the fused mask kernels, kDst with nothing to
+  // write, and the separable modes whose full-coverage kernel is the brush's
+  // formula through the staged path. The others stay on the scalar mask
+  // blend.
+  return SelectMaskKernel(mode) != nullptr || mode == BlendMode::kDst ||
+         MaskStagedAtEdges(mode);
 }
 
 bool BlendMaskRect(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
@@ -1999,9 +2041,28 @@ bool BlendMaskRect(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
   if (!Available()) {
     return false;
   }
-  MaskKernelFn kernel = SelectMaskKernel(mode);
-  if (kernel == nullptr || mask == nullptr || width < 0 || height < 0) {
+  if (mask == nullptr || width < 0 || height < 0) {
     return false;
+  }
+  // r = d: nothing to write.
+  if (mode == BlendMode::kDst) {
+    return true;
+  }
+  MaskKernelFn fused = SelectMaskKernel(mode);
+  // Every other served mode blends a copy of each row through its
+  // full-coverage kernel and interpolates the row toward that copy by the
+  // mask - the brush's chain for a solid fill at partial coverage, in SIMD.
+  RunKernelFn staged = nullptr;
+  ApplyMaskFn apply_mask = nullptr;
+  if (fused == nullptr) {
+    if (!MaskStagedAtEdges(mode)) {
+      return false;
+    }
+    staged = SelectRunKernel(mode);
+    if (staged == nullptr) {
+      return false;
+    }
+    apply_mask = HWY_DYNAMIC_DISPATCH(ApplyMaskRunKernel);
   }
   // Clip the rect to the destination surface; the mask pointer follows the
   // clip so the caller can pass an unclipped rect with a full mask.
@@ -2015,10 +2076,28 @@ bool BlendMaskRect(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
   mask +=
       static_cast<size_t>(y0 - y) * mask_stride + static_cast<size_t>(x0 - x);
   const size_t count = static_cast<size_t>(x1 - x0);
+  // The staged blend starts from a copy of the destination unless the mode
+  // ignores it (kClear's kernel zeroes the row).
+  const bool needs_dst_copy = mode != BlendMode::kClear;
+  alignas(64) uint32_t blended[kStagedChunk];
   for (int32_t row = y0; row < y1; row++) {
-    kernel(dst_base + static_cast<size_t>(row) * row_bytes +
-               static_cast<size_t>(x0) * 4,
-           mask, count, src_pm);
+    uint8_t* dst_row = dst_base + static_cast<size_t>(row) * row_bytes +
+                       static_cast<size_t>(x0) * 4;
+    if (fused != nullptr) {
+      fused(dst_row, mask, count, src_pm);
+    } else {
+      for (size_t off = 0; off < count; off += kStagedChunk) {
+        const size_t n =
+            std::min(static_cast<size_t>(kStagedChunk), count - off);
+        uint8_t* dst_chunk = dst_row + off * 4;
+        if (needs_dst_copy) {
+          memcpy(blended, dst_chunk, n * 4);
+        }
+        staged(reinterpret_cast<uint8_t*>(blended), n, src_pm);
+        apply_mask(dst_chunk, reinterpret_cast<const uint8_t*>(blended),
+                   mask + off, n);
+      }
+    }
     mask += mask_stride;
   }
   return true;

@@ -639,10 +639,13 @@ SKITY_BENCH_HAIRLINES_LEGACY(Multiply, kMultiply)
 
 // Text through the legacy path-rasterization pipeline (M2-2 replaces it with
 // the A8 glyph atlas): per-glyph path load, path rasterization and mask
-// blending at a steady state, with the scaler cache warm.
-static void BM_SWDrawTextBlobFill(benchmark::State& state) {
+// blending at a steady state, with the scaler cache warm. The kPlus variant
+// takes the staged mask path of the accelerator.
+static void DrawTextBlobFill(benchmark::State& state,
+                             const skity::SoftwareCanvasOptions& options,
+                             skity::BlendMode mode) {
   skity::Bitmap bitmap(1000, 800, skity::AlphaType::kPremul_AlphaType);
-  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap, options);
   auto typeface = skity::Typeface::GetDefaultTypeface();
   if (typeface == nullptr) {
     state.SkipWithError("no default typeface on this host");
@@ -654,6 +657,12 @@ static void BM_SWDrawTextBlobFill(benchmark::State& state) {
   paint.SetTextSize(24.f);
   paint.SetAntiAlias(true);
   paint.SetColor(skity::Color_BLACK);
+  if (mode != skity::BlendMode::kSrcOver) {
+    // A backdrop and a lit color, so the mode has something to blend.
+    canvas->Clear(skity::ColorSetARGB(255, 40, 44, 52));
+    paint.SetColor(skity::ColorSetARGB(255, 230, 120, 40));
+  }
+  paint.SetBlendMode(mode);
 
   skity::TextBlobBuilder builder;
   auto blob =
@@ -667,7 +676,29 @@ static void BM_SWDrawTextBlobFill(benchmark::State& state) {
     canvas->DrawTextBlob(blob.get(), 20.f, 64.f, paint);
   }
 }
+
+static void BM_SWDrawTextBlobFill(benchmark::State& state) {
+  DrawTextBlobFill(state, {}, skity::BlendMode::kSrcOver);
+}
 BENCHMARK(BM_SWDrawTextBlobFill)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawTextBlobPlus(benchmark::State& state) {
+  DrawTextBlobFill(state, {}, skity::BlendMode::kPlus);
+}
+BENCHMARK(BM_SWDrawTextBlobPlus)->Unit(benchmark::kMicrosecond);
+
+#ifdef SKITY_SW_ACCEL
+// The same text on the scalar glyph-mask blend.
+static void BM_SWDrawTextBlobFillLegacy(benchmark::State& state) {
+  DrawTextBlobFill(state, kLegacyCanvas, skity::BlendMode::kSrcOver);
+}
+BENCHMARK(BM_SWDrawTextBlobFillLegacy)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawTextBlobPlusLegacy(benchmark::State& state) {
+  DrawTextBlobFill(state, kLegacyCanvas, skity::BlendMode::kPlus);
+}
+BENCHMARK(BM_SWDrawTextBlobPlusLegacy)->Unit(benchmark::kMicrosecond);
+#endif
 
 class GradientSpanTest : public skity::GradientColorBrush {
  public:
