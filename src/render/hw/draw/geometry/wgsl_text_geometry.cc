@@ -162,7 +162,9 @@ void WGSLTextGeometry::WriteVSMain(std::stringstream& ss) const {
   ss << R"(
   output.pos = get_vertex_position(pos, common_slot);
   output.v_txt_index = get_texture_index(uv.x);
-  output.v_uv = get_texture_uv(uv);
+  let texel_uv: vec2<f32> = get_texture_uv(uv);
+  let atlas_size_inv: vec2<f32> = common_slot.extraInfo.zw;
+  output.v_uv = texel_uv * atlas_size_inv;
 )";
 }
 
@@ -175,11 +177,7 @@ std::optional<std::vector<std::string>> WGSLTextGeometry::GetVarings() const {
 
 void WGSLTextGeometry::WriteFSFunctionsAndStructs(std::stringstream& ss) const {
   ss << R"(
-fn get_text_atlas_color(font_index: i32, uv: vec2<f32>) -> vec4<f32> {
-  var dimensions: vec2<u32> = vec2<u32>(textureDimensions(uTextAtlas0));
-  var texture_uv: vec2<f32> =
-      vec2<f32>(uv.x / f32(dimensions.x), uv.y / f32(dimensions.y));
-
+fn get_text_atlas_color(font_index: i32, texture_uv: vec2<f32>) -> vec4<f32> {
   if font_index == 0 {
     return textureSampleLevel(uTextAtlas0, uTextSampler, texture_uv, 0.0);
   } else if font_index == 1 {
@@ -242,7 +240,11 @@ void WGSLTextGeometry::WriteFSAlphaMask(std::stringstream& ss) const {
   } else {
     dist_grad = dist_grad * inversesqrt(dg_len2);
   }
-  let jacobian: mat2x2<f32> = mat2x2<f32>(dFdx(input.v_uv), dFdy(input.v_uv));
+  // The SDF filter width uses derivatives in atlas texels.
+  let dims: vec2<u32> = textureDimensions(uTextAtlas0);
+  let atlas_size: vec2<f32> = vec2<f32>(f32(dims.x), f32(dims.y));
+  let texel_uv: vec2<f32> = input.v_uv * atlas_size;
+  let jacobian: mat2x2<f32> = mat2x2<f32>(dFdx(texel_uv), dFdy(texel_uv));
   let grad: vec2<f32> = jacobian * dist_grad;
   let afwidth: f32 = 0.65 * length(grad);
 
@@ -257,6 +259,21 @@ void WGSLTextGeometry::PrepareCMD(Command* cmd, HWDrawContext* context,
   SKITY_TRACE_EVENT(WGSLTextGeometry_PrepareCMD);
 
   if (cmd == nullptr || cmd->pipeline == nullptr) {
+    return;
+  }
+
+  // All pages in a batch have the same size. Use the page bound to slot zero
+  // after single-page remapping.
+  size_t texture_index = single_texture_index_.value_or(0);
+  if (!data_.textures[texture_index]) {
+    return;
+  }
+  const auto& desc = data_.textures[texture_index]->GetDescriptor();
+  if (desc.width == 0 || desc.height == 0) {
+    return;
+  }
+  const Vec2 atlas_size_inv{1.f / desc.width, 1.f / desc.height};
+  if (!UploadCommonInfo(cmd, context, transform, clip_depth, atlas_size_inv)) {
     return;
   }
 
@@ -293,23 +310,7 @@ void WGSLTextGeometry::PrepareCMD(Command* cmd, HWDrawContext* context,
   cmd->instance_count = instance_buffer_view.range / sizeof(Instance);
   cmd->instance_buffer = instance_buffer_view;
 
-  auto pipeline = cmd->pipeline;
-
-  auto group = pipeline->GetBindingGroup(0);
-  if (group == nullptr) {
-    return;
-  }
-
-  // bind CommonSlot
-  auto common_slot = group->GetEntry(0);
-
-  if (!SetupCommonInfo(common_slot, context->mvp, transform, clip_depth)) {
-    return;
-  }
-
-  UploadBindGroup(group->group, common_slot, cmd, context);
-
-  auto geometry_group = pipeline->GetBindingGroup(3);
+  auto geometry_group = cmd->pipeline->GetBindingGroup(3);
   if (geometry_group == nullptr) {
     return;
   }
@@ -324,11 +325,6 @@ void WGSLTextGeometry::PrepareCMD(Command* cmd, HWDrawContext* context,
     UploadBindGroup(geometry_group->group, entry, cmd, context);
   }
 
-  // Only slot zero is remapped. Later slots keep their normal fallback.
-  size_t texture_index = single_texture_index_.value_or(0);
-  if (data_.textures[texture_index] == nullptr) {
-    return;
-  }
   auto sampler_entry = geometry_group->GetEntry(0);
   if (sampler_entry == nullptr ||
       sampler_entry->type != wgx::BindingType::kSampler) {
@@ -336,6 +332,7 @@ void WGSLTextGeometry::PrepareCMD(Command* cmd, HWDrawContext* context,
   }
   UploadBindGroup(geometry_group->group, sampler_entry, cmd, data_.sampler);
 
+  // Only slot zero is remapped. Later slots keep their normal fallback.
   for (size_t i = 0; i < data_.textures.size(); ++i) {
     auto texture_entry = geometry_group->GetEntry(i + 1);
     if (texture_entry == nullptr ||

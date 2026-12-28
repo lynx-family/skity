@@ -8,6 +8,7 @@
 #include <wgsl_cross.h>
 
 #include <skity/effect/shader.hpp>
+#include <skity/geometry/vector.hpp>
 
 #include "src/gpu/gpu_sampler.hpp"
 #include "src/gpu/gpu_shader_function.hpp"
@@ -40,10 +41,10 @@ const char* RemapTileFunction();
  *
  * It contains the struct for common vertex info:
  * ```
- *  struct CommonInfo {
+ *  struct CommonSlot {
  *    mvp             : mat4x4<f32>,
  *    userTransform   : mat4x4<f32>,
- *    extraInfo       : mat4x4<f32>,
+ *    extraInfo       : vec4<f32>,  // x: clip depth, zw: geometry data
  *  };
  * ```
  *
@@ -54,10 +55,12 @@ const char* RemapTileFunction();
 const char* CommonVertexWGSL();
 
 bool SetupCommonInfo(const wgx::BindGroupEntry* entry, const Matrix& mvp,
-                     const Matrix& user_transform, float clip_depth);
+                     const Matrix& user_transform, float clip_depth,
+                     Vec2 geometry_info = {});
 
 bool UploadCommonInfo(Command* cmd, HWDrawContext* context,
-                      const Matrix& transform, float clip_depth);
+                      const Matrix& transform, float clip_depth,
+                      Vec2 geometry_info = {});
 
 bool SetupInvMatrix(const wgx::BindGroupEntry* entry,
                     const Matrix& local_matrix);
