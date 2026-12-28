@@ -116,14 +116,14 @@ std::shared_ptr<ColorFilter> ResolveColorFilterForTarget(
 }  // namespace
 
 #ifdef SKITY_SW_ACCEL
-// Fast path: constant-color fills (no shader / color filter) on premul
-// RGBA8888 targets go straight to the SIMD kernels; falls back to the
-// legacy brush when anything is unsupported.
+// Fast path: constant-color fills (no shader) on premul RGBA8888 targets go
+// straight to the SIMD kernels; falls back to the legacy brush when anything
+// is unsupported. A color filter costs one call: it is folded into the
+// source color.
 static bool TryAccelerateSolidFill(std::vector<Span> const& spans,
                                    const Paint& paint, bool stroke,
                                    Bitmap* bitmap, bool accel_enabled) {
   if (!accel_enabled || spans.empty() || paint.GetShader() ||
-      paint.GetColorFilter() ||
       !sw_accel::SupportsSolidMode(paint.GetBlendMode()) ||
       bitmap->GetAlphaType() != AlphaType::kPremul_AlphaType ||
       bitmap->GetColorType() != ColorType::kRGBA) {
@@ -136,6 +136,12 @@ static bool TryAccelerateSolidFill(std::vector<Span> const& spans,
   Color4f color = stroke ? paint.GetStrokeColor(bitmap_space)
                          : paint.GetFillColor(bitmap_space);
   uint32_t src_pm = ColorToPMColor(Color4fToColor(color));
+  // The solid brush filters that same color once (the color already carries
+  // the paint alpha), so the kernels get the filtered color.
+  if (auto filter =
+          ResolveColorFilterForTarget(paint.GetColorFilter(), bitmap_space)) {
+    src_pm = filter->FilterColor(src_pm);
+  }
   return sw_accel::FillSolidSpans(
       paint.GetBlendMode(), src_pm, bitmap->GetPixelAddr(), bitmap->RowBytes(),
       static_cast<int32_t>(bitmap->Width()),

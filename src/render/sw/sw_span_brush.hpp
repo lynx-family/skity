@@ -81,6 +81,9 @@ class SWSpanBrush {
 
   BlendMode GetBlendMode() const { return blend_; }
 
+  // The paint's color filter, resolved into the target's color space.
+  ColorFilter* GetColorFilter() const { return color_filter_; }
+
   SWRenderTarget& GetRenderTarget() { return render_target_; }
 
   virtual void BrushH(int32_t x, int32_t y, int32_t length, uint8_t coverage);
