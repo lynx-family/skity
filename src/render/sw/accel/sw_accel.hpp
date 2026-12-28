@@ -241,7 +241,8 @@ SW_ACCEL_ENTRY_API bool SupportsImageMode(BlendMode mode);
 // coverage. The other modes blend a fetched row like FillGradientSpans does:
 // at full coverage through the engines (which round a few coefficient modes
 // one level differently from the brush), at partial coverage with the
-// brush's own write-side chain.
+// brush's own write-side chain. A draw at unit scale with an integer
+// translation reads its rows straight from the texture instead of sampling.
 //
 // Like FillSolidSpans, the caller must have the accelerator enabled on
 // its canvas. Returns false (without touching pixels) when the configuration

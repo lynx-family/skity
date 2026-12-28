@@ -1867,6 +1867,162 @@ TEST(SWAccel, ImageStagedModesBlendOwnFetch) {
   }
 }
 
+// A draw at unit scale with an integer translation reads each span as one
+// contiguous texture row instead of sampling. Every texel then lands on
+// exactly one device pixel, so kSrc / kSrcOver must still be the scalar
+// chain bit for bit: nearest at any texture size, bilinear at power-of-two
+// sizes (where the sampler's weight is exactly zero), for premul and unpremul
+// textures, at full and partial paint alpha, at full and partial span
+// coverage. The other modes keep the bounds of the sampled path
+// (ImageStagedModesBlendOwnFetch). A span that leaves the texture takes the
+// sampling kernel instead; the negative offsets cover that mix.
+TEST(SWAccel, ImageOneToOneBlitsMatchLegacyChain) {
+  struct Shape {
+    uint32_t width;
+    uint32_t height;
+    skity::FilterMode filter;
+  };
+  const Shape shapes[] = {
+      {37, 23, skity::FilterMode::kNearest},
+      {256, 64, skity::FilterMode::kLinear},
+      {64, 16, skity::FilterMode::kLinear},
+      // Not power-of-two under bilinear filtering: the sampler stays.
+      {37, 23, skity::FilterMode::kLinear},
+  };
+  const int32_t offsets[][2] = {{0, 0}, {5, -3}, {-11, 7}, {-40, 0}};
+  const skity::TileMode tile = skity::TileMode::kClamp;
+  uint32_t state = 0x1b117fu;
+
+  for (const Shape& shape : shapes) {
+    skity::Bitmap premul_tex(shape.width, shape.height,
+                             skity::AlphaType::kPremul_AlphaType);
+    skity::Bitmap unpremul_tex(shape.width, shape.height,
+                               skity::AlphaType::kUnpremul_AlphaType);
+    for (uint32_t y = 0; y < shape.height; y++) {
+      for (uint32_t x = 0; x < shape.width; x++) {
+        const uint32_t alpha = ((x * 7 + y * 5) % 8) * 36;
+        const uint32_t hash = NextRandom(state);
+        premul_tex.SetPixel(x, y,
+                            skity::ColorSetARGB(alpha, hash % (alpha + 1),
+                                                (hash >> 8) % (alpha + 1),
+                                                (hash >> 16) % (alpha + 1)));
+        unpremul_tex.SetPixel(
+            x, y,
+            skity::ColorSetARGB((hash >> 24) % 256, hash % 256,
+                                (hash >> 8) % 256, (hash >> 16) % 256));
+      }
+    }
+    const float w = static_cast<float>(shape.width);
+    const float h = static_cast<float>(shape.height);
+
+    for (skity::Bitmap* tex : {&premul_tex, &unpremul_tex}) {
+      for (const auto& offset : offsets) {
+        const float m[6] = {
+            1.f / w, 0.f,     static_cast<float>(offset[0]) / w,
+            0.f,     1.f / h, static_cast<float>(offset[1]) / h};
+        for (const uint8_t global_alpha : {255, 150}) {
+          const skity::sw_accel::ImageParams p =
+              MakeImageParams(tex, m, tile, tile, shape.filter, global_alpha);
+          // The source word of every surface pixel, through the real
+          // sampler, once per configuration.
+          std::vector<uint32_t> src(kWidth * kHeight);
+          for (int32_t y = 0; y < kHeight; y++) {
+            for (int32_t x = 0; x < kWidth; x++) {
+              src[static_cast<size_t>(y) * kWidth + x] = ImagePixelRef(
+                  tex, m, tile, tile, shape.filter, x, y, global_alpha);
+            }
+          }
+          const std::vector<Span> random_spans = RandomSpans(state);
+
+          for (BlendMode mode : AllBlendModes()) {
+            // Pass 0 at full coverage, pass 1 with partial spans.
+            for (int pass = 0; pass < 2; pass++) {
+              std::vector<Span> spans = random_spans;
+              for (Span& span : spans) {
+                span.cover = pass == 0 ? 255 : 1 + span.cover % 254;
+              }
+              std::vector<uint32_t> actual(kWidth * kHeight);
+              for (auto& px : actual) {
+                px = RandomColor(state);
+              }
+              // The spans may overlap: every span is applied before the
+              // comparison. A full-coverage span of a staged mode blends
+              // through the engines' scalar twin, within the engines'
+              // rounding; a partial span, and kSrc / kSrcOver at any
+              // coverage, is the brush's chain bit for bit. The rounding
+              // bounds add up over the spans touching a pixel.
+              const bool fused =
+                  mode == BlendMode::kSrc || mode == BlendMode::kSrcOver;
+              std::vector<uint32_t> expect = actual;
+              std::vector<int32_t> tolerance(kWidth * kHeight, 0);
+              ASSERT_TRUE(skity::sw_accel::FillImageSpans(
+                  p, mode, reinterpret_cast<uint8_t*>(actual.data()),
+                  kWidth * 4, kWidth, kHeight, spans.data(), spans.size()));
+              for (const Span& span : spans) {
+                int32_t x = span.x;
+                int32_t y = span.y;
+                int32_t len = span.len;
+                if (y < 0 || y >= kHeight || x >= kWidth || len <= 0) {
+                  continue;
+                }
+                if (x < 0) {
+                  len += x;
+                  x = 0;
+                }
+                if (x + len > kWidth) {
+                  len = kWidth - x;
+                }
+                if (len <= 0) {
+                  continue;
+                }
+                const uint8_t cover = static_cast<uint8_t>(span.cover);
+                const int32_t span_tolerance =
+                    cover != 255 || fused           ? 0
+                    : mode == BlendMode::kSoftLight ? 2
+                    : mode >= BlendMode::kOverlay   ? 1
+                                                    : 0;
+                for (int32_t i = 0; i < len; i++) {
+                  const size_t idx = static_cast<size_t>(y) * kWidth + x + i;
+                  expect[idx] =
+                      cover == 255 && !fused
+                          ? ReferenceBlend(mode, src[idx], expect[idx])
+                          : ImageBlendRef(mode, src[idx], expect[idx], cover);
+                  tolerance[idx] += span_tolerance;
+                }
+              }
+              for (size_t idx = 0; idx < expect.size(); idx++) {
+                const uint32_t got = actual[idx];
+                // Streamed only when an assertion fails.
+                auto where = [&](int shift) {
+                  return testing::Message()
+                         << "shape " << shape.width << "x" << shape.height
+                         << " filter " << static_cast<int>(shape.filter)
+                         << " tex "
+                         << (tex == &premul_tex ? "premul" : "unpremul")
+                         << " offset " << offset[0] << "," << offset[1]
+                         << " ga " << static_cast<int>(global_alpha) << " mode "
+                         << static_cast<int>(mode) << " pass " << pass
+                         << " pixel " << idx << " shift " << shift;
+                };
+                if (tolerance[idx] == 0) {
+                  ASSERT_EQ(expect[idx], got) << where(0);
+                } else {
+                  for (int shift = 0; shift < 32; shift += 8) {
+                    const int32_t d =
+                        static_cast<int32_t>((got >> shift) & 0xff) -
+                        static_cast<int32_t>((expect[idx] >> shift) & 0xff);
+                    ASSERT_LE(d < 0 ? -d : d, tolerance[idx]) << where(shift);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 void DrawImageScene(skity::Canvas* canvas) {
   // Every draw exercises a different gate: premul nearest/linear and an
   // unpremul texture through the accelerator, tile-mode shader rects, a
@@ -1920,6 +2076,15 @@ void DrawImageScene(skity::Canvas* canvas) {
       image_a, linear, skity::TileMode::kDecal, skity::TileMode::kClamp));
   canvas->DrawRect(skity::Rect::MakeXYWH(34.f, 44.f, 30.f, 24.f), paint);
   paint.SetShader(nullptr);
+
+  // 1:1 at integer offsets, where the rows come straight from the texture:
+  // nearest on any size, linear on the power-of-two one, and an unpremul
+  // texture under paint alpha.
+  canvas->DrawImage(image_a, 52.f, 30.f);
+  canvas->DrawImage(image_a, 70.f, 30.f, linear);
+  paint.SetAlphaF(0.5f);
+  canvas->DrawImage(image_b, 84.f, 30.f, nearest, &paint);
+  paint.SetAlphaF(1.f);
 
   canvas->DrawImageRect(image_c, skity::Rect::MakeWH(4.f, 4.f),
                         skity::Rect::MakeXYWH(66.f, 48.f, 26.f, 20.f), linear);

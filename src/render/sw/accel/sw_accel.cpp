@@ -56,6 +56,7 @@ HWY_EXPORT(SolidRunSaturationKernel);
 HWY_EXPORT(SolidRunColorKernel);
 HWY_EXPORT(SolidRunLuminosityKernel);
 HWY_EXPORT(ApplyCoverRunKernel);
+HWY_EXPORT(VariableRunSrcOverKernel);
 HWY_EXPORT(VariableRunSrcOverCoverKernel);
 
 HWY_EXPORT(GradientRunLinearSrcKernel);
@@ -97,6 +98,7 @@ HWY_EXPORT(ImageRunNearestSrcKernel);
 HWY_EXPORT(ImageRunLinearSrcKernel);
 HWY_EXPORT(ImageRunNearestSrcOverKernel);
 HWY_EXPORT(ImageRunLinearSrcOverKernel);
+HWY_EXPORT(PrepareBlitRowKernel);
 HWY_EXPORT(MaskRunSrcKernel);
 HWY_EXPORT(MaskRunSrcOverKernel);
 
@@ -230,8 +232,71 @@ VariableKernelFn SelectVariableKernel(BlendMode mode) {
   }
 }
 
+// Row preparation for the 1:1 image blit.
+using PrepareBlitRowFn = void (*)(uint8_t*, const uint8_t*, size_t, bool,
+                                  uint32_t);
+
 using ImageKernelFn = void (*)(uint8_t*, const ImageParams*, int32_t, int32_t,
                                size_t, uint32_t);
+
+// Device and texture coordinates up to this size keep the 1:1 test below
+// exact: the matrix tolerances scale with the coordinate.
+constexpr int32_t kMaxExactBlitCoord = 16384;
+
+bool IsPowerOfTwo(int32_t v) { return v > 0 && (v & (v - 1)) == 0; }
+
+// Whether the draw places every texel on exactly one device pixel (unit
+// scale, no rotation or skew, an integer translation), so a span can read
+// its source as one contiguous texture row instead of going through the uv
+// math and the texel gather. The translation comes back in out_dx / out_dy.
+bool CanBlit1To1(const ImageParams& p, int32_t& out_dx, int32_t& out_dy) {
+  if (p.m01 != 0.f || p.m10 != 0.f) {
+    return false;
+  }
+  if (p.tex_width > kMaxExactBlitCoord || p.tex_height > kMaxExactBlitCoord) {
+    return false;
+  }
+  const float w = static_cast<float>(p.tex_width);
+  const float h = static_cast<float>(p.tex_height);
+  const float dx_f = p.m02 * w;
+  const float dy_f = p.m12 * h;
+  if (!std::isfinite(dx_f) || !std::isfinite(dy_f)) {
+    return false;
+  }
+  const int32_t dx = static_cast<int32_t>(std::lround(dx_f));
+  const int32_t dy = static_cast<int32_t>(std::lround(dy_f));
+  if (std::abs(dx) > kMaxExactBlitCoord || std::abs(dy) > kMaxExactBlitCoord) {
+    return false;
+  }
+  if (!p.bilinear) {
+    // Nearest truncates u * w, which is then x + dx + 0.5 give or take the
+    // matrix error: well inside the integer on both sides.
+    if (std::abs(p.m00 * w - 1.f) > 1e-6f ||
+        std::abs(p.m11 * h - 1.f) > 1e-6f ||
+        std::abs(dx_f - static_cast<float>(dx)) > 1e-4f ||
+        std::abs(dy_f - static_cast<float>(dy)) > 1e-4f) {
+      return false;
+    }
+    out_dx = dx;
+    out_dy = dy;
+    return true;
+  }
+  // Bilinear samples at floor(u * w - 0.5) with the fraction of u * w - 0.5
+  // as the weight. With power-of-two sizes and matrix entries that are the
+  // exact reciprocals, u * w - 0.5 is an exact integer: the weight is zero
+  // and the read is the one texel, bit for bit what the sampler returns.
+  if (!IsPowerOfTwo(p.tex_width) || !IsPowerOfTwo(p.tex_height)) {
+    return false;
+  }
+  if (p.m00 != 1.f / w || p.m11 != 1.f / h ||
+      p.m02 != static_cast<float>(dx) / w ||
+      p.m12 != static_cast<float>(dy) / h) {
+    return false;
+  }
+  out_dx = dx;
+  out_dy = dy;
+  return true;
+}
 
 ImageKernelFn SelectImageKernel(const ImageParams& params, BlendMode mode) {
   if (mode == BlendMode::kSrc) {
@@ -906,6 +971,43 @@ void ValidateOnce() {
                           dst_pm, cover));
         if (out[i] != expect) {
           return;
+        }
+      }
+    }
+    // The 1:1 image blit: SrcOver on a contiguous row is the same blend
+    // without the coverage step, and a row of an unpremul texture or a
+    // translucent paint goes through the brush's premul and alpha folds.
+    const VariableKernelFn src_over =
+        HWY_DYNAMIC_DISPATCH(VariableRunSrcOverKernel);
+    memcpy(out, dst, sizeof(out));
+    src_over(reinterpret_cast<uint8_t*>(out),
+             reinterpret_cast<const uint8_t*>(blended), 71);
+    for (size_t i = 0; i < 71; i++) {
+      const uint32_t expect = PMColorSwapRB(
+          PorterDuffBlend(PMColorSwapRB(blended[i]), PMColorSwapRB(dst[i]),
+                          BlendMode::kSrcOver));
+      if (out[i] != expect) {
+        return;
+      }
+    }
+    const PrepareBlitRowFn prepare_row =
+        HWY_DYNAMIC_DISPATCH(PrepareBlitRowKernel);
+    for (const bool src_premul : {true, false}) {
+      for (const uint32_t alpha : {255u, 173u, 1u, 0u}) {
+        prepare_row(reinterpret_cast<uint8_t*>(out),
+                    reinterpret_cast<const uint8_t*>(blended), 71, src_premul,
+                    alpha);
+        for (size_t i = 0; i < 71; i++) {
+          uint32_t pm = PMColorSwapRB(blended[i]);
+          if (!src_premul) {
+            pm = ColorToPMColor(pm);
+          }
+          if (alpha != 255) {
+            pm = PMColorMul(pm, ColorSetARGB(alpha, alpha, alpha, alpha));
+          }
+          if (out[i] != PMColorSwapRB(pm)) {
+            return;
+          }
         }
       }
     }
@@ -1701,6 +1803,34 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
       return false;
     }
   }
+  // A draw that maps every texel onto one device pixel reads its source from
+  // the texture rows directly (CanBlit1To1); kSrc / kSrcOver keep the
+  // brush's exact chain on those rows too, through the row kernels.
+  int32_t blit_dx = 0;
+  int32_t blit_dy = 0;
+  const bool can_blit = CanBlit1To1(params, blit_dx, blit_dy);
+  // The casts resolve the Caller -> function pointer conversion before the
+  // conditionals: MSVC rejects a conditional whose operands are a Highway
+  // Caller and nullptr (no conversion either way).
+  const VariableKernelFn src_over =
+      can_blit ? static_cast<VariableKernelFn>(
+                     HWY_DYNAMIC_DISPATCH(VariableRunSrcOverKernel))
+               : nullptr;
+  const VariableCoverKernelFn src_over_cover =
+      can_blit ? static_cast<VariableCoverKernelFn>(
+                     HWY_DYNAMIC_DISPATCH(VariableRunSrcOverCoverKernel))
+               : nullptr;
+  const ApplyCoverFn apply_cover =
+      can_blit
+          ? static_cast<ApplyCoverFn>(HWY_DYNAMIC_DISPATCH(ApplyCoverRunKernel))
+          : nullptr;
+  // A premul texture at full paint alpha is its own source row; otherwise
+  // the row is premultiplied and scaled first.
+  const PrepareBlitRowFn prepare_row =
+      can_blit && !(params.src_premul && params.global_alpha == 255)
+          ? HWY_DYNAMIC_DISPATCH(PrepareBlitRowKernel)
+          : static_cast<PrepareBlitRowFn>(nullptr);
+
   alignas(64) uint32_t staged[kStagedChunk];
   if (clear) {
     memset(staged, 0, sizeof(staged));
@@ -1733,6 +1863,47 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
     }
     uint8_t* dst = dst_base + static_cast<size_t>(y) * row_bytes +
                    static_cast<size_t>(x) * 4;
+    // The whole span inside the texture needs no tile addressing. A span
+    // that leaves it takes the regular kernel below.
+    if (can_blit && x + blit_dx >= 0 && x + len + blit_dx <= params.tex_width &&
+        y + blit_dy >= 0 && y + blit_dy < params.tex_height &&
+        x + len <= kMaxExactBlitCoord && y < kMaxExactBlitCoord) {
+      const uint8_t* src_row =
+          params.texels +
+          static_cast<size_t>(y + blit_dy) * params.tex_row_bytes +
+          static_cast<size_t>(x + blit_dx) * 4;
+      for (int32_t off = 0; off < len; off += kStagedChunk) {
+        const int32_t n = std::min(kStagedChunk, len - off);
+        const uint8_t* src = src_row + static_cast<size_t>(off) * 4;
+        uint8_t* chunk = dst + static_cast<size_t>(off) * 4;
+        if (prepare_row != nullptr) {
+          prepare_row(reinterpret_cast<uint8_t*>(staged), src,
+                      static_cast<size_t>(n), params.src_premul,
+                      params.global_alpha);
+          src = reinterpret_cast<const uint8_t*>(staged);
+        }
+        const size_t count = static_cast<size_t>(n);
+        const uint32_t cover32 = static_cast<uint32_t>(cover);
+        if (mode == BlendMode::kSrc) {
+          // The texture may be the destination itself.
+          if (cover == 255) {
+            memmove(chunk, src, count * 4);
+          } else {
+            apply_cover(chunk, src, count, cover32);
+          }
+        } else if (mode == BlendMode::kSrcOver) {
+          if (cover == 255) {
+            src_over(chunk, src, count);
+          } else {
+            src_over_cover(chunk, src, count, cover32);
+          }
+        } else {
+          BlendStagedChunk(mode, chunk, reinterpret_cast<const uint32_t*>(src),
+                           n, cover32, variable, nullptr, nullptr);
+        }
+      }
+      continue;
+    }
     if (fused) {
       kernel(dst, &params, x, y, static_cast<size_t>(len),
              static_cast<uint32_t>(cover));

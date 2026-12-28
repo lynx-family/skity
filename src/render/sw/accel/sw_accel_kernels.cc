@@ -761,21 +761,20 @@ void ApplyCoverRunKernel(uint8_t* HWY_RESTRICT dst,
   }
 }
 
-// kSrcOver with write-side partial coverage for a per-pixel source row:
-// blends every src pixel over dst at full coverage with the brush's rounding
-// (s + MulDiv255Round(d, 255 - sa)), then interpolates dst toward that by the
-// coverage. That is the scalar chain PorterDuffBlend + ApplyCoverage, so the
-// result is bit-exact with the brush. The companion of ApplyCoverRunKernel
-// for the staged source rows whose blend has no constant-color kernel.
-void VariableRunSrcOverCoverKernel(uint8_t* HWY_RESTRICT dst,
-                                   const uint8_t* HWY_RESTRICT src,
-                                   size_t count, uint32_t cover) {
+// kSrcOver for a per-pixel source row, with the brush's rounding: B = s +
+// MulDiv255Round(d, 255 - sa) per channel. With kCover, dst is then
+// interpolated toward B by the coverage - the scalar chain PorterDuffBlend +
+// ApplyCoverage - so the result is bit-exact with the brush at any coverage.
+// The staged source rows take the covered variant, the 1:1 image blit both.
+template <bool kCover>
+static void VariableSrcOverRunT(uint8_t* HWY_RESTRICT dst,
+                                const uint8_t* HWY_RESTRICT src, size_t count,
+                                uint32_t cover) {
   const hn::ScalableTag<uint8_t> d8;
   const hn::Half<decltype(d8)> d8h;
   const hn::Rebind<uint16_t, decltype(d8h)> d16;
   const size_t vl = hn::Lanes(d8);  // bytes; one group is vl / 4 pixels
   const auto k255 = hn::Set(d16, uint16_t{255});
-  const auto cover16 = hn::Set(d16, static_cast<uint16_t>(cover));
 
   uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
   const uint32_t* src32 = reinterpret_cast<const uint32_t*>(src);
@@ -794,8 +793,13 @@ void VariableRunSrcOverCoverKernel(uint8_t* HWY_RESTRICT dst,
         hn::Sub(k255, hn::PromoteTo(d16, hn::UpperHalf(d8h, sa8)));
     const auto b_lo = hn::Add(s_lo, RoundMul(d_lo, inv_sa_lo));
     const auto b_hi = hn::Add(s_hi, RoundMul(d_hi, inv_sa_hi));
-    const auto r_lo = JointLerp(b_lo, d_lo, cover16);
-    const auto r_hi = JointLerp(b_hi, d_hi, cover16);
+    auto r_lo = b_lo;
+    auto r_hi = b_hi;
+    if constexpr (kCover) {
+      const auto cover16 = hn::Set(d16, static_cast<uint16_t>(cover));
+      r_lo = JointLerp(b_lo, d_lo, cover16);
+      r_hi = JointLerp(b_hi, d_hi, cover16);
+    }
     hn::StoreU(
         hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo)),
         d8, dst + px * 4);
@@ -803,9 +807,81 @@ void VariableRunSrcOverCoverKernel(uint8_t* HWY_RESTRICT dst,
   for (; px < count; px++) {
     // Memory words are 0xAABBGGRR; blend in the PMColor convention.
     const uint32_t d_pm = PMColorSwapRB(dst32[px]);
-    dst32[px] = PMColorSwapRB(ApplyCoverage(
-        PorterDuffBlend(PMColorSwapRB(src32[px]), d_pm, BlendMode::kSrcOver),
-        d_pm, static_cast<uint8_t>(cover)));
+    uint32_t result =
+        PorterDuffBlend(PMColorSwapRB(src32[px]), d_pm, BlendMode::kSrcOver);
+    if constexpr (kCover) {
+      result = ApplyCoverage(result, d_pm, static_cast<uint8_t>(cover));
+    }
+    dst32[px] = PMColorSwapRB(result);
+  }
+}
+
+// The 1:1 image blit blends contiguous texture rows with the brush's SrcOver.
+void VariableRunSrcOverKernel(uint8_t* HWY_RESTRICT dst,
+                              const uint8_t* HWY_RESTRICT src, size_t count) {
+  VariableSrcOverRunT<false>(dst, src, count, 255u);
+}
+
+// kSrcOver with write-side partial coverage: the companion of
+// ApplyCoverRunKernel for the staged source rows whose blend has no
+// constant-color kernel.
+void VariableRunSrcOverCoverKernel(uint8_t* HWY_RESTRICT dst,
+                                   const uint8_t* HWY_RESTRICT src,
+                                   size_t count, uint32_t cover) {
+  VariableSrcOverRunT<true>(dst, src, count, cover);
+}
+
+// Contiguous row preparation for the 1:1 image blit when the texture is
+// unpremul or the paint carries alpha: premultiplies the color channels
+// against alpha (when !src_premul) and folds global_alpha, both with
+// MulDiv255Round - the scalar chain ColorToPMColor + PMColorMul bit for bit.
+void PrepareBlitRowKernel(uint8_t* HWY_RESTRICT dst,
+                          const uint8_t* HWY_RESTRICT src, size_t count,
+                          bool src_premul, uint32_t global_alpha) {
+  const hn::ScalableTag<uint8_t> d8;
+  const hn::Half<decltype(d8)> d8h;
+  const hn::Rebind<uint16_t, decltype(d8h)> d16;
+  const size_t vl = hn::Lanes(d8);  // bytes; one group is vl / 4 pixels
+  // Alpha byte lanes of the promoted halves (bytes 4k + 3); the halves split
+  // at vl / 2, a multiple of 4, so one mask serves both.
+  const auto alpha_lanes =
+      hn::Eq(hn::And(hn::Iota(d16, 0), hn::Set(d16, uint16_t{3})),
+             hn::Set(d16, uint16_t{3}));
+  const auto ga16 = hn::Set(d16, static_cast<uint16_t>(global_alpha));
+
+  uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
+  const uint32_t* src32 = reinterpret_cast<const uint32_t*>(src);
+  size_t px = 0;
+  for (; px + vl / 4 <= count; px += vl / 4) {
+    const auto s8 = hn::LoadU(d8, src + px * 4);
+    auto s_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, s8));
+    auto s_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, s8));
+    if (!src_premul) {
+      const auto a8 = BroadcastLaneByte(d8, s8, 3);
+      const auto a_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, a8));
+      const auto a_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, a8));
+      s_lo = hn::IfThenElse(alpha_lanes, s_lo, RoundMul(s_lo, a_lo));
+      s_hi = hn::IfThenElse(alpha_lanes, s_hi, RoundMul(s_hi, a_hi));
+    }
+    if (global_alpha != 255) {
+      s_lo = RoundMul(s_lo, ga16);
+      s_hi = RoundMul(s_hi, ga16);
+    }
+    hn::StoreU(
+        hn::Combine(d8, hn::TruncateTo(d8h, s_hi), hn::TruncateTo(d8h, s_lo)),
+        d8, dst + px * 4);
+  }
+  const uint32_t opacity =
+      ColorSetARGB(global_alpha, global_alpha, global_alpha, global_alpha);
+  for (; px < count; px++) {
+    uint32_t pm = PMColorSwapRB(src32[px]);
+    if (!src_premul) {
+      pm = ColorToPMColor(pm);
+    }
+    if (global_alpha != 255) {
+      pm = PMColorMul(pm, opacity);
+    }
+    dst32[px] = PMColorSwapRB(pm);
   }
 }
 

@@ -388,6 +388,29 @@ static void BM_SWDrawImageMultiplyLegacy(benchmark::State& state) {
   DrawImageMultiply(state, kLegacyCanvas);
 }
 BENCHMARK(BM_SWDrawImageMultiplyLegacy)->Unit(benchmark::kMicrosecond);
+
+// The 1:1 draw of BM_SWDrawBigImage with the kernels disabled, for the
+// accelerator's end-to-end effect on a plain blit.
+static void BM_SWDrawBigImageLegacy(benchmark::State& state) {
+  skity::Bitmap bitmap1(1000, 800, skity::AlphaType::kPremul_AlphaType);
+  auto canvas1 = skity::Canvas::MakeSoftwareCanvas(&bitmap1);
+
+  skity::Paint paint;
+  paint.SetColor(skity::Color_WHITE);
+  canvas1->DrawPaint(paint);
+  skity::example::basic::draw_canvas(canvas1.get());
+
+  skity::Bitmap bitmap2(1000, 800, skity::AlphaType::kPremul_AlphaType);
+  auto canvas2 = skity::Canvas::MakeSoftwareCanvas(&bitmap2, kLegacyCanvas);
+  std::shared_ptr<skity::Image> image =
+      skity::Image::MakeImage(bitmap1.GetPixmap());
+
+  for (auto _ : state) {
+    canvas2->DrawImage(image,
+                       skity::Rect::MakeWH(image->Width(), image->Height()));
+  }
+}
+BENCHMARK(BM_SWDrawBigImageLegacy)->Unit(benchmark::kMicrosecond);
 #endif
 
 // Per-draw overhead: ten thousand small shapes stress the fixed cost of one
