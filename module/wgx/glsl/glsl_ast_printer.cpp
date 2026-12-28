@@ -1091,24 +1091,22 @@ void AstPrinter::WriteType(const ast::Type& type) {
     // The type argument is the shader-visible sampled type, not the texture
     // storage width. For example, RGBA16Uint is texture_2d<u32> and lowers to
     // usampler2D, whose texture loads return uvec4.
+    // In GLSL ES, sampler2D defaults to lowp and integer samplers have no
+    // default precision. Emit highp in both stages to preserve WGSL's 32-bit
+    // texture_2d<f32/i32/u32> contract and keep cross-stage uniform precision
+    // identical; desktop GLSL does not require a precision qualifier.
+    if (options_.standard == GlslOptions::Standard::kES) {
+      ss_ << "highp ";
+    }
     if (type.expr->ident->args.size() == 1 &&
         type.expr->ident->args[0]->GetType() ==
             ast::ExpressionType::kIdentifier) {
       const auto& sampled_type =
           static_cast<ast::IdentifierExp*>(type.expr->ident->args[0])
               ->ident->name;
-      // In GLSL ES, sampler precision also determines the precision of texture
-      // lookup results. Use highp to preserve WGSL's 32-bit i32/u32 contract;
-      // desktop GLSL does not require a precision qualifier.
       if (sampled_type == "u32") {
-        if (options_.standard == GlslOptions::Standard::kES) {
-          ss_ << "highp ";
-        }
         ss_ << "u";
       } else if (sampled_type == "i32") {
-        if (options_.standard == GlslOptions::Standard::kES) {
-          ss_ << "highp ";
-        }
         ss_ << "i";
       }
     }

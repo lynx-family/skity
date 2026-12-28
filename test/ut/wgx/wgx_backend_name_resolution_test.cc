@@ -213,6 +213,77 @@ fn fs_main() -> @location(0) vec4<f32> {
   EXPECT_NE(msl_result.content.find("texture2d<uint>"), std::string::npos);
 }
 
+TEST(WgxBackendNameResolutionTest,
+     EmitsHighpTexture2DSamplersInBothGlesStages) {
+  auto program = wgx::Program::Parse(R"(
+@group(0) @binding(0) var data_tex: texture_2d<f32>;
+
+@vertex
+fn vs_main() -> @builtin(position) vec4<f32> {
+  return textureLoad(data_tex, vec2<i32>(0, 0), 0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+  return textureLoad(data_tex, vec2<i32>(0, 0), 0);
+}
+)");
+
+  ASSERT_NE(program, nullptr);
+  ASSERT_FALSE(program->GetDiagnosis().has_value());
+
+  wgx::GlslOptions gles_options;
+  gles_options.standard = wgx::GlslOptions::Standard::kES;
+  gles_options.major_version = 3;
+  auto gles_vs = program->WriteToGlsl("vs_main", gles_options);
+  ASSERT_TRUE(gles_vs.success);
+  EXPECT_NE(gles_vs.content.find("highp sampler2D"), std::string::npos);
+  auto gles_fs = program->WriteToGlsl("fs_main", gles_options);
+  ASSERT_TRUE(gles_fs.success);
+  EXPECT_NE(gles_fs.content.find("highp sampler2D"), std::string::npos);
+
+  wgx::GlslOptions desktop_options;
+  desktop_options.standard = wgx::GlslOptions::Standard::kDesktop;
+  desktop_options.major_version = 3;
+  desktop_options.minor_version = 3;
+  auto desktop_vs = program->WriteToGlsl("vs_main", desktop_options);
+  ASSERT_TRUE(desktop_vs.success);
+  EXPECT_NE(desktop_vs.content.find("uniform sampler2D"), std::string::npos);
+  EXPECT_EQ(desktop_vs.content.find("highp sampler2D"), std::string::npos);
+  auto desktop_fs = program->WriteToGlsl("fs_main", desktop_options);
+  ASSERT_TRUE(desktop_fs.success);
+  EXPECT_NE(desktop_fs.content.find("uniform sampler2D"), std::string::npos);
+  EXPECT_EQ(desktop_fs.content.find("highp sampler2D"), std::string::npos);
+
+  auto int_program = wgx::Program::Parse(R"(
+@group(0) @binding(0) var vs_itex: texture_2d<i32>;
+@group(0) @binding(1) var fs_itex: texture_2d<i32>;
+
+@vertex
+fn vs_main() -> @builtin(position) vec4<f32> {
+  let encoded: vec4<i32> = textureLoad(vs_itex, vec2<i32>(0, 0), 0);
+  return vec4<f32>(f32(encoded.x), f32(encoded.y),
+                   f32(encoded.z), f32(encoded.w));
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+  let encoded: vec4<i32> = textureLoad(fs_itex, vec2<i32>(0, 0), 0);
+  return vec4<f32>(f32(encoded.x), f32(encoded.y),
+                   f32(encoded.z), f32(encoded.w));
+}
+)");
+
+  ASSERT_NE(int_program, nullptr);
+  ASSERT_FALSE(int_program->GetDiagnosis().has_value());
+  auto gles_int_vs = int_program->WriteToGlsl("vs_main", gles_options);
+  ASSERT_TRUE(gles_int_vs.success);
+  EXPECT_NE(gles_int_vs.content.find("highp isampler2D"), std::string::npos);
+  auto gles_int_fs = int_program->WriteToGlsl("fs_main", gles_options);
+  ASSERT_TRUE(gles_int_fs.success);
+  EXPECT_NE(gles_int_fs.content.find("highp isampler2D"), std::string::npos);
+}
+
 TEST(WgxBackendNameResolutionTest, LowersVectorComparisonsAndSelectForGlsl) {
   auto program = wgx::Program::Parse(R"(
 @fragment
