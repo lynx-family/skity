@@ -196,6 +196,26 @@ SW_ACCEL_ENTRY_API bool FillGradientSpans(const GradientParams& params,
 // fused kSrc/kSrcOver, variable-src engines for the rest, scalar HSL).
 SW_ACCEL_ENTRY_API bool SupportsGradientMode(BlendMode mode);
 
+// How ImageParams::color_filter filters a sampled row before the blend.
+enum class ColorFilterKind : int32_t {
+  kNone,
+  // A blend color filter: its color is the source of blend_mode composited
+  // over every pixel, like BlendColorFilter::OnFilterColor.
+  kBlend,
+  // Any other filter, as a callback over the row's memory words.
+  kCallback,
+};
+
+struct ColorFilterParams {
+  ColorFilterKind kind = ColorFilterKind::kNone;
+  // PMColor word (0xAARRGGBB), for kBlend.
+  uint32_t blend_color_pm = 0;
+  BlendMode blend_mode = BlendMode::kSrcOver;
+  // Filters `count` memory words (0xAABBGGRR) in place, for kCallback.
+  void (*callback)(uint32_t* row, size_t count, const void* ctx) = nullptr;
+  const void* callback_ctx = nullptr;
+};
+
 // Precomputed, POD description of one image draw, built by the software
 // brush from the shader's pixmap, transform and sampling options. The fetch
 // reproduces the legacy PixmapBrush chain bit-exactly (the sampled color and
@@ -229,6 +249,10 @@ struct ImageParams {
   // weighted sum, also like the scalar chain. Defaults to opaque, so a
   // zero-initialized struct renders like a paint without alpha.
   uint8_t global_alpha = 255;
+  // The paint's color filter, resolved into the target's color space. It
+  // runs on every sampled row after the premul and paint-alpha folds, before
+  // the blend - the brush's order. kNone draws unfiltered.
+  ColorFilterParams color_filter;
 };
 
 // Returns true when FillImageSpans supports the blend mode (every mode).
@@ -242,7 +266,8 @@ SW_ACCEL_ENTRY_API bool SupportsImageMode(BlendMode mode);
 // at full coverage through the engines (which round a few coefficient modes
 // one level differently from the brush), at partial coverage with the
 // brush's own write-side chain. A draw at unit scale with an integer
-// translation reads its rows straight from the texture instead of sampling.
+// translation reads its rows straight from the texture instead of sampling,
+// and a color filter runs on the materialized row like the brush's.
 //
 // Like FillSolidSpans, the caller must have the accelerator enabled on
 // its canvas. Returns false (without touching pixels) when the configuration

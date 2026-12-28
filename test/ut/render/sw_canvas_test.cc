@@ -2603,4 +2603,84 @@ TEST(SWCanvas, AcceleratorOptionReachesImagesInEveryMode) {
   }
 }
 
+// An image with a color filter takes the kernels too: the filter runs on the
+// materialized row, before, any filter sent the whole draw to the scalar
+// brush. DstIn over the gray ramp shows the engine's truncation once the
+// draw reaches it. The kSrc / kSrcOver rows under any filter are the
+// brush's own chain - the fetched word through FilterColor, then the exact
+// row blend - and must come out bit for bit.
+TEST(SWCanvas, AcceleratorOptionSelectsTheImageColorFilter) {
+  // Red at one translucent alpha.
+  skity::Bitmap flat(16, 16, skity::AlphaType::kPremul_AlphaType);
+  // A checker of red and blue, both translucent, for the filtered rows.
+  skity::Bitmap checker(16, 16, skity::AlphaType::kPremul_AlphaType);
+  for (uint32_t y = 0; y < 16; y++) {
+    for (uint32_t x = 0; x < 16; x++) {
+      flat.SetPixel(x, y, skity::ColorSetARGB(0x80, 0x80, 0, 0));
+      const bool red = (x / 2 + y / 2) % 2 == 0;
+      checker.SetPixel(x, y,
+                       red ? skity::ColorSetARGB(0x99, 0x99, 0x33, 0)
+                           : skity::ColorSetARGB(0x66, 0, 0x22, 0x66));
+    }
+  }
+  auto flat_image = skity::Image::MakeImage(flat.GetPixmap());
+  auto checker_image = skity::Image::MakeImage(checker.GetPixmap());
+
+  auto draw = [&](skity::Canvas* c, const std::shared_ptr<skity::Image>& image,
+                  skity::BlendMode mode,
+                  const std::shared_ptr<skity::ColorFilter>& filter) {
+    skity::Paint paint;
+    for (int32_t x = 0; x < 96; x++) {
+      const auto gray = static_cast<uint8_t>(x * 255 / 95);
+      paint.SetColor(skity::ColorSetARGB(255, gray, gray, gray));
+      c->DrawRect(skity::Rect::MakeXYWH(x, 0.f, 1.f, 72.f), paint);
+    }
+    paint.SetShader(skity::Shader::MakeShader(image, skity::SamplingOptions{},
+                                              skity::TileMode::kClamp,
+                                              skity::TileMode::kClamp));
+    paint.SetColorFilter(filter);
+    paint.SetBlendMode(mode);
+    c->DrawRect(skity::Rect::MakeWH(96.f, 72.f), paint);
+  };
+  const float swap_rb[20] = {0.f, 0.f, 1.f, 0.f, 0.f,  //
+                             0.f, 1.f, 0.f, 0.f, 0.f,  //
+                             1.f, 0.f, 0.f, 0.f, 0.f,  //
+                             0.f, 0.f, 0.f, 1.f, 0.f};
+  const auto matrix = skity::ColorFilters::Matrix(swap_rb);
+  const int64_t differing = CountAcceleratedDifference([&](skity::Canvas* c) {
+    draw(c, flat_image, skity::BlendMode::kDstIn, matrix);
+  });
+  EXPECT_GT(differing, static_cast<int64_t>(96) * 72 / 8);
+
+  const auto over = skity::ColorFilters::Blend(
+      skity::ColorSetARGB(0x80, 0x30, 0xc0, 0x50), skity::BlendMode::kSrcOver);
+  const std::shared_ptr<skity::ColorFilter> filters[] = {
+      matrix,
+      over,
+      skity::ColorFilters::SRGBToLinearGamma(),
+      skity::ColorFilters::Compose(over, matrix),
+      nullptr,
+  };
+  int index = 0;
+  for (const skity::BlendMode mode :
+       {skity::BlendMode::kSrc, skity::BlendMode::kSrcOver}) {
+    for (const auto& filter : filters) {
+      SCOPED_TRACE(testing::Message() << "mode " << static_cast<int>(mode)
+                                      << " filter " << index++);
+      const ArmDifference arms = CompareAcceleratedArms(
+          [&](skity::Canvas* c) { draw(c, checker_image, mode, filter); });
+      EXPECT_EQ(0u, arms.max_diff);
+    }
+  }
+
+  // A blend filter in another mode goes through the coefficient kernels,
+  // which round a level differently from the brush at full coverage.
+  const auto multiply = skity::ColorFilters::Blend(
+      skity::ColorSetARGB(0x80, 0x30, 0xc0, 0x50), skity::BlendMode::kMultiply);
+  const ArmDifference arms = CompareAcceleratedArms([&](skity::Canvas* c) {
+    draw(c, checker_image, skity::BlendMode::kSrc, multiply);
+  });
+  EXPECT_LE(arms.max_diff, 1u);
+}
+
 #endif  // SKITY_SW_ACCEL
