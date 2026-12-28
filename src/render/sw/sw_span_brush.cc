@@ -4,6 +4,7 @@
 
 #include "src/render/sw/sw_span_brush.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstring>
 
@@ -517,9 +518,12 @@ class ConicalGradientColorBrush : public GradientColorBrush {
 // scalar brush up to the LUT interpolation; every other mode goes through
 // the staged row handoff. All four gradient types are served: sweep
 // evaluates Highway's vector Atan2, conical runs the scalar brush's cases
-// through the same LUT. Configurations the kernels do not serve (unpremul
-// or non-RGBA surfaces, color filters, and what BuildParams declines - hard
-// stops, degenerate gradients) keep the legacy path.
+// through the same LUT. A color filter is baked into a table of this draw:
+// the paint alpha and the filter are applied to every entry, in the brush's
+// order. Configurations the kernels do not serve (unpremul or non-RGBA
+// surfaces, a filter that paints the transparent pixels of a decal or
+// conical gradient, and what BuildParams declines - hard stops, degenerate
+// gradients) keep the legacy path.
 class AcceleratedGradientColorBrush : public GradientColorBrush {
  public:
   explicit AcceleratedGradientColorBrush(const GradientBrushArgs& args)
@@ -631,8 +635,8 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
     params_.tile_mode = static_cast<int32_t>(info_.tile_mode);
     // The paint alpha, as the same byte the scalar brush folds in BrushH.
     // The kernels apply it to the fetched color; it is never baked into the
-    // LUT, so the cache stays keyed on the stop table and an animated alpha
-    // reuses one entry.
+    // cached table, so the cache stays keyed on the stop table and an
+    // animated alpha reuses one entry.
     params_.global_alpha = static_cast<uint8_t>(255 * global_alpha);
     params_.use_offsets = !offsets.empty();
     params_.premul_stops = info_.gradientFlags != 0;
@@ -657,14 +661,43 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
     params_.seg_start = seg_start_.data();
     params_.seg_end = seg_end_.data();
     params_.colors = &info_.colors.front().e[0];
+    ColorFilter* filter = GetColorFilter();
+    // The kernels paint the pixels outside a decal range or a conical
+    // gradient's cone transparent without consulting the table. The brush
+    // filters that transparent color like any other, so a filter that does
+    // not leave it transparent cannot run on the table.
+    if (filter != nullptr &&
+        (info_.tile_mode == TileMode::kDecal ||
+         type_ == Shader::GradientType::kConical) &&
+        filter->FilterColor(0) != 0) {
+      return false;
+    }
     // Fetch the baked stop chain from the per-thread LUT cache (keyed on
     // the stop table only - animated transforms reuse one entry). The
     // pointer is valid for this draw, which is exactly its lifetime here.
-    params_.lut = sw_accel::AcquireGradientLUT(params_);
-    if (params_.lut == nullptr) {
+    const uint32_t* base_lut = sw_accel::AcquireGradientLUT(params_);
+    if (base_lut == nullptr) {
       return false;
     }
+    params_.lut = base_lut;
     params_.lut_entries = 512;
+    if (filter != nullptr) {
+      // The brush folds the paint alpha into every color and filters the
+      // result (BrushH); the table takes both, once per entry instead of
+      // once per pixel, and stays private to this draw so the cache keeps
+      // its key on the stop table.
+      const uint8_t alpha = params_.global_alpha;
+      const PMColor opacity = ColorSetARGB(alpha, alpha, alpha, alpha);
+      for (size_t i = 0; i < filtered_lut_.size(); i++) {
+        PMColor color = PMColorSwapRB(base_lut[i]);
+        if (alpha != 255) {
+          color = PMColorMul(color, opacity);
+        }
+        filtered_lut_[i] = PMColorSwapRB(filter->FilterColor(color));
+      }
+      params_.lut = filtered_lut_.data();
+      params_.global_alpha = 255;
+    }
     return true;
   }
 
@@ -750,6 +783,9 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
   sw_accel::GradientParams params_ = {};
   std::vector<float> seg_start_;
   std::vector<float> seg_end_;
+  // The cached table's colors with the paint alpha and the color filter
+  // applied; used as params_.lut only when the draw has a filter.
+  std::array<uint32_t, 512> filtered_lut_{};
   bool params_built_ = false;
   bool use_accel_ = false;
 };
@@ -758,7 +794,7 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
 std::unique_ptr<GradientColorBrush> GradientColorBrush::MakeGradientColorBrush(
     const GradientBrushArgs& args) {
 #ifdef SKITY_SW_ACCEL
-  if (args.draw.accel_enabled && args.draw.color_filter == nullptr &&
+  if (args.draw.accel_enabled &&
       sw_accel::SupportsGradientMode(args.draw.blend) &&
       (args.type == Shader::GradientType::kLinear ||
        args.type == Shader::GradientType::kRadial ||

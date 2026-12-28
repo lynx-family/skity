@@ -136,10 +136,12 @@ struct GradientParams {
   const float* seg_end;    // color_count - 1 entries
   const float* colors;
 
-  // Premul memory words (0xAABBGGRR) built by BuildGradientLUT; entries is
-  // 512 and lut[i] is the legacy result at t = i / 511 (the last entry is
-  // the result at t = 1 for kClamp and the left limit there for the other
-  // tile modes). The kernels interpolate between
+  // Premul memory words (0xAABBGGRR); entries is 512 and lut[i] is the
+  // color at t = i / 511 (the last entry is the result at t = 1 for kClamp
+  // and the left limit there for the other tile modes). BuildGradientLUT
+  // bakes the stop table; a caller may hand over a table of its own with
+  // the paint alpha and a color filter already applied to every entry
+  // (then it sets global_alpha to 255). The kernels interpolate between
   // entries, so a color jump between two entries - a hard stop - would
   // smear across its cell: the software brush keeps such stop tables on
   // the scalar path.

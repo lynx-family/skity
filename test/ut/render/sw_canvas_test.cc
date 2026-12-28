@@ -2154,10 +2154,23 @@ void DrawOptionGradientRect(skity::Canvas* canvas, const skity::Rect& rect) {
   canvas->DrawRect(rect, paint);
 }
 
+// How the result of a scene drawn with the accelerator differs from the
+// scalar arm of the same binary.
+struct ArmDifference {
+  // Pixels that differ at all.
+  int64_t differing = 0;
+  // Pixels the scalar arm painted.
+  int64_t painted = 0;
+  // Sum of the per-channel differences over the differing pixels.
+  int64_t total_diff = 0;
+  // The largest channel difference.
+  uint32_t max_diff = 0;
+};
+
 // Draws the scene through a canvas without the accelerator and through one
-// with it, and returns how many pixels differ.
+// with it, and summarizes how the two results differ.
 template <typename Draw>
-int64_t CountAcceleratedDifference(Draw draw) {
+ArmDifference CompareAcceleratedArms(Draw draw) {
   constexpr int32_t kW = 96;
   constexpr int32_t kH = 72;
   skity::Bitmap legacy(kW, kH, skity::kPremul_AlphaType);
@@ -2171,20 +2184,29 @@ int64_t CountAcceleratedDifference(Draw draw) {
       reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
   const uint32_t* accel_pixels =
       reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
-  int64_t differing = 0;
-  int64_t painted = 0;
+  ArmDifference arms;
   for (size_t i = 0; i < static_cast<size_t>(kW) * kH; i++) {
-    painted += legacy_pixels[i] != 0;
+    arms.painted += legacy_pixels[i] != 0;
     if (legacy_pixels[i] == accel_pixels[i]) {
       continue;
     }
-    differing++;
-    EXPECT_LE(ChannelDiff(legacy_pixels[i], accel_pixels[i]), 4)
-        << "pixel " << i;
+    arms.differing++;
+    const uint32_t diff = ChannelDiff(legacy_pixels[i], accel_pixels[i]);
+    arms.total_diff += diff;
+    arms.max_diff = std::max(arms.max_diff, diff);
   }
   // The scalar arm really drew.
-  EXPECT_GT(painted, static_cast<int64_t>(kW) * kH / 4);
-  return differing;
+  EXPECT_GT(arms.painted, static_cast<int64_t>(kW) * kH / 4);
+  return arms;
+}
+
+// The same, for scenes that stay within the gradient tolerance: returns how
+// many pixels differ.
+template <typename Draw>
+int64_t CountAcceleratedDifference(Draw draw) {
+  const ArmDifference arms = CompareAcceleratedArms(draw);
+  EXPECT_LE(arms.max_diff, 4u);
+  return arms.differing;
 }
 
 }  // namespace
@@ -2345,6 +2367,181 @@ TEST(SWCanvas, AcceleratorOptionReachesSolidFill) {
     c->DrawRect(skity::Rect::MakeWH(96.f, 72.f), paint);
   });
   EXPECT_GT(differing, static_cast<int64_t>(96) * 72 / 8);
+}
+
+// A color filter on a solid fill is folded into the source color once, the
+// way the solid brush filters its one color. The DstIn truncation that makes
+// the kernels observable survives every kind of filter, so each of them must
+// reach the kernels: a filter used to send the fill to the brush, which left
+// the arms identical.
+TEST(SWCanvas, AcceleratorOptionReachesSolidFillWithColorFilter) {
+  // Keeps every channel and scales the alpha to three quarters.
+  const float scale_alpha[20] = {0.75f, 0.f,   0.f,   0.f,   0.f,  //
+                                 0.f,   0.75f, 0.f,   0.f,   0.f,  //
+                                 0.f,   0.f,   0.75f, 0.f,   0.f,  //
+                                 0.f,   0.f,   0.f,   0.75f, 0.f};
+  const auto over = skity::ColorFilters::Blend(
+      skity::ColorSetARGB(0x80, 0xff, 0, 0), skity::BlendMode::kSrcOver);
+  const std::shared_ptr<skity::ColorFilter> filters[] = {
+      skity::ColorFilters::Matrix(scale_alpha),
+      over,
+      skity::ColorFilters::Blend(skity::ColorSetARGB(0x40, 0xff, 0xff, 0),
+                                 skity::BlendMode::kSrcIn),
+      skity::ColorFilters::SRGBToLinearGamma(),
+      skity::ColorFilters::LinearToSRGBGamma(),
+      skity::ColorFilters::Compose(skity::ColorFilters::Matrix(scale_alpha),
+                                   over),
+  };
+  int filter_index = 0;
+  for (const auto& filter : filters) {
+    SCOPED_TRACE(testing::Message() << "filter " << filter_index++);
+    const int64_t differing = CountAcceleratedDifference([&](skity::Canvas* c) {
+      // The gray ramp and the translucent DstIn fill of the test above.
+      skity::Paint paint;
+      for (int32_t x = 0; x < 96; x++) {
+        const auto gray = static_cast<uint8_t>(x * 255 / 95);
+        paint.SetColor(skity::ColorSetARGB(255, gray, gray, gray));
+        c->DrawRect(skity::Rect::MakeXYWH(x, 0.f, 1.f, 72.f), paint);
+      }
+      paint.SetColor(skity::ColorSetARGB(0x80, 0x33, 0x77, 0x99));
+      paint.SetBlendMode(skity::BlendMode::kDstIn);
+      paint.SetColorFilter(filter);
+      c->DrawRect(skity::Rect::MakeWH(96.f, 72.f), paint);
+    });
+    EXPECT_GT(differing, static_cast<int64_t>(96) * 72 / 8);
+  }
+}
+
+// A color filter on a gradient is baked into a table for that one draw - the
+// paint alpha first, then the filter, the brush's order - and the kernels
+// fetch from it. The arms are two roundings of the same filtered gradient,
+// so they stay within the gradient tolerance; identical arms would mean the
+// filter sent the draw back to the scalar brush.
+TEST(SWCanvas, AcceleratorOptionSelectsTheFilteredGradients) {
+  const skity::Vec4 stops[] = {
+      skity::Vec4{0.f, 1.f, 0.4f, 0.25f},
+      skity::Vec4{1.f, 0.2f, 0.1f, 0.8f},
+      skity::Vec4{0.2f, 0.3f, 0.9f, 1.f},
+  };
+  const skity::Rect rect = skity::Rect::MakeXYWH(2.f, 2.f, 92.f, 68.f);
+  // Swaps red and blue.
+  const float swap_rb[20] = {0.f, 0.f, 1.f, 0.f, 0.f,  //
+                             0.f, 1.f, 0.f, 0.f, 0.f,  //
+                             1.f, 0.f, 0.f, 0.f, 0.f,  //
+                             0.f, 0.f, 0.f, 1.f, 0.f};
+  // Swaps red and blue and lifts red by 24 levels: the paint alpha scales
+  // the lift only when it is folded in before the filter.
+  const float tint[20] = {0.f, 0.f, 1.f, 0.f, 24.f / 255.f,  //
+                          0.f, 1.f, 0.f, 0.f, 0.f,           //
+                          1.f, 0.f, 0.f, 0.f, 0.f,           //
+                          0.f, 0.f, 0.f, 1.f, 0.f};
+  const auto over = skity::ColorFilters::Blend(
+      skity::ColorSetARGB(0x80, 0x10, 0xff, 0x40), skity::BlendMode::kSrcOver);
+  const skity::Point line[2] = {{4.f, 4.f, 0.f, 1.f}, {88.f, 64.f, 0.f, 1.f}};
+  const skity::Point range[2] = {{20.f, 0.f, 0.f, 1.f}, {76.f, 0.f, 0.f, 1.f}};
+  const skity::Point center = {48.f, 36.f, 0.f, 1.f};
+
+  auto draw =
+      [&](skity::Canvas* c, const std::shared_ptr<skity::Shader>& shader,
+          const std::shared_ptr<skity::ColorFilter>& filter, float alpha) {
+        skity::Paint paint;
+        paint.SetShader(shader);
+        paint.SetColorFilter(filter);
+        paint.SetAlphaF(alpha);
+        c->DrawRect(rect, paint);
+      };
+  auto reaches =
+      [&](const char* scene, const std::shared_ptr<skity::Shader>& shader,
+          const std::shared_ptr<skity::ColorFilter>& filter, float alpha) {
+        SCOPED_TRACE(scene);
+        EXPECT_GT(CountAcceleratedDifference([&](skity::Canvas* c) {
+                    draw(c, shader, filter, alpha);
+                  }),
+                  0);
+      };
+
+  reaches("linear, matrix", skity::Shader::MakeLinear(line, stops, nullptr, 3),
+          skity::ColorFilters::Matrix(tint), 1.f);
+  // Half-transparent paint: the alpha is folded in ahead of the filter.
+  reaches("linear, matrix, half alpha",
+          skity::Shader::MakeLinear(line, stops, nullptr, 3),
+          skity::ColorFilters::Matrix(tint), 0.5f);
+  reaches("radial, blend",
+          skity::Shader::MakeRadial(center, 40.f, stops, nullptr, 3), over,
+          0.5f);
+  reaches("sweep, compose",
+          skity::Shader::MakeSweep(48.f, 36.f, 0.f, 360.f, stops, nullptr, 3),
+          skity::ColorFilters::Compose(skity::ColorFilters::Matrix(tint), over),
+          0.7f);
+  // A filter that leaves transparent pixels alone runs on a decal gradient
+  // and on a conical one, whose pixels outside the cone are transparent.
+  reaches("linear decal, matrix",
+          skity::Shader::MakeLinear(range, stops, nullptr, 3,
+                                    skity::TileMode::kDecal),
+          skity::ColorFilters::Matrix(swap_rb), 1.f);
+  reaches("conical, matrix",
+          skity::Shader::MakeTwoPointConical(center, 8.f, center, 36.f, stops,
+                                             nullptr, 3),
+          skity::ColorFilters::Matrix(swap_rb), 1.f);
+
+  // The gamma curves stretch the low and the high end of the range, where
+  // the two roundings of the gradient differ most: a filtered channel can
+  // move by more than the tolerance on a few pixels. A missing or misplaced
+  // filter would move the average far more than that.
+  const std::shared_ptr<skity::ColorFilter> gammas[] = {
+      skity::ColorFilters::SRGBToLinearGamma(),
+      skity::ColorFilters::LinearToSRGBGamma()};
+  int gamma_index = 0;
+  for (const auto& gamma : gammas) {
+    SCOPED_TRACE(testing::Message() << "gamma " << gamma_index++);
+    const ArmDifference arms = CompareAcceleratedArms([&](skity::Canvas* c) {
+      draw(c, skity::Shader::MakeLinear(line, stops, nullptr, 3), gamma, 0.8f);
+    });
+    EXPECT_GT(arms.differing, 0);
+    EXPECT_LE(arms.total_diff, 2 * static_cast<int64_t>(96) * 72 * 4)
+        << "mean per-channel difference";
+  }
+}
+
+// The kernels paint the pixels outside a decal gradient's range, or outside
+// a conical gradient's cone, transparent without reading the table, while
+// the brush filters that transparent color like any other. A filter that
+// colors a transparent pixel therefore keeps such a gradient on the scalar
+// brush: the arms come out identical, filter color included.
+TEST(SWCanvas, FilterColoringTransparentPixelsKeepsDecalAndConicalOnTheBrush) {
+  // A translucent filter color is the source of its SrcOver: it colors a
+  // transparent pixel, and lets a painted one show through.
+  const auto filter = skity::ColorFilters::Blend(
+      skity::ColorSetARGB(0x80, 0x20, 0x40, 0x60), skity::BlendMode::kSrcOver);
+  const skity::Color painted_transparent = filter->FilterColor(0);
+  ASSERT_NE(0u, painted_transparent);
+  const skity::Vec4 stops[2] = {{1.f, 0.f, 0.f, 1.f}, {0.f, 0.f, 1.f, 1.f}};
+  const skity::Point range[2] = {{20.f, 0.f, 0.f, 1.f}, {76.f, 0.f, 0.f, 1.f}};
+  // General case with two roots: transparent outside the larger circle.
+  const std::shared_ptr<skity::Shader> shaders[] = {
+      skity::Shader::MakeLinear(range, stops, nullptr, 2,
+                                skity::TileMode::kDecal),
+      skity::Shader::MakeTwoPointConical(
+          skity::Point{24.f, 30.f, 0.f, 1.f}, 6.f,
+          skity::Point{56.f, 44.f, 0.f, 1.f}, 40.f, stops, nullptr, 2),
+  };
+  for (const auto& shader : shaders) {
+    SCOPED_TRACE(shader.get());
+    auto draw = [&](skity::Canvas* c) {
+      skity::Paint paint;
+      paint.SetShader(shader);
+      paint.SetColorFilter(filter);
+      c->DrawRect(skity::Rect::MakeWH(96.f, 72.f), paint);
+    };
+    EXPECT_EQ(0, CountAcceleratedDifference(draw));
+    skity::Bitmap bitmap(96, 72, skity::kPremul_AlphaType);
+    auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+    draw(canvas.get());
+    // (2, 2) is left of the decal range and outside the cone; the center is
+    // inside, where the gradient covers the filter color.
+    EXPECT_EQ(painted_transparent, bitmap.GetPixel(2, 2));
+    EXPECT_NE(painted_transparent, bitmap.GetPixel(48, 36));
+  }
 }
 
 #endif  // SKITY_SW_ACCEL

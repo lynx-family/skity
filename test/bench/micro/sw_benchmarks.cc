@@ -390,11 +390,12 @@ BENCHMARK(BM_SWDrawManySmallRects)->Unit(benchmark::kMicrosecond);
 // accelerator used to hand such draws back to the scalar brush as a whole, so
 // the _Legacy arms (kernels disabled) are what these fills cost before.
 // `gradient` fills the rects with a linear gradient instead of the color:
-// those draws used to fall back as a whole in the same way.
+// those draws used to fall back as a whole in the same way. `color_filter`
+// adds a matrix filter, which the scalar path runs once per pixel.
 static void DrawAARects(benchmark::State& state, int cols, int rows, float w,
                         float h,
                         const skity::SoftwareCanvasOptions& canvas_options = {},
-                        bool gradient = false) {
+                        bool gradient = false, bool color_filter = false) {
   skity::Bitmap bitmap(1000, 800, skity::AlphaType::kPremul_AlphaType);
   auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap, canvas_options);
   skity::Paint paint;
@@ -412,6 +413,13 @@ static void DrawAARects(benchmark::State& state, int cols, int rows, float w,
     };
     paint.SetShader(skity::Shader::MakeLinear(pts, colors, nullptr, 3,
                                               skity::TileMode::kClamp));
+  }
+  if (color_filter) {
+    // Swaps red and blue and lifts the red channel.
+    const float matrix[20] = {0.f, 0.f, 1.f, 0.f, 24.f / 255.f, 0.f, 1.f,
+                              0.f, 0.f, 0.f, 1.f, 0.f,          0.f, 0.f,
+                              0.f, 0.f, 0.f, 0.f, 1.f,          0.f};
+    paint.SetColorFilter(skity::ColorFilters::Matrix(matrix));
   }
 
   std::vector<skity::Rect> rects;
@@ -472,6 +480,36 @@ static void BM_SWDrawLargeAAGradientRects_Legacy(benchmark::State& state) {
   DrawAARects(state, 10, 8, 96.5f, 96.2f, kLegacyCanvas, true);
 }
 BENCHMARK(BM_SWDrawLargeAAGradientRects_Legacy)->Unit(benchmark::kMicrosecond);
+
+// The same fills under a matrix color filter. A solid fill folds the filter
+// into its color and a gradient bakes it into a table once per draw, so the
+// accelerator arms cost about what the unfiltered fills do; the _Legacy arms
+// filter every pixel.
+static void BM_SWDrawLargeAARectsWithColorFilter(benchmark::State& state) {
+  DrawAARects(state, 10, 8, 96.5f, 96.2f, {}, false, true);
+}
+BENCHMARK(BM_SWDrawLargeAARectsWithColorFilter)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawLargeAARectsWithColorFilter_Legacy(
+    benchmark::State& state) {
+  DrawAARects(state, 10, 8, 96.5f, 96.2f, kLegacyCanvas, false, true);
+}
+BENCHMARK(BM_SWDrawLargeAARectsWithColorFilter_Legacy)
+    ->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawLargeAAGradientRectsWithColorFilter(
+    benchmark::State& state) {
+  DrawAARects(state, 10, 8, 96.5f, 96.2f, {}, true, true);
+}
+BENCHMARK(BM_SWDrawLargeAAGradientRectsWithColorFilter)
+    ->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawLargeAAGradientRectsWithColorFilter_Legacy(
+    benchmark::State& state) {
+  DrawAARects(state, 10, 8, 96.5f, 96.2f, kLegacyCanvas, true, true);
+}
+BENCHMARK(BM_SWDrawLargeAAGradientRectsWithColorFilter_Legacy)
+    ->Unit(benchmark::kMicrosecond);
 #endif
 
 // Hairlines: every span is a long partially covered run, the shape that
