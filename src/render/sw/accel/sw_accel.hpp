@@ -168,9 +168,12 @@ SW_ACCEL_ENTRY_API const uint32_t* AcquireGradientLUT(
 // the given mode. params.global_alpha is folded into every fetched color
 // first, exactly like the scalar brush applies the paint alpha. Destination
 // contract is the same as FillSolidSpans (premul ColorType::kRGBA; spans
-// clamped to the surface). The software brush hands over full-coverage span
-// lists only; a partial span cover is folded into the fetched color (the
-// legacy rounding), not interpolated at write time like the scalar brush.
+// clamped to the surface). A full-coverage span takes the fused kernels
+// below. A partially covered span follows the scalar brush's write-side
+// coverage: its row is fetched and blended at full coverage, then the
+// destination is interpolated toward that by the span's cover (bit-exact
+// with the brush for kSrc and kSrcOver; the other modes run the brush's
+// blend per pixel on such a span). A span with zero cover paints nothing.
 //
 // kSrc/kSrcOver fuse the fetch and the blend in one pass. Every other mode
 // fetches each span row into a dense color buffer (the same fetch kernels)

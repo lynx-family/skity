@@ -56,6 +56,7 @@ HWY_EXPORT(SolidRunSaturationKernel);
 HWY_EXPORT(SolidRunColorKernel);
 HWY_EXPORT(SolidRunLuminosityKernel);
 HWY_EXPORT(ApplyCoverRunKernel);
+HWY_EXPORT(VariableRunSrcOverCoverKernel);
 
 HWY_EXPORT(GradientRunLinearSrcKernel);
 HWY_EXPORT(GradientRunRadialSrcKernel);
@@ -176,6 +177,9 @@ GradientKernelFn SelectGradientKernel(const GradientParams& params,
 // per-pixel-src engines. Mirrors the solid mode table one-for-one, with the
 // constant src alpha replaced by each pixel's own.
 using VariableKernelFn = void (*)(uint8_t*, const uint8_t*, size_t);
+// The same with the brush's write-side coverage step after the blend.
+using VariableCoverKernelFn = void (*)(uint8_t*, const uint8_t*, size_t,
+                                       uint32_t);
 
 VariableKernelFn SelectVariableKernel(BlendMode mode) {
   switch (mode) {
@@ -885,6 +889,26 @@ void ValidateOnce() {
         }
       }
     }
+    // The staged SrcOver rows (gradient, image) get the same write-side
+    // coverage through their per-pixel source.
+    const VariableCoverKernelFn src_over_cover =
+        HWY_DYNAMIC_DISPATCH(VariableRunSrcOverCoverKernel);
+    for (int cover_int = 0; cover_int < 256; cover_int += 5) {
+      const uint8_t cover = static_cast<uint8_t>(cover_int);
+      memcpy(out, dst, sizeof(out));
+      src_over_cover(reinterpret_cast<uint8_t*>(out),
+                     reinterpret_cast<const uint8_t*>(blended), 71, cover);
+      for (size_t i = 0; i < 71; i++) {
+        const uint32_t dst_pm = PMColorSwapRB(dst[i]);
+        const uint32_t expect = PMColorSwapRB(
+            ApplyCoverage(PorterDuffBlend(PMColorSwapRB(blended[i]), dst_pm,
+                                          BlendMode::kSrcOver),
+                          dst_pm, cover));
+        if (out[i] != expect) {
+          return;
+        }
+      }
+    }
   }
   // Every stage must pass before the accelerator is marked available: a
   // stage's `return false` keeps g_available false, so the renderer falls
@@ -1439,6 +1463,54 @@ const uint32_t* AcquireGradientLUT(const GradientParams& params) {
   return slot.lut.data();
 }
 
+namespace {
+
+// Blends one chunk of a fetched gradient row (memory words 0xAABBGGRR) into
+// the destination with `mode`. A full-coverage chunk goes through the
+// variable-src engines, or the scalar blend for the cross-channel HSL modes.
+// A partially covered chunk follows the scalar brush: the row is blended at
+// full coverage, then the destination is interpolated toward that by the
+// coverage. kSrc and kSrcOver take that step in SIMD, bit-exact with the
+// brush (ApplyCoverRunKernel / VariableRunSrcOverCoverKernel); the other
+// modes run the brush formula per pixel, because their engines round a few
+// of them differently and an antialiased edge must not pick that up.
+void BlendGradientChunk(BlendMode mode, uint8_t* dst, const uint32_t* staged,
+                        int32_t n, uint32_t cover, VariableKernelFn variable,
+                        ApplyCoverFn apply_cover,
+                        VariableCoverKernelFn src_over_cover) {
+  uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
+  const auto count = static_cast<size_t>(n);
+  if (cover == 255) {
+    if (mode == BlendMode::kClear) {
+      memset(dst, 0, count * 4);
+    } else if (variable != nullptr) {
+      variable(dst, reinterpret_cast<const uint8_t*>(staged), count);
+    } else {
+      for (int32_t k = 0; k < n; k++) {
+        dst32[k] = PMColorSwapRB(PorterDuffBlend(
+            PMColorSwapRB(staged[k]), PMColorSwapRB(dst32[k]), mode));
+      }
+    }
+    return;
+  }
+  if (apply_cover != nullptr) {
+    apply_cover(dst, reinterpret_cast<const uint8_t*>(staged), count, cover);
+    return;
+  }
+  if (src_over_cover != nullptr) {
+    src_over_cover(dst, reinterpret_cast<const uint8_t*>(staged), count, cover);
+    return;
+  }
+  for (int32_t k = 0; k < n; k++) {
+    const uint32_t dst_pm = PMColorSwapRB(dst32[k]);
+    dst32[k] = PMColorSwapRB(
+        ApplyCoverage(PorterDuffBlend(PMColorSwapRB(staged[k]), dst_pm, mode),
+                      dst_pm, static_cast<uint8_t>(cover)));
+  }
+}
+
+}  // namespace
+
 bool FillGradientSpans(const GradientParams& params, BlendMode mode,
                        uint8_t* dst_base, size_t row_bytes, int32_t width,
                        int32_t height, const Span* spans, size_t span_count) {
@@ -1452,6 +1524,9 @@ bool FillGradientSpans(const GradientParams& params, BlendMode mode,
     return true;
   }
   const bool fused = mode == BlendMode::kSrc || mode == BlendMode::kSrcOver;
+  const bool clear = mode == BlendMode::kClear;
+  // The fused fetch-and-blend kernels serve the full-coverage kSrc / kSrcOver
+  // spans.
   GradientKernelFn kernel = nullptr;
   if (fused) {
     kernel = SelectGradientKernel(params, mode);
@@ -1459,29 +1534,45 @@ bool FillGradientSpans(const GradientParams& params, BlendMode mode,
       return false;
     }
   }
-  // The remaining modes fetch each span row into a dense color buffer with
-  // the kSrc kernels and blend it through the variable-src engines; the
-  // cross-channel HSL modes keep a scalar blend (no interleaved-lane engine).
-  const bool hsl = !fused && mode >= BlendMode::kHue;
-  VariableKernelFn variable = nullptr;
-  if (!fused && !hsl && mode != BlendMode::kClear) {
-    variable = SelectVariableKernel(mode);
-    if (variable == nullptr) {
-      return false;
-    }
-  }
-  const bool fetch = !fused && mode != BlendMode::kClear;
+  // Every other span is fetched at full coverage into a staging buffer with
+  // the type's kSrc kernel first: the remaining modes blend that row through
+  // the variable-src engines (the cross-channel HSL modes as a scalar loop),
+  // and a partially covered span of any mode gets the brush's write-side
+  // coverage step. The paint alpha is folded into the color by the fetch.
   GradientKernelFn fetch_kernel = nullptr;
-  if (fetch) {
-    // The fetch needs the type's kSrc kernel.
+  if (!clear) {
     fetch_kernel = SelectGradientKernel(params, BlendMode::kSrc);
     if (fetch_kernel == nullptr) {
       return false;
     }
   }
+  const bool hsl = !fused && !clear && mode >= BlendMode::kHue;
+  VariableKernelFn variable = nullptr;
+  if (!fused && !clear && !hsl) {
+    variable = SelectVariableKernel(mode);
+    if (variable == nullptr) {
+      return false;
+    }
+  }
+  // The casts resolve the Caller -> function pointer conversion before the
+  // conditionals: MSVC rejects a conditional whose operands are a Highway
+  // Caller and nullptr (no conversion either way).
+  const ApplyCoverFn apply_cover =
+      mode == BlendMode::kSrc
+          ? static_cast<ApplyCoverFn>(HWY_DYNAMIC_DISPATCH(ApplyCoverRunKernel))
+          : nullptr;
+  const VariableCoverKernelFn src_over_cover =
+      mode == BlendMode::kSrcOver
+          ? static_cast<VariableCoverKernelFn>(
+                HWY_DYNAMIC_DISPATCH(VariableRunSrcOverCoverKernel))
+          : nullptr;
   // Stack staging for the dense color rows; long spans fetch and blend in
-  // chunks so the buffer stays fixed-size.
+  // chunks so the buffer stays fixed-size. kClear blends to zero whatever
+  // the source, so its rows are not fetched and the buffer stays zeroed.
   alignas(64) uint32_t staged[kStagedChunk];
+  if (clear) {
+    memset(staged, 0, sizeof(staged));
+  }
 
   for (size_t i = 0; i < span_count; i++) {
     int32_t x = spans[i].x;
@@ -1500,35 +1591,36 @@ bool FillGradientSpans(const GradientParams& params, BlendMode mode,
     if (len <= 0) {
       continue;
     }
-    // Only full-coverage span lists reach the kernels (the brush routes the
-    // rest through its scalar fallback), so cover is the raw span cover. The
-    // paint alpha is folded into the color by the kernels.
-    const uint32_t cover = static_cast<uint32_t>(spans[i].cover) & 0xffu;
-    uint8_t* dst = dst_base + static_cast<size_t>(y) * row_bytes +
-                   static_cast<size_t>(x) * 4;
-    if (mode == BlendMode::kClear) {
-      memset(dst, 0, static_cast<size_t>(len) * 4);
+    int32_t cover = spans[i].cover;
+    // Nothing of this span is painted: the brush's coverage step leaves the
+    // destination as it is at zero coverage.
+    if (cover <= 0) {
       continue;
     }
-    if (fused) {
-      kernel(dst, &params, x, y, static_cast<size_t>(len), cover);
-      continue;
+    if (cover > 255) {
+      cover = 255;
+    }
+    uint8_t* dst = dst_base + static_cast<size_t>(y) * row_bytes +
+                   static_cast<size_t>(x) * 4;
+    if (cover == 255) {
+      if (clear) {
+        memset(dst, 0, static_cast<size_t>(len) * 4);
+        continue;
+      }
+      if (fused) {
+        kernel(dst, &params, x, y, static_cast<size_t>(len), 255u);
+        continue;
+      }
     }
     for (int32_t off = 0; off < len; off += kStagedChunk) {
       const int32_t n = std::min(kStagedChunk, len - off);
-      fetch_kernel(reinterpret_cast<uint8_t*>(staged), &params, x + off, y,
-                   static_cast<size_t>(n), cover);
-      uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst) + off;
-      if (hsl) {
-        for (int32_t k = 0; k < n; k++) {
-          dst32[k] = PMColorSwapRB(PorterDuffBlend(
-              PMColorSwapRB(staged[k]), PMColorSwapRB(dst32[k]), mode));
-        }
-      } else {
-        variable(reinterpret_cast<uint8_t*>(dst32),
-                 reinterpret_cast<const uint8_t*>(staged),
-                 static_cast<size_t>(n));
+      if (fetch_kernel != nullptr) {
+        fetch_kernel(reinterpret_cast<uint8_t*>(staged), &params, x + off, y,
+                     static_cast<size_t>(n), 255u);
       }
+      BlendGradientChunk(mode, dst + static_cast<size_t>(off) * 4, staged, n,
+                         static_cast<uint32_t>(cover), variable, apply_cover,
+                         src_over_cover);
     }
   }
   return true;
