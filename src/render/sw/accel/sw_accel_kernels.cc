@@ -761,6 +761,54 @@ void ApplyCoverRunKernel(uint8_t* HWY_RESTRICT dst,
   }
 }
 
+// kSrcOver with write-side partial coverage for a per-pixel source row:
+// blends every src pixel over dst at full coverage with the brush's rounding
+// (s + MulDiv255Round(d, 255 - sa)), then interpolates dst toward that by the
+// coverage. That is the scalar chain PorterDuffBlend + ApplyCoverage, so the
+// result is bit-exact with the brush. The companion of ApplyCoverRunKernel
+// for the staged source rows whose blend has no constant-color kernel.
+void VariableRunSrcOverCoverKernel(uint8_t* HWY_RESTRICT dst,
+                                   const uint8_t* HWY_RESTRICT src,
+                                   size_t count, uint32_t cover) {
+  const hn::ScalableTag<uint8_t> d8;
+  const hn::Half<decltype(d8)> d8h;
+  const hn::Rebind<uint16_t, decltype(d8h)> d16;
+  const size_t vl = hn::Lanes(d8);  // bytes; one group is vl / 4 pixels
+  const auto k255 = hn::Set(d16, uint16_t{255});
+  const auto cover16 = hn::Set(d16, static_cast<uint16_t>(cover));
+
+  uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
+  const uint32_t* src32 = reinterpret_cast<const uint32_t*>(src);
+  size_t px = 0;
+  for (; px + vl / 4 <= count; px += vl / 4) {
+    const auto s8 = hn::LoadU(d8, src + px * 4);
+    const auto d8v = hn::LoadU(d8, dst + px * 4);
+    const auto s_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, s8));
+    const auto s_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, s8));
+    const auto d_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, d8v));
+    const auto d_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v));
+    const auto sa8 = BroadcastLaneByte(d8, s8, 3);
+    const auto inv_sa_lo =
+        hn::Sub(k255, hn::PromoteTo(d16, hn::LowerHalf(d8h, sa8)));
+    const auto inv_sa_hi =
+        hn::Sub(k255, hn::PromoteTo(d16, hn::UpperHalf(d8h, sa8)));
+    const auto b_lo = hn::Add(s_lo, RoundMul(d_lo, inv_sa_lo));
+    const auto b_hi = hn::Add(s_hi, RoundMul(d_hi, inv_sa_hi));
+    const auto r_lo = JointLerp(b_lo, d_lo, cover16);
+    const auto r_hi = JointLerp(b_hi, d_hi, cover16);
+    hn::StoreU(
+        hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo)),
+        d8, dst + px * 4);
+  }
+  for (; px < count; px++) {
+    // Memory words are 0xAABBGGRR; blend in the PMColor convention.
+    const uint32_t d_pm = PMColorSwapRB(dst32[px]);
+    dst32[px] = PMColorSwapRB(ApplyCoverage(
+        PorterDuffBlend(PMColorSwapRB(src32[px]), d_pm, BlendMode::kSrcOver),
+        d_pm, static_cast<uint8_t>(cover)));
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Gradient fetch + blend kernels
 // ---------------------------------------------------------------------------

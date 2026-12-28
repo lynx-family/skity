@@ -2199,6 +2199,26 @@ TEST(SWCanvas, AcceleratorOptionSelectsTheScalarGradients) {
   EXPECT_GT(differing, 0);
 }
 
+// An antialiased shape keeps the accelerator too: its edge spans are partially
+// covered and take the brush's write-side coverage through the kernels.
+// Pixel-identical arms would mean the whole draw fell back to the scalar
+// brush again.
+TEST(SWCanvas, AcceleratorOptionSelectsTheScalarGradientsOnEdges) {
+  const int64_t differing = CountAcceleratedDifference([](skity::Canvas* c) {
+    const skity::Vec4 colors[] = {
+        skity::Vec4{0.f, 1.f, 1.f, 0.f},
+        skity::Vec4{1.f, 0.f, 0.f, 1.f},
+    };
+    skity::Point pts[] = {{4.f, 4.f, 0.f, 1.f}, {88.f, 64.f, 0.f, 1.f}};
+    skity::Paint paint;
+    paint.SetAntiAlias(true);
+    paint.SetShader(skity::Shader::MakeLinear(pts, colors, nullptr, 2,
+                                              skity::TileMode::kClamp, 0));
+    c->DrawCircle(48.f, 36.f, 30.f, paint);
+  });
+  EXPECT_GT(differing, 0);
+}
+
 // Sweep and conical gradients take the kernels with the option as well. The
 // conical scenes cover every kernel case, so a misclassification in the
 // brush shows up as a large difference between the arms.

@@ -389,14 +389,30 @@ BENCHMARK(BM_SWDrawManySmallRects)->Unit(benchmark::kMicrosecond);
 // has partial-coverage edge spans around an antialiased interior. The
 // accelerator used to hand such draws back to the scalar brush as a whole, so
 // the _Legacy arms (kernels disabled) are what these fills cost before.
-static void DrawAARects(
-    benchmark::State& state, int cols, int rows, float w, float h,
-    const skity::SoftwareCanvasOptions& canvas_options = {}) {
+// `gradient` fills the rects with a linear gradient instead of the color:
+// those draws used to fall back as a whole in the same way.
+static void DrawAARects(benchmark::State& state, int cols, int rows, float w,
+                        float h,
+                        const skity::SoftwareCanvasOptions& canvas_options = {},
+                        bool gradient = false) {
   skity::Bitmap bitmap(1000, 800, skity::AlphaType::kPremul_AlphaType);
   auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap, canvas_options);
   skity::Paint paint;
   paint.SetColor(skity::Color_BLUE);
   paint.SetAntiAlias(true);
+  if (gradient) {
+    const skity::Vec4 colors[] = {
+        skity::Vec4{0.9f, 0.1f, 0.2f, 1.f},
+        skity::Vec4{0.1f, 0.8f, 0.3f, 0.7f},
+        skity::Vec4{0.2f, 0.3f, 0.9f, 1.f},
+    };
+    skity::Point pts[] = {
+        skity::Point{0.f, 0.f, 0.f, 1.f},
+        skity::Point{1000.f, 800.f, 0.f, 1.f},
+    };
+    paint.SetShader(skity::Shader::MakeLinear(pts, colors, nullptr, 3,
+                                              skity::TileMode::kClamp));
+  }
 
   std::vector<skity::Rect> rects;
   rects.reserve(static_cast<size_t>(rows) * cols);
@@ -435,6 +451,27 @@ static void BM_SWDrawLargeAARects_Legacy(benchmark::State& state) {
   DrawAARects(state, 10, 8, 96.5f, 96.2f, kLegacyCanvas);
 }
 BENCHMARK(BM_SWDrawLargeAARects_Legacy)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawManySmallAAGradientRects(benchmark::State& state) {
+  DrawAARects(state, 100, 100, 6.5f, 5.2f, {}, true);
+}
+BENCHMARK(BM_SWDrawManySmallAAGradientRects)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawManySmallAAGradientRects_Legacy(benchmark::State& state) {
+  DrawAARects(state, 100, 100, 6.5f, 5.2f, kLegacyCanvas, true);
+}
+BENCHMARK(BM_SWDrawManySmallAAGradientRects_Legacy)
+    ->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawLargeAAGradientRects(benchmark::State& state) {
+  DrawAARects(state, 10, 8, 96.5f, 96.2f, {}, true);
+}
+BENCHMARK(BM_SWDrawLargeAAGradientRects)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawLargeAAGradientRects_Legacy(benchmark::State& state) {
+  DrawAARects(state, 10, 8, 96.5f, 96.2f, kLegacyCanvas, true);
+}
+BENCHMARK(BM_SWDrawLargeAAGradientRects_Legacy)->Unit(benchmark::kMicrosecond);
 #endif
 
 // Hairlines: every span is a long partially covered run, the shape that

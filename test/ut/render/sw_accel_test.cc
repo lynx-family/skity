@@ -490,7 +490,7 @@ skity::Color4f LerpColorRef(const TestGradient& g, float t) {
   return g.colors[i] * (1 - mix) + g.colors[i + 1] * mix;
 }
 
-uint32_t GradientWordAtRef(const TestGradient& g, float t, uint8_t cover) {
+uint32_t GradientWordAtRef(const TestGradient& g, float t) {
   const skity::Color4f c = LerpColorRef(g, t);
   const float rgba[4] = {c.r, c.g, c.b, c.a};
   uint32_t ch[4];
@@ -507,21 +507,26 @@ uint32_t GradientWordAtRef(const TestGradient& g, float t, uint8_t cover) {
       ch[i] = skity::MulDiv255Round(ch[i], ch[3]);
     }
   }
-  if (cover != 255) {
-    for (int i = 0; i < 4; i++) {
-      ch[i] = (ch[i] * cover) >> 8;
-    }
-  }
   return ch[0] | (ch[1] << 8) | (ch[2] << 16) | (ch[3] << 24);
 }
 
-uint32_t GradientWordRef(const TestGradient& g, int32_t x, int32_t y,
-                         uint8_t cover) {
+// The fetched word (premul, memory order 0xAABBGGRR) of the gradient at one
+// pixel at full coverage; 0 where the chain paints transparent before the
+// stop lookup.
+uint32_t GradientWordRef(const TestGradient& g, int32_t x, int32_t y) {
   const float t = TestGradientT(g, x + 0.5f, y + 0.5f);
   if (std::isnan(t)) {
     return 0;  // transparent before the stop lookup
   }
-  return GradientWordAtRef(g, t, cover);
+  return GradientWordAtRef(g, t);
+}
+
+// The scalar brush's write-side coverage step on a kSrc pixel: the fetched
+// word replaces the destination at full coverage and interpolates the
+// destination toward itself otherwise.
+uint32_t ApplyCoverRef(uint32_t src_mem, uint32_t dst_mem, uint8_t cover) {
+  return skity::PMColorSwapRB(skity::ApplyCoverage(
+      skity::PMColorSwapRB(src_mem), skity::PMColorSwapRB(dst_mem), cover));
 }
 
 skity::sw_accel::GradientParams ToParams(const TestGradient& g,
@@ -787,9 +792,11 @@ TestGradient RandomConical(uint32_t& state) {
   }
 }
 
-// Runs `g` through the kSrc kernel - one full-coverage span and one random
-// partial span per row - and compares every pixel with the scalar mirror
-// within the LUT tolerance of 4 per channel. Pixels whose t lands in the
+// Runs `g` through FillGradientSpans with kSrc - one full-coverage span and
+// one random partial span per row - and compares every pixel with the scalar
+// mirror within the LUT tolerance of 4 per channel. A partially covered span
+// is the brush's write-side coverage of the fetched word, so the comparison
+// is exact where the LUT is. Pixels whose t lands in the
 // nearly-zero snap band around 1 under kRepeat follow the left-limit
 // convention (see BuildGradientLUT) and are skipped. `exact` and `total`
 // count the bit-identical and the compared pixels.
@@ -820,8 +827,9 @@ void CheckGradientFetch(const TestGradient& g, uint32_t* state, int round,
       continue;
     }
     for (int32_t i = 0; i < span.len && span.x + i < kW; i++) {
-      expect[static_cast<size_t>(span.y) * kW + span.x + i] = GradientWordRef(
-          g, span.x + i, span.y, static_cast<uint8_t>(span.cover & 0xff));
+      uint32_t& dst = expect[static_cast<size_t>(span.y) * kW + span.x + i];
+      dst = ApplyCoverRef(GradientWordRef(g, span.x + i, span.y), dst,
+                          static_cast<uint8_t>(span.cover & 0xff));
     }
   }
   for (size_t i = 0; i < expect.size(); i++) {
@@ -914,18 +922,21 @@ TEST(SWAccel, GradientConicalMatchesScalarReference) {
   EXPECT_GT(exact * 100 / total, 40) << "exact " << exact << "/" << total;
 }
 
-// Every mode must blend the very words the fetch produced: a kSrc run
-// captures the staged path's input, so the fused, staged, HSL, kClear and
-// kDst outputs must all equal the scalar reference of those words against
-// the destination - bit-exactly for the integer coeff engines (the
+// Every mode must blend the very words the fetch produced: a kSrc run at
+// full coverage captures the source row, so the fused, staged, HSL, kClear
+// and kDst outputs must all equal the scalar reference of those words
+// against the destination - bit-exactly for the integer coeff engines (the
 // accelerator's truncating twin, which rounds a few modes differently from
 // PorterDuffBlend) and the scalar HSL loops, within +/-1 per channel for the
 // f32 advanced modes (the scalar reference contracts into fma while the
 // intrinsics stay uncontracted - final rounding only; see
-// ValidateGradientModes), +/-2 for SoftLight's approximate NEON Sqrt. This
-// locks the dispatch wiring, the chunked fetch -> blend handoff and the
-// per-pixel-src engines end to end, including spans longer than the 512
-// pixel staging chunk.
+// ValidateGradientModes), +/-2 for SoftLight's approximate NEON Sqrt. A
+// partially covered span is the scalar brush's chain whatever the mode, so
+// there the bound is bit-exact: blend the same words at full coverage, then
+// interpolate the destination by the cover. This locks the dispatch wiring,
+// the chunked fetch -> blend handoff, the per-pixel-src engines and the
+// write-side coverage end to end, including spans longer than the 512 pixel
+// staging chunk.
 TEST(SWAccel, GradientStagedModesBlendOwnFetch) {
   uint32_t state = 0xc2b2ae3du;
   constexpr int32_t kW = 1030;
@@ -946,47 +957,62 @@ TEST(SWAccel, GradientStagedModesBlendOwnFetch) {
     const skity::sw_accel::GradientParams p =
         ToParams(g, &seg_start, &seg_end, &colors, &lut);
     ASSERT_NE(nullptr, p.lut);
-    const uint8_t cover = round % 2 == 0 ? 255u : 137u;
 
+    // The words every mode below blends.
     std::vector<Span> spans;
     for (int32_t y = 0; y < kH; y++) {
-      spans.push_back(Span{0, y, kW, cover});
+      spans.push_back(Span{0, y, kW, 255});
     }
-
     std::vector<uint32_t> fetched(kW * kH);
     ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
         p, BlendMode::kSrc, reinterpret_cast<uint8_t*>(fetched.data()), kW * 4,
         kW, kH, spans.data(), spans.size()));
 
-    for (BlendMode mode : modes) {
-      std::vector<uint32_t> actual(kW * kH);
-      for (auto& px : actual) {
-        px = RandomColor(state);
+    for (const int32_t cover : {255, 137}) {
+      for (Span& span : spans) {
+        span.cover = cover;
       }
-      const std::vector<uint32_t> dst = actual;
-      ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
-          p, mode, reinterpret_cast<uint8_t*>(actual.data()), kW * 4, kW, kH,
-          spans.data(), spans.size()));
-      const int32_t tolerance = mode == BlendMode::kSoftLight ? 2
-                                : mode >= BlendMode::kOverlay ? 1
-                                                              : 0;
-      for (int32_t y = 0; y < kH; y++) {
-        for (int32_t x = 0; x < kW; x++) {
-          const size_t idx = static_cast<size_t>(y) * kW + x;
-          // The reference takes the source as a PMColor word.
-          const uint32_t want = ReferenceBlend(
-              mode, skity::PMColorSwapRB(fetched[idx]), dst[idx]);
-          const uint32_t got = actual[idx];
-          if (tolerance == 0) {
-            ASSERT_EQ(want, got) << "round " << round << " mode "
-                                 << static_cast<int>(mode) << " pixel " << idx;
-          } else {
-            for (int shift = 0; shift < 32; shift += 8) {
-              const int32_t d = static_cast<int32_t>((got >> shift) & 0xff) -
-                                static_cast<int32_t>((want >> shift) & 0xff);
-              ASSERT_LE(d < 0 ? -d : d, tolerance)
-                  << "round " << round << " mode " << static_cast<int>(mode)
-                  << " pixel " << idx << " shift " << shift;
+      for (BlendMode mode : modes) {
+        std::vector<uint32_t> actual(kW * kH);
+        for (auto& px : actual) {
+          px = RandomColor(state);
+        }
+        const std::vector<uint32_t> dst = actual;
+        ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
+            p, mode, reinterpret_cast<uint8_t*>(actual.data()), kW * 4, kW, kH,
+            spans.data(), spans.size()));
+        const int32_t tolerance = cover != 255                    ? 0
+                                  : mode == BlendMode::kSoftLight ? 2
+                                  : mode >= BlendMode::kOverlay   ? 1
+                                                                  : 0;
+        for (int32_t y = 0; y < kH; y++) {
+          for (int32_t x = 0; x < kW; x++) {
+            const size_t idx = static_cast<size_t>(y) * kW + x;
+            // The reference takes the source as a PMColor word.
+            const uint32_t src_pm = skity::PMColorSwapRB(fetched[idx]);
+            uint32_t want;
+            if (cover == 255) {
+              want = ReferenceBlend(mode, src_pm, dst[idx]);
+            } else {
+              const uint32_t dst_pm = skity::PMColorSwapRB(dst[idx]);
+              want = skity::PMColorSwapRB(skity::ApplyCoverage(
+                  skity::PorterDuffBlend(src_pm, dst_pm, mode), dst_pm,
+                  static_cast<uint8_t>(cover)));
+            }
+            const uint32_t got = actual[idx];
+            if (tolerance == 0) {
+              ASSERT_EQ(want, got)
+                  << "round " << round << " cover " << cover << " mode "
+                  << static_cast<int>(mode) << " pixel " << idx;
+            } else {
+              for (int shift = 0; shift < 32; shift += 8) {
+                const int32_t d = static_cast<int32_t>((got >> shift) & 0xff) -
+                                  static_cast<int32_t>((want >> shift) & 0xff);
+                ASSERT_LE(d < 0 ? -d : d, tolerance)
+                    << "round " << round << " cover " << cover << " mode "
+                    << static_cast<int>(mode) << " pixel " << idx << " shift "
+                    << shift;
+              }
             }
           }
         }
@@ -1146,12 +1172,12 @@ TEST(SWAccel, GradientLUTPremultipliedStopDomain) {
       const float t = i == 511 && g.tile != skity::TileMode::kClamp
                           ? 1.0f - 2.f / (1 << 12)
                           : static_cast<float>(i) / 511.f;
-      ASSERT_LE(ChannelDiff(lut_pm[static_cast<size_t>(i)],
-                            GradientWordAtRef(g, t, 255)),
-                1)
+      ASSERT_LE(
+          ChannelDiff(lut_pm[static_cast<size_t>(i)], GradientWordAtRef(g, t)),
+          1)
           << "premul entry " << i;
       ASSERT_LE(ChannelDiff(lut_up[static_cast<size_t>(i)],
-                            GradientWordAtRef(unpremul, t, 255)),
+                            GradientWordAtRef(unpremul, t)),
                 1)
           << "unpremul entry " << i;
       differing_entries +=
@@ -1168,7 +1194,7 @@ TEST(SWAccel, GradientLUTPremultipliedStopDomain) {
         kW, kH, spans.data(), spans.size()));
     for (int32_t y = 0; y < kH; y++) {
       for (int32_t x = 0; x < kW; x++) {
-        const uint32_t expect = GradientWordRef(g, x, y, 255);
+        const uint32_t expect = GradientWordRef(g, x, y);
         const uint32_t got = bitmap[static_cast<size_t>(y) * kW + x];
         ASSERT_LE(ChannelDiff(expect, got), 4) << "x " << x << " y " << y;
       }
@@ -1270,7 +1296,7 @@ TEST(SWAccel, GradientKernelsFoldPaintAlpha) {
         for (int32_t x = 0; x < kW; x++) {
           const size_t i = static_cast<size_t>(y) * kW + x;
           const uint32_t expect =
-              FoldPaintAlpha(GradientWordRef(g, x, y, 255), alpha);
+              FoldPaintAlpha(GradientWordRef(g, x, y), alpha);
           ASSERT_LE(ChannelDiff(expect, bitmap[i]), 4)
               << "alpha " << alpha << " x " << x << " y " << y;
           // Premultiplied: no channel above the scaled alpha.
@@ -1363,7 +1389,7 @@ TEST(SWAccel, GradientLUTCacheKeysOnStopTableOnly) {
         kW, kH, spans.data(), spans.size()));
     for (int32_t y = 0; y < kH; y++) {
       for (int32_t x = 0; x < kW; x++) {
-        const uint32_t expect = GradientWordRef(*g, x, y, 255);
+        const uint32_t expect = GradientWordRef(*g, x, y);
         const uint32_t got = bitmap[static_cast<size_t>(y) * kW + x];
         for (int shift = 0; shift < 32; shift += 8) {
           const int32_t d = static_cast<int32_t>((expect >> shift) & 0xff) -
@@ -1395,7 +1421,7 @@ TEST(SWAccel, GradientLUTCacheKeysOnStopTableOnly) {
           kW, kH, spans.data(), spans.size()));
       for (int32_t y = 0; y < kH; y++) {
         for (int32_t x = 0; x < kW; x++) {
-          const uint32_t expect = GradientWordRef(g, x, y, 255);
+          const uint32_t expect = GradientWordRef(g, x, y);
           const uint32_t got = bitmap[static_cast<size_t>(y) * kW + x];
           for (int shift = 0; shift < 32; shift += 8) {
             const int32_t d = static_cast<int32_t>((expect >> shift) & 0xff) -

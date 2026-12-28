@@ -554,24 +554,12 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
     // Brush() runs before the base class would call OnPreBrush(), so the
     // params (including the LUT build) are constructed here, once, lazily -
     // and only when the accelerator would actually run, so the legacy
-    // fallback arm never pays for them.
+    // fallback arm never pays for them. Antialiased edges (partially covered
+    // spans) stay on the kernels too: FillGradientSpans gives them the
+    // brush's own write-side coverage step.
     if (!params_built_ && sw_accel::Available()) {
-      // Same intermediate-state guard as the solid-fill integration: until
-      // the series unifies coverage application with the scalar formula,
-      // only full-coverage span lists take the kernels (folding partial
-      // coverage into the fetched color rounds differently than the #611
-      // destination-coverage semantics, up to ~5 per channel near steep
-      // stops depending on the platform's scalar codegen).
-      const Span* spans = GetSpans();
-      const size_t span_count = GetSpanSize();
-      size_t i = 0;
-      for (; i < span_count; i++) {
-        if (spans[i].cover != 255) {
-          break;
-        }
-      }
       params_built_ = true;
-      use_accel_ = i == span_count && BuildParams();
+      use_accel_ = BuildParams();
     }
     if (use_accel_) {
       Bitmap* bitmap = CurrentBitmap();
