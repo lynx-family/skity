@@ -24,6 +24,7 @@
 #include <freetype/ftstroke.h>
 #include <freetype/tttables.h>
 
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -133,6 +134,96 @@ bool RasterizeOutline(FT_GlyphSlot slot, const GlyphSubpixelOffset& offset,
   }
 
   SetGlyphBitmapOrigin(image, left, top, offset, context_scale);
+  return true;
+}
+
+FT_Stroker_LineCap ToFreetypeCap(Paint::Cap cap) {
+  switch (cap) {
+    case Paint::Cap::kButt_Cap:
+      return FT_STROKER_LINECAP_BUTT;
+    case Paint::Cap::kRound_Cap:
+      return FT_STROKER_LINECAP_ROUND;
+    case Paint::Cap::kSquare_Cap:
+      return FT_STROKER_LINECAP_SQUARE;
+  }
+}
+
+FT_Stroker_LineJoin ToFreetypeJoin(Paint::Join join) {
+  switch (join) {
+    case Paint::Join::kBevel_Join:
+      return FT_STROKER_LINEJOIN_BEVEL;
+    case Paint::Join::kRound_Join:
+      return FT_STROKER_LINEJOIN_ROUND;
+    case Paint::Join::kMiter_Join:
+      return FT_STROKER_LINEJOIN_MITER;
+  }
+}
+
+bool RasterizeStrokedOutline(FT_Library library, FT_GlyphSlot slot,
+                             const ScalerContextDesc& desc,
+                             const Vec2& text_scale,
+                             const StrokeDesc& stroke_desc,
+                             const GlyphSubpixelOffset& offset,
+                             GlyphBitmapData* image, FT_Pos* bitmap_left,
+                             FT_Pos* bitmap_top) {
+  if (library == nullptr || slot == nullptr || image == nullptr ||
+      bitmap_left == nullptr || bitmap_top == nullptr ||
+      slot->format != FT_GLYPH_FORMAT_OUTLINE || desc.text_size <= 0.f ||
+      desc.context_scale <= 0.f || !std::isfinite(stroke_desc.stroke_width) ||
+      !std::isfinite(stroke_desc.miter_limit) || !std::isfinite(text_scale.y)) {
+    return false;
+  }
+
+  const double radius_f = static_cast<double>(stroke_desc.stroke_width) *
+                          text_scale.y / desc.text_size * 0.5 * 64.0;
+  if (!std::isfinite(radius_f) || radius_f <= 0.0 ||
+      radius_f > static_cast<double>(std::numeric_limits<int32_t>::max())) {
+    return false;
+  }
+
+  const FT_Fixed radius = static_cast<FT_Fixed>(radius_f);
+  if (radius <= 0) {
+    return false;
+  }
+
+  ApplyGlyphSubpixelOffset(slot, offset);
+
+  FT_Stroker stroker = nullptr;
+  if (FT_Stroker_New(library, &stroker) != 0 || stroker == nullptr) {
+    return false;
+  }
+  SK_AT_SCOPE_EXIT(FT_Stroker_Done(stroker));
+
+  FT_Stroker_Set(stroker, radius, ToFreetypeCap(stroke_desc.cap),
+                 ToFreetypeJoin(stroke_desc.join),
+                 FloatToFixedDot16(stroke_desc.miter_limit));
+
+  FT_Glyph ft_glyph = nullptr;
+  if (FT_Get_Glyph(slot, &ft_glyph) != 0 || ft_glyph == nullptr) {
+    return false;
+  }
+  SK_AT_SCOPE_EXIT(FT_Done_Glyph(ft_glyph));
+
+  if (FT_Glyph_Stroke(&ft_glyph, stroker, true) != 0 || ft_glyph == nullptr) {
+    return false;
+  }
+
+  if (FT_Glyph_To_Bitmap(&ft_glyph, FT_RENDER_MODE_NORMAL, nullptr, true) !=
+          0 ||
+      ft_glyph == nullptr || ft_glyph->format != FT_GLYPH_FORMAT_BITMAP) {
+    return false;
+  }
+
+  auto* bitmap_glyph = reinterpret_cast<FT_BitmapGlyph>(ft_glyph);
+  // Won't stroke bitmap glyph. Copy before releasing ft_glyph.
+  if (!internal::CopyFreetypeBitmap(bitmap_glyph->bitmap, image)) {
+    return false;
+  }
+
+  *bitmap_left = bitmap_glyph->left;
+  *bitmap_top = bitmap_glyph->top;
+  SetGlyphBitmapOrigin(image, bitmap_glyph->left, bitmap_glyph->top, offset,
+                       desc.context_scale);
   return true;
 }
 
@@ -510,16 +601,29 @@ ScalerContextFreetype::ScalerContextFreetype(
   text_scale_.x *= desc->context_scale;
   text_scale_.y *= desc->context_scale;
   if (FT_IS_SCALABLE(ft_face_->Face())) {
-    err = FT_Set_Char_Size(ft_face_->Face(), ScalarToFDot6(text_scale_.x),
-                           ScalarToFDot6(text_scale_.y), 72, 72);
+    if (!std::isfinite(text_scale_.x) || !std::isfinite(text_scale_.y) ||
+        text_scale_.x < 0.f || text_scale_.y < 0.f) {
+      return;
+    }
+    // FT_Set_Char_Size clamps values < 1px to 1px and substitutes a 0 axis with
+    // the other axis. Pass >= 1px explicitly and compensate transform_matrix_
+    // whenever either scaled axis is sub-1px.
+    const FT_F26Dot6 char_width =
+        text_scale_.x < 1.f ? IntToFixedDot6(1) : ScalarToFDot6(text_scale_.x);
+    const FT_F26Dot6 char_height =
+        text_scale_.y < 1.f ? IntToFixedDot6(1) : ScalarToFDot6(text_scale_.y);
+    err = FT_Set_Char_Size(ft_face_->Face(), char_width, char_height, 72, 72);
     if (err != 0) {
       return;
     }
-    if (desc->text_size < 1) {
+    if (text_scale_.x < 1.f || text_scale_.y < 1.f) {
       float upem = ft_face_->Face()->units_per_EM;
       FT_Size_Metrics& ftmetrics = ft_face_->Face()->size->metrics;
       float x_ppem = upem * FixedDot16ToFloat(ftmetrics.x_scale) / 64.0f;
       float y_ppem = upem * FixedDot16ToFloat(ftmetrics.y_scale) / 64.0f;
+      if (x_ppem <= 0.f || y_ppem <= 0.f) {
+        return;
+      }
       // matrix_scale_.x = text_size_x / x_ppem;
       // matrix_scale_.y = text_size_y / y_ppem;
       transform_matrix_ =
@@ -794,28 +898,6 @@ void ScalerContextFreetype::GenerateMetrics(GlyphData* glyph) {
   }
 }
 
-static FT_Stroker_LineCap ToFreetypeCap(Paint::Cap cap) {
-  switch (cap) {
-    case Paint::Cap::kButt_Cap:
-      return FT_STROKER_LINECAP_BUTT;
-    case Paint::Cap::kRound_Cap:
-      return FT_STROKER_LINECAP_ROUND;
-    case Paint::Cap::kSquare_Cap:
-      return FT_STROKER_LINECAP_SQUARE;
-  }
-}
-
-static FT_Stroker_LineJoin ToFreetypeJoin(Paint::Join join) {
-  switch (join) {
-    case Paint::Join::kBevel_Join:
-      return FT_STROKER_LINEJOIN_BEVEL;
-    case Paint::Join::kRound_Join:
-      return FT_STROKER_LINEJOIN_ROUND;
-    case Paint::Join::kMiter_Join:
-      return FT_STROKER_LINEJOIN_MITER;
-  }
-}
-
 std::shared_ptr<const GlyphDrawable> ScalerContextFreetype::GenerateDrawable(
     const GlyphData& glyph) {
   if (glyph.color_type_ != GlyphColorType::kColorV0 &&
@@ -899,41 +981,24 @@ void ScalerContextFreetype::GenerateImage(PackedGlyphID id, GlyphData* glyph,
   }
   EmboldenIfNeeded(glyph->Id());
 
-  FT_Bitmap bitmap;
   GlyphBitmapData& info = glyph->image_;
 
   if (face_->glyph->format != FT_GLYPH_FORMAT_BITMAP) {
     if (stroke_desc.is_stroke) {
-      ApplyGlyphSubpixelOffset(face_->glyph, subpixel_offset);
-      FT_Stroker stroker;
-
-      int radius = static_cast<FT_Fixed>(
-          stroke_desc.stroke_width * text_scale_.y / desc_.text_size / 2 * 64);
-      FT_Stroker_New(ft_face_->library(), &stroker);
-      FT_Stroker_Set(stroker, radius, ToFreetypeCap(stroke_desc.cap),
-                     ToFreetypeJoin(stroke_desc.join),
-                     FloatToFixedDot16(stroke_desc.miter_limit));
-      FT_Glyph ft_glyph;
-      FT_Get_Glyph(face_->glyph, &ft_glyph);
-      FT_Glyph_Stroke(&ft_glyph, stroker, true);
-      FT_Glyph_To_Bitmap(&ft_glyph, FT_RENDER_MODE_NORMAL, nullptr, true);
-      FT_BitmapGlyph bitmapGlyph = reinterpret_cast<FT_BitmapGlyph>(ft_glyph);
-      FT_Stroker_Done(stroker);
-
-      glyph->hori_bearing_x_ = bitmapGlyph->left;
-      glyph->hori_bearing_y_ = bitmapGlyph->top;
-      bitmap = bitmapGlyph->bitmap;
-      // Won't stroke bitmap glyph. Copy before releasing ft_glyph.
-      if (!internal::CopyFreetypeBitmap(bitmap, &info)) {
-        FT_Done_Glyph(ft_glyph);
+      FT_Pos bitmap_left = 0;
+      FT_Pos bitmap_top = 0;
+      if (!RasterizeStrokedOutline(ft_face_->library(), face_->glyph, desc_,
+                                   text_scale_, stroke_desc, subpixel_offset,
+                                   &info, &bitmap_left, &bitmap_top)) {
+        info = {};
         return;
       }
-      SetGlyphBitmapOrigin(&info, bitmapGlyph->left, bitmapGlyph->top,
-                           subpixel_offset, desc_.context_scale);
-      FT_Done_Glyph(ft_glyph);
+      glyph->hori_bearing_x_ = static_cast<float>(bitmap_left);
+      glyph->hori_bearing_y_ = static_cast<float>(bitmap_top);
     } else {
       if (!RasterizeOutline(face_->glyph, subpixel_offset, desc_.context_scale,
                             &info)) {
+        info = {};
         return;
       }
     }
@@ -944,6 +1009,7 @@ void ScalerContextFreetype::GenerateImage(PackedGlyphID id, GlyphData* glyph,
                          subpixel_offset, subpixel_bitmap, desc_.context_scale,
                          &info)) {
       info = {};
+      return;
     }
   }
 
