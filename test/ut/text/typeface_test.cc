@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <skity/text/font.hpp>
 #include <skity/text/font_manager.hpp>
@@ -31,6 +32,8 @@ constexpr int kThreadCount = 8;
 constexpr int kIterations = 500;
 constexpr const char* kRobotoRegular =
     SKITY_FONT_DIR "fonts/resources/Roboto-Regular.ttf";
+constexpr const char* kNotoSansCJKRegular =
+    SKITY_FONT_DIR "fonts/resources/NotoSansCJK-Regular.ttc";
 
 class ReusableBarrier {
  public:
@@ -603,6 +606,188 @@ TEST(FreeTypeScalerContextTest, CopiesNegativePitchFromLogicalTopRow) {
                                    0u,    0xFFu, 0u,    0xFFu, 0u};
   EXPECT_EQ(std::memcmp(target.buffer, kExpected, sizeof(kExpected)), 0);
   std::free(target.buffer);
+}
+
+TEST(FreeTypeScalerContextTest,
+     StrokeRasterOverflowLeavesEmptyImageWithoutCorruptingBearings) {
+  auto cjk_typeface = Typeface::MakeFromFile(kNotoSansCJKRegular);
+  ASSERT_NE(cjk_typeface, nullptr);
+  // U+37A6 in NotoSansCJK triggers FreeType's ftstroke handle_wide_strokes
+  // outlier -> FT_Err_Raster_Overflow at ~1.603px with fake_bold and miter
+  // join, for both radius == 0 (stroke_width = 0.5) and radius == 1
+  // (stroke_width = 1.0).
+  const GlyphID cjk_glyph_id = cjk_typeface->UnicharToGlyph(0x37A6);
+  ASSERT_NE(cjk_glyph_id, 0);
+
+  for (float stroke_width : {0.5f, 1.0f}) {
+    Font font(cjk_typeface, 40.f);
+    font.SetEmbolden(true);
+    font.SetHinting(Font::FontHinting::kNormal);
+
+    Paint paint;
+    paint.SetStyle(Paint::kStroke_Style);
+    paint.SetStrokeWidth(stroke_width);
+    paint.SetStrokeCap(Paint::kButt_Cap);
+    paint.SetStrokeJoin(Paint::kMiter_Join);
+    paint.SetStrokeMiter(10.f);
+
+    const Matrix22 tiny_scale{0.04007476f, 0.f, 0.f, 0.04007476f};
+    ScalerContextDesc desc =
+        ScalerContextDesc::MakeTransformed(font, paint, 1.f, tiny_scale);
+    auto context = cjk_typeface->CreateScalerContext(&desc);
+    ASSERT_NE(context, nullptr);
+
+    GlyphData glyph(cjk_glyph_id);
+    context->MakeGlyph(&glyph);
+    const float expected_bearing_x = glyph.GetHoriBearingX();
+    const float expected_bearing_y = glyph.GetHoriBearingY();
+
+    const StrokeDesc stroke_desc{true, paint.GetStrokeWidth(),
+                                 paint.GetStrokeCap(), paint.GetStrokeJoin(),
+                                 paint.GetStrokeMiter()};
+    context->GetImage(PackedGlyphID(cjk_glyph_id), &glyph, stroke_desc);
+
+    const GlyphBitmapData& image = glyph.Image();
+    EXPECT_EQ(image.buffer, nullptr);
+    EXPECT_FLOAT_EQ(image.width, 0.f);
+    EXPECT_FLOAT_EQ(image.height, 0.f);
+    EXPECT_FALSE(image.need_free);
+    EXPECT_FLOAT_EQ(glyph.GetHoriBearingX(), expected_bearing_x);
+    EXPECT_FLOAT_EQ(glyph.GetHoriBearingY(), expected_bearing_y);
+  }
+
+  auto roboto = Typeface::MakeFromFile(kRobotoRegular);
+  ASSERT_NE(roboto, nullptr);
+  const GlyphID glyph_a = roboto->UnicharToGlyph('A');
+  ASSERT_NE(glyph_a, 0);
+
+  for (float stroke_width :
+       {80000.f, 0.f, -2.f, std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity()}) {
+    Font font(roboto, 32.f);
+    Paint paint;
+    paint.SetStyle(Paint::kStroke_Style);
+    paint.SetStrokeWidth(stroke_width);
+    paint.SetStrokeCap(Paint::kButt_Cap);
+    paint.SetStrokeJoin(Paint::kMiter_Join);
+    paint.SetStrokeMiter(10.f);
+
+    ScalerContextDesc desc =
+        ScalerContextDesc::MakeTransformed(font, paint, 1.f, Matrix22{});
+    auto context = roboto->CreateScalerContext(&desc);
+    ASSERT_NE(context, nullptr);
+
+    GlyphData glyph(glyph_a);
+    context->MakeGlyph(&glyph);
+    const float expected_bearing_x = glyph.GetHoriBearingX();
+    const float expected_bearing_y = glyph.GetHoriBearingY();
+
+    const StrokeDesc stroke_desc{true, stroke_width, paint.GetStrokeCap(),
+                                 paint.GetStrokeJoin(), paint.GetStrokeMiter()};
+    context->GetImage(PackedGlyphID(glyph_a), &glyph, stroke_desc);
+
+    const GlyphBitmapData& image = glyph.Image();
+    EXPECT_EQ(image.buffer, nullptr);
+    EXPECT_FLOAT_EQ(image.width, 0.f);
+    EXPECT_FLOAT_EQ(image.height, 0.f);
+    EXPECT_FALSE(image.need_free);
+    EXPECT_FLOAT_EQ(glyph.GetHoriBearingX(), expected_bearing_x);
+    EXPECT_FLOAT_EQ(glyph.GetHoriBearingY(), expected_bearing_y);
+  }
+}
+
+TEST(FreeTypeScalerContextTest, NormalStrokeRasterizesBitmap) {
+  auto roboto = Typeface::MakeFromFile(kRobotoRegular);
+  ASSERT_NE(roboto, nullptr);
+  const GlyphID glyph_h = roboto->UnicharToGlyph('H');
+  ASSERT_NE(glyph_h, 0);
+
+  Font font(roboto, 48.f);
+  Paint paint;
+  paint.SetStyle(Paint::kStroke_Style);
+  paint.SetStrokeWidth(3.f);
+  paint.SetStrokeCap(Paint::kRound_Cap);
+  paint.SetStrokeJoin(Paint::kMiter_Join);
+  paint.SetStrokeMiter(4.f);
+
+  ScalerContextDesc desc =
+      ScalerContextDesc::MakeTransformed(font, paint, 1.f, Matrix22{});
+  auto context = roboto->CreateScalerContext(&desc);
+  ASSERT_NE(context, nullptr);
+
+  GlyphData glyph(glyph_h);
+  context->MakeGlyph(&glyph);
+  const StrokeDesc stroke_desc{true, paint.GetStrokeWidth(),
+                               paint.GetStrokeCap(), paint.GetStrokeJoin(),
+                               paint.GetStrokeMiter()};
+  context->GetImage(PackedGlyphID(glyph_h), &glyph, stroke_desc);
+
+  const GlyphBitmapData& image = glyph.Image();
+  ASSERT_NE(image.buffer, nullptr);
+  EXPECT_EQ(image.format, BitmapFormat::kGray8);
+  EXPECT_GT(image.width, 0.f);
+  EXPECT_GT(image.height, 0.f);
+  bool has_coverage = false;
+  const size_t total_bytes =
+      image.RowBytes() * static_cast<size_t>(image.height);
+  for (size_t i = 0; i < total_bytes; ++i) {
+    if (image.buffer[i] != 0u) {
+      has_coverage = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(has_coverage);
+  if (image.need_free) {
+    std::free(image.buffer);
+  }
+}
+
+TEST(FreeTypeScalerContextTest,
+     SubpixelTransformScaleCompensatesSkewedAxisWithoutOverflow) {
+  auto roboto = Typeface::MakeFromFile(kRobotoRegular);
+  ASSERT_NE(roboto, nullptr);
+  const GlyphID glyph_a = roboto->UnicharToGlyph('A');
+  ASSERT_NE(glyph_a, 0);
+
+  // text_size >= 1, but transform shrinks Y below 1/64 px while skewing X.
+  // Without compensating text_scale_ < 1, FreeType substitutes char_height =
+  // char_width and the uncompensated skew blows glyph width past 100,000 px.
+  Font font(roboto, 30.f);
+  font.SetSkewX(-0.25f);
+  Paint paint;
+  paint.SetStyle(Paint::kStroke_Style);
+  paint.SetStrokeWidth(2.f);
+
+  const Matrix22 squashed{3.f, 0.f, 0.f, 0.0003f};
+  ScalerContextDesc desc =
+      ScalerContextDesc::MakeTransformed(font, paint, 1.f, squashed);
+  auto context = roboto->CreateScalerContext(&desc);
+  ASSERT_NE(context, nullptr);
+
+  GlyphData glyph(glyph_a);
+  context->MakeGlyph(&glyph);
+  EXPECT_TRUE(std::isfinite(glyph.GetWidth()));
+  EXPECT_TRUE(std::isfinite(glyph.GetHeight()));
+  EXPECT_GT(glyph.GetWidth(), 1.f);
+  EXPECT_LT(glyph.GetWidth(), 200.f);
+  EXPECT_LT(glyph.GetHeight(), 1.f);
+
+  const StrokeDesc stroke_desc{true, paint.GetStrokeWidth(),
+                               paint.GetStrokeCap(), paint.GetStrokeJoin(),
+                               paint.GetStrokeMiter()};
+  context->GetImage(PackedGlyphID(glyph_a), &glyph, stroke_desc);
+  if (glyph.Image().need_free) {
+    std::free(glyph.Image().buffer);
+  }
+
+  GlyphData fill_glyph(glyph_a);
+  context->MakeGlyph(&fill_glyph);
+  const StrokeDesc fill_desc{false, 0.f, Paint::kDefault_Cap,
+                             Paint::kDefault_Join, Paint::kDefaultMiterLimit};
+  context->GetImage(PackedGlyphID(glyph_a), &fill_glyph, fill_desc);
+  if (fill_glyph.Image().need_free) {
+    std::free(fill_glyph.Image().buffer);
+  }
 }
 
 TEST_F(TypefaceTest, GetFontDescriptorBasic) {
