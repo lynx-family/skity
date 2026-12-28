@@ -1571,11 +1571,11 @@ TEST(SWCanvas, BGRABlendsSolidAndSampledSpansLikeRGBA) {
         // Each pair of source colors repeats through the scalar tail.
         EXPECT_EQ(full, rgba.GetPixel(x % 2, y));
         EXPECT_EQ(edge, rgba.GetPixel(x % 2, y + 1));
-        // The RGBA solid fill (y == 0) is accelerated and the BGRA one is
-        // not: its full-coverage row may round 1 per channel from the
-        // scalar brush. Everything sampled, and the AA edge row, is the
+        // The RGBA solid fill (y == 0) and sampled row (y == 2) are
+        // accelerated and the BGRA ones are not: a full-coverage row may
+        // round 1 per channel from the scalar brush. The AA edge row is the
         // brush's chain on both targets.
-        EXPECT_LE(ChannelDiff(bgra.GetPixel(x, y), full), y == 0 ? 1u : 0u);
+        EXPECT_LE(ChannelDiff(bgra.GetPixel(x, y), full), 1u);
         EXPECT_EQ(bgra.GetPixel(x, y + 1), edge);
         auto half = [](uint32_t from, uint32_t to) {
           return (127 * from + 128 * to + 127) / 255;
@@ -2541,6 +2541,65 @@ TEST(SWCanvas, FilterColoringTransparentPixelsKeepsDecalAndConicalOnTheBrush) {
     // inside, where the gradient covers the filter color.
     EXPECT_EQ(painted_transparent, bitmap.GetPixel(2, 2));
     EXPECT_NE(painted_transparent, bitmap.GetPixel(48, 36));
+  }
+}
+
+// An image takes the kernels in every blend mode: kSrc / kSrcOver through the
+// fused fetch-and-blend kernels, the other modes as fetched rows through the
+// engines. DstIn multiplies the gray ramp by the image's alpha, so with a
+// texture at one translucent alpha the engine's truncation against the
+// brush's rounding shows on a good part of the ramp, as it does for a solid
+// fill; before, any other mode than kSrc / kSrcOver sent the whole draw to
+// the scalar brush and the arms matched.
+TEST(SWCanvas, AcceleratorOptionReachesImagesInEveryMode) {
+  // Red at one translucent alpha.
+  skity::Bitmap flat(16, 16, skity::AlphaType::kPremul_AlphaType);
+  // Opaque red at every alpha from 0 to 255 in 17 steps across the columns.
+  skity::Bitmap stepped(16, 16, skity::AlphaType::kPremul_AlphaType);
+  for (uint32_t y = 0; y < 16; y++) {
+    for (uint32_t x = 0; x < 16; x++) {
+      flat.SetPixel(x, y, skity::ColorSetARGB(0x80, 0x80, 0, 0));
+      const auto alpha = static_cast<uint8_t>(x * 17);
+      stepped.SetPixel(x, y, skity::ColorSetARGB(alpha, alpha, 0, 0));
+    }
+  }
+  auto flat_image = skity::Image::MakeImage(flat.GetPixmap());
+  auto stepped_image = skity::Image::MakeImage(stepped.GetPixmap());
+
+  // The ramp is translucent: over an opaque one, SrcOut would leave nothing
+  // to compare on either arm.
+  auto draw = [&](skity::Canvas* c, const std::shared_ptr<skity::Image>& image,
+                  skity::BlendMode mode) {
+    skity::Paint paint;
+    for (int32_t x = 0; x < 96; x++) {
+      const auto gray = static_cast<uint8_t>(x * 255 / 95);
+      paint.SetColor(skity::ColorSetARGB(0x80, gray, gray, gray));
+      c->DrawRect(skity::Rect::MakeXYWH(x, 0.f, 1.f, 72.f), paint);
+    }
+    paint.SetShader(skity::Shader::MakeShader(image, skity::SamplingOptions{},
+                                              skity::TileMode::kClamp,
+                                              skity::TileMode::kClamp));
+    paint.SetBlendMode(mode);
+    c->DrawRect(skity::Rect::MakeWH(96.f, 72.f), paint);
+  };
+  const int64_t differing = CountAcceleratedDifference(
+      [&](skity::Canvas* c) { draw(c, flat_image, skity::BlendMode::kDstIn); });
+  EXPECT_GT(differing, static_cast<int64_t>(96) * 72 / 8);
+
+  // Every other mode stays within the engines' rounding of the scalar arm:
+  // one level for the truncating coefficient modes and the f32 advanced
+  // modes, two for SoftLight's approximate Sqrt. (kClear leaves nothing to
+  // compare; the accelerator tests cover it.)
+  for (int m = 0; m <= static_cast<int>(skity::BlendMode::kLastMode); m++) {
+    const skity::BlendMode mode = static_cast<skity::BlendMode>(m);
+    if (mode == skity::BlendMode::kSrc || mode == skity::BlendMode::kSrcOver ||
+        mode == skity::BlendMode::kDst || mode == skity::BlendMode::kClear) {
+      continue;
+    }
+    SCOPED_TRACE(testing::Message() << "mode " << m);
+    const ArmDifference arms = CompareAcceleratedArms(
+        [&](skity::Canvas* c) { draw(c, stepped_image, mode); });
+    EXPECT_LE(arms.max_diff, 2u);
   }
 }
 

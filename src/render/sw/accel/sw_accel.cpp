@@ -1465,19 +1465,20 @@ const uint32_t* AcquireGradientLUT(const GradientParams& params) {
 
 namespace {
 
-// Blends one chunk of a fetched gradient row (memory words 0xAABBGGRR) into
-// the destination with `mode`. A full-coverage chunk goes through the
-// variable-src engines, or the scalar blend for the cross-channel HSL modes.
-// A partially covered chunk follows the scalar brush: the row is blended at
-// full coverage, then the destination is interpolated toward that by the
-// coverage. kSrc and kSrcOver take that step in SIMD, bit-exact with the
-// brush (ApplyCoverRunKernel / VariableRunSrcOverCoverKernel); the other
-// modes run the brush formula per pixel, because their engines round a few
-// of them differently and an antialiased edge must not pick that up.
-void BlendGradientChunk(BlendMode mode, uint8_t* dst, const uint32_t* staged,
-                        int32_t n, uint32_t cover, VariableKernelFn variable,
-                        ApplyCoverFn apply_cover,
-                        VariableCoverKernelFn src_over_cover) {
+// Blends one chunk of a fetched gradient or image row (memory words
+// 0xAABBGGRR) into the destination with `mode`. A full-coverage chunk goes
+// through the variable-src engines, or the scalar blend for the
+// cross-channel HSL modes and kClear. A partially covered chunk follows the
+// scalar brush: the row is blended at full coverage, then the destination is
+// interpolated toward that by the coverage. kSrc and kSrcOver take that step
+// in SIMD, bit-exact with the brush (ApplyCoverRunKernel /
+// VariableRunSrcOverCoverKernel); the other modes run the brush formula per
+// pixel, because their engines round a few of them differently and an
+// antialiased edge must not pick that up.
+void BlendStagedChunk(BlendMode mode, uint8_t* dst, const uint32_t* staged,
+                      int32_t n, uint32_t cover, VariableKernelFn variable,
+                      ApplyCoverFn apply_cover,
+                      VariableCoverKernelFn src_over_cover) {
   uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
   const auto count = static_cast<size_t>(n);
   if (cover == 255) {
@@ -1618,9 +1619,9 @@ bool FillGradientSpans(const GradientParams& params, BlendMode mode,
         fetch_kernel(reinterpret_cast<uint8_t*>(staged), &params, x + off, y,
                      static_cast<size_t>(n), 255u);
       }
-      BlendGradientChunk(mode, dst + static_cast<size_t>(off) * 4, staged, n,
-                         static_cast<uint32_t>(cover), variable, apply_cover,
-                         src_over_cover);
+      BlendStagedChunk(mode, dst + static_cast<size_t>(off) * 4, staged, n,
+                       static_cast<uint32_t>(cover), variable, apply_cover,
+                       src_over_cover);
     }
   }
   return true;
@@ -1634,7 +1635,11 @@ bool SupportsGradientMode(BlendMode mode) {
 }
 
 bool SupportsImageMode(BlendMode mode) {
-  return mode == BlendMode::kSrc || mode == BlendMode::kSrcOver;
+  // Every mode is served: kSrc / kSrcOver through the fused fetch-and-blend
+  // kernels, the other coeff modes as fetched rows through the variable-src
+  // engines, the separable advanced modes in f32, and the cross-channel HSL
+  // modes as scalar loops.
+  return mode <= BlendMode::kLastMode;
 }
 
 bool FillImageSpans(const ImageParams& params, BlendMode mode,
@@ -1642,12 +1647,12 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
                     int32_t height, const Span* spans, size_t span_count) {
   // Same contract as FillSolidSpans: the caller checked the canvas'
   // accelerator setting.
-  if (!Available()) {
+  if (!Available() || !SupportsImageMode(mode)) {
     return false;
   }
-  ImageKernelFn kernel = SelectImageKernel(params, mode);
-  if (kernel == nullptr) {
-    return false;
+  // r = d: nothing to write.
+  if (mode == BlendMode::kDst) {
+    return true;
   }
   // The caller (PixmapBrush) validates its configuration before building the
   // params; re-check the invariants the kernel itself relies on (the u32
@@ -1667,6 +1672,40 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
       return false;
     }
   }
+  // kSrc / kSrcOver fetch and blend in one fused kernel, bit-exact with the
+  // scalar brush at any coverage. Every other mode fetches its rows at full
+  // coverage into a staging buffer with the kSrc kernel first - the sampled
+  // color with its premul and paint-alpha folds - and blends that row the
+  // way the gradient path does: through the variable-src engines at full
+  // coverage, with the brush's write-side coverage step at partial coverage.
+  // kClear blends to zero whatever the source, so its rows are not fetched
+  // and the buffer stays zeroed.
+  const bool fused = mode == BlendMode::kSrc || mode == BlendMode::kSrcOver;
+  const bool clear = mode == BlendMode::kClear;
+  ImageKernelFn kernel = nullptr;
+  ImageKernelFn fetch_kernel = nullptr;
+  if (fused) {
+    kernel = SelectImageKernel(params, mode);
+  } else if (!clear) {
+    fetch_kernel = SelectImageKernel(params, BlendMode::kSrc);
+  }
+  if ((fused && kernel == nullptr) ||
+      (!fused && !clear && fetch_kernel == nullptr)) {
+    return false;
+  }
+  const bool hsl = !fused && !clear && mode >= BlendMode::kHue;
+  VariableKernelFn variable = nullptr;
+  if (!fused && !clear && !hsl) {
+    variable = SelectVariableKernel(mode);
+    if (variable == nullptr) {
+      return false;
+    }
+  }
+  alignas(64) uint32_t staged[kStagedChunk];
+  if (clear) {
+    memset(staged, 0, sizeof(staged));
+  }
+
   for (size_t i = 0; i < span_count; i++) {
     int32_t x = spans[i].x;
     int32_t y = spans[i].y;
@@ -1685,16 +1724,30 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
       continue;
     }
     // The raw span cover, exactly what the scalar chain hands BlendPixelH
-    // (the global-alpha fold happens inside the kernel, before the blend,
+    // (the global-alpha fold happens inside the fetch, before the blend,
     // like PMColorMul in SWSpanBrush::BrushH). Zero coverage blends to a
     // no-op in BlendPixelH, so those spans are skipped here too.
-    const uint32_t cover = static_cast<uint32_t>(spans[i].cover) & 0xffu;
+    const int32_t cover = static_cast<int32_t>(spans[i].cover) & 0xff;
     if (cover == 0) {
       continue;
     }
-    kernel(dst_base + static_cast<size_t>(y) * row_bytes +
-               static_cast<size_t>(x) * 4,
-           &params, x, y, static_cast<size_t>(len), cover);
+    uint8_t* dst = dst_base + static_cast<size_t>(y) * row_bytes +
+                   static_cast<size_t>(x) * 4;
+    if (fused) {
+      kernel(dst, &params, x, y, static_cast<size_t>(len),
+             static_cast<uint32_t>(cover));
+      continue;
+    }
+    for (int32_t off = 0; off < len; off += kStagedChunk) {
+      const int32_t n = std::min(kStagedChunk, len - off);
+      if (fetch_kernel != nullptr) {
+        fetch_kernel(reinterpret_cast<uint8_t*>(staged), &params, x + off, y,
+                     static_cast<size_t>(n), 255u);
+      }
+      BlendStagedChunk(mode, dst + static_cast<size_t>(off) * 4, staged, n,
+                       static_cast<uint32_t>(cover), variable, nullptr,
+                       nullptr);
+    }
   }
   return true;
 }

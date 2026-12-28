@@ -844,10 +844,10 @@ PixmapBrush::PixmapBrush(PixmapBrushArgs args)
                       args.y_tile_mode, args.target_space) {
 #ifdef SKITY_SW_ACCEL
   // Accelerated configurations: kRGBA textures without a color transform,
-  // nearest/linear filtering, kSrc/kSrcOver, a finite transform and a
+  // nearest/linear filtering, any blend mode, a finite transform and a
   // texture whose byte offsets fit the kernel's u32 math. Cubic sampling,
-  // color filters, other blend modes, exotic texture formats and
-  // degenerate textures keep the scalar sampler path.
+  // color filters, exotic texture formats and degenerate textures keep the
+  // scalar sampler path.
   const bool offsets_fit =
       texture_->RowBytes() >= static_cast<size_t>(texture_->Width()) * 4 &&
       texture_->RowBytes() * texture_->Height() <= 0xffffffffull;
