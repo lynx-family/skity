@@ -10,6 +10,7 @@
 #include <webp/mux_types.h>
 
 #include <memory>
+#include <mutex>
 #include <skity/codec/codec.hpp>
 #include <skity/io/data.hpp>
 
@@ -84,6 +85,14 @@ class WebpDecoder : public MultiFrameDecoder {
  private:
   WebPDemuxerPTR demuxer_;
   std::shared_ptr<Data> data_;
+
+  // Decode() and DecodeMultiFrame() may use the same decoder. Keep the
+  // anim-decoder and its borrowed canvas locked through the output copy.
+  std::mutex animation_mutex_;
+  std::unique_ptr<WebPAnimDecoder, decltype(&WebPAnimDecoderDelete)>
+      anim_decoder_{nullptr, WebPAnimDecoderDelete};
+  int32_t decoded_frame_index_ = -1;
+  uint8_t* decoded_frame_ = nullptr;
 
   int32_t frame_width_;
   int32_t frame_height_;

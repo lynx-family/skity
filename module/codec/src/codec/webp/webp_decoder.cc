@@ -32,10 +32,13 @@ WebPAnimDecoderPTR CreateAnimDecoder(const Data* data) {
   return {WebPAnimDecoderNew(&webp_data, &options), WebPAnimDecoderDelete};
 }
 
-std::shared_ptr<Pixmap> PrepareOutputPixmap(std::shared_ptr<Pixmap> pixmap,
-                                            int32_t width, int32_t height) {
+std::shared_ptr<Pixmap> CopyDecodedFrame(const uint8_t* frame,
+                                         std::shared_ptr<Pixmap> pixmap,
+                                         int32_t width, int32_t height) {
+  const auto row_bytes = static_cast<size_t>(width) * 4;
   if (!pixmap || pixmap->Width() != width || pixmap->Height() != height ||
-      pixmap->GetColorType() != ColorType::kRGBA) {
+      pixmap->GetColorType() != ColorType::kRGBA ||
+      pixmap->RowBytes() < row_bytes) {
     pixmap = core_bridge::MakePixmapAlloc(
         static_cast<uint32_t>(width), static_cast<uint32_t>(height),
         AlphaType::kUnpremul_AlphaType, ColorType::kRGBA);
@@ -44,6 +47,19 @@ std::shared_ptr<Pixmap> PrepareOutputPixmap(std::shared_ptr<Pixmap> pixmap,
         pixmap.get(), AlphaType::kUnpremul_AlphaType, ColorType::kRGBA);
   }
 
+  if (!pixmap || !pixmap->Addr()) {
+    return nullptr;
+  }
+
+  if (pixmap->RowBytes() == row_bytes) {
+    std::memcpy(core_bridge::PixmapWritableAddr8(pixmap.get(), 0, 0), frame,
+                row_bytes * height);
+  } else {
+    for (int32_t y = 0; y < height; ++y) {
+      std::memcpy(core_bridge::PixmapWritableAddr8(pixmap.get(), 0, y),
+                  frame + static_cast<size_t>(y) * row_bytes, row_bytes);
+    }
+  }
   return pixmap;
 }
 
@@ -106,29 +122,46 @@ std::shared_ptr<Pixmap> WebpDecoder::DecodeFrame(
     return nullptr;
   }
 
-  auto anim_decoder = CreateAnimDecoder(data_.get());
-  if (!anim_decoder) {
-    return nullptr;
-  }
-
-  // WebP animation frame dependencies can skip over adjacent frames once
-  // blend/dispose rules are considered. Replaying through libwebp's animator
-  // keeps the reconstructed canvas correct for the target frame.
-  uint8_t* decoded_frame = nullptr;
   int timestamp = 0;
-  for (int32_t i = 0; i <= index; ++i) {
-    if (!WebPAnimDecoderGetNext(anim_decoder.get(), &decoded_frame,
-                                &timestamp)) {
+  if (frame_count_ == 1) {
+    auto decoder = CreateAnimDecoder(data_.get());
+    uint8_t* decoded_frame = nullptr;
+    if (!decoder ||
+        !WebPAnimDecoderGetNext(decoder.get(), &decoded_frame, &timestamp)) {
       return nullptr;
     }
+    return CopyDecodedFrame(decoded_frame, std::move(prev_pixmap), frame_width_,
+                            frame_height_);
   }
 
-  auto pixmap =
-      PrepareOutputPixmap(std::move(prev_pixmap), frame_width_, frame_height_);
-  std::memcpy(core_bridge::PixmapWritableAddr8(pixmap.get(), 0, 0),
-              decoded_frame, pixmap->RowBytes() * pixmap->Height());
+  std::lock_guard<std::mutex> lock(animation_mutex_);
+  if (!anim_decoder_) {
+    anim_decoder_ = CreateAnimDecoder(data_.get());
+    if (!anim_decoder_) {
+      return nullptr;
+    }
+  } else if (index < decoded_frame_index_) {
+    // A backward seek or a new animation loop starts at the first frame.
+    WebPAnimDecoderReset(anim_decoder_.get());
+    decoded_frame_index_ = -1;
+    decoded_frame_ = nullptr;
+  }
 
-  return pixmap;
+  // Let libwebp apply blending and disposal for every intervening frame.
+  // A request for the current frame can copy the canvas without decoding.
+  while (decoded_frame_index_ < index) {
+    if (!WebPAnimDecoderGetNext(anim_decoder_.get(), &decoded_frame_,
+                                &timestamp)) {
+      anim_decoder_.reset();
+      decoded_frame_index_ = -1;
+      decoded_frame_ = nullptr;
+      return nullptr;
+    }
+    ++decoded_frame_index_;
+  }
+
+  return CopyDecodedFrame(decoded_frame_, std::move(prev_pixmap), frame_width_,
+                          frame_height_);
 }
 
 std::shared_ptr<Pixmap> WebpDecoder::DecodeFirstFrameScaled(
