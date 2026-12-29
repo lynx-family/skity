@@ -33,6 +33,10 @@ struct SWEdge {
 
   static const int kDefaultAccuracy = 2;
 
+  // Coordinates convert through FDot6 x4 and a 10-bit shift before the
+  // accuracy shift, so they have to stay within this range.
+  static constexpr float kMaxCoord = 8191.f;
+
   static inline SWFixed SnapY(SWFixed y) {
     const int accuracy = kDefaultAccuracy;
     // Keep 2 bits as decimal after rounding, so precision is 1/4.

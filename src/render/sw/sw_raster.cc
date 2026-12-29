@@ -618,12 +618,15 @@ void SWRaster::RastePath(Path const& path, Matrix const& transform,
   // beyond 4095px from the origin wraps. Clip the edges to that range, grown
   // to hold the scan bounds for a surface larger than it; the scan clamps
   // them to the clip anyway. Paths inside the range are built as they are.
+  // The range never grows past what a coordinate can hold: a path reaching
+  // beyond it is clipped there.
   constexpr float kMaxEdgeCoord = 4095.f;
-  Rect edge_clip =
-      Rect::MakeLTRB(std::min(-kMaxEdgeCoord, scan_bounds.Left()),
-                     std::min(-kMaxEdgeCoord, scan_bounds.Top()),
-                     std::max(kMaxEdgeCoord, scan_bounds.Right()),
-                     std::max(kMaxEdgeCoord, scan_bounds.Bottom()));
+  constexpr float kMaxFixedCoord = SWEdge::kMaxCoord;
+  Rect edge_clip = Rect::MakeLTRB(
+      std::max(-kMaxFixedCoord, std::min(-kMaxEdgeCoord, scan_bounds.Left())),
+      std::max(-kMaxFixedCoord, std::min(-kMaxEdgeCoord, scan_bounds.Top())),
+      std::min(kMaxFixedCoord, std::max(kMaxEdgeCoord, scan_bounds.Right())),
+      std::min(kMaxFixedCoord, std::max(kMaxEdgeCoord, scan_bounds.Bottom())));
   int count = builder.BuildEdges(transformed_path, edge_clip, scan_bounds);
   auto& edges = builder.GetEdges();
   if (count == 0) {
@@ -646,12 +649,20 @@ void SWRaster::RastePath(Path const& path, Matrix const& transform,
   // order of edges needs to be rearranged, and the logic of updating quad
   // also needs to be modified.
   // The path bounds can lie far outside the fixed point range though. No
-  // edge starts above the edge clip, so keep the start inside it.
+  // edge starts above the edge clip, so keep the start inside it; the stop
+  // and the x bounds stay inside it too, so that their conversion to fixed
+  // point cannot overflow. The x bounds go through int: a negative bound
+  // converted to unsigned is undefined.
   start_y = static_cast<int>(
       std::clamp(bounds_.Top(), edge_clip.Top(), edge_clip.Bottom()));
-  stop_y = scan_bounds.Bottom();
-  left_bound = static_cast<uint32_t>(scan_bounds.Left()) << 16;
-  right_bound = static_cast<uint32_t>(scan_bounds.Right()) << 16;
+  stop_y = static_cast<int>(
+      std::clamp(scan_bounds.Bottom(), edge_clip.Top(), edge_clip.Bottom()));
+  left_bound = static_cast<int>(std::clamp(scan_bounds.Left(), edge_clip.Left(),
+                                           edge_clip.Right())) *
+               SW_Fixed1;
+  right_bound = static_cast<int>(std::clamp(
+                    scan_bounds.Right(), edge_clip.Left(), edge_clip.Right())) *
+                SW_Fixed1;
 
   WalkEdges(&head, &tail, path.GetFillType(), &coverage_buffer, start_y, stop_y,
             left_bound, right_bound);

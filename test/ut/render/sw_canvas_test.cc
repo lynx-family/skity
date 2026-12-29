@@ -27,6 +27,7 @@
 #include "src/graphic/color_priv.hpp"
 #include "src/graphic/path_priv.hpp"
 #include "src/render/sw/sw_edge.hpp"
+#include "src/render/sw/sw_raster.hpp"
 #include "src/render/sw/sw_render_target.hpp"
 #include "test/ut/text/emoji_test_glyph.hpp"
 
@@ -1272,6 +1273,74 @@ TEST(SWCanvas, PathEdgesOfAHugeQuadStayOnTheCurve) {
   EXPECT_NEAR(max_x, kRange, 1.f);
   EXPECT_NEAR(y_at_zero, 0.f, 0.25f);
   EXPECT_GT(folds, 0);
+}
+
+// A path reaching beyond the fixed point range draws up to the range's edge
+// and nothing outside it: its scan bounds convert without overflow, and the
+// scan never runs past the edges. Rasterized without clip bounds, as the A8
+// drawable does.
+TEST(SWCanvas, RasterOfPathsBeyondTheFixedRangeStaysInsideIt) {
+  const auto raster_rows = [](const skity::Rect& rect) {
+    skity::Path path;
+    path.AddRect(rect);
+    skity::SWRaster raster;
+    raster.RastePath(path, skity::Matrix{});
+    return raster.CurrentSpans();
+  };
+  constexpr int32_t kMax = static_cast<int32_t>(skity::SWEdge::kMaxCoord);
+
+  // Reaching below the range: the rows from its top to the range's edge,
+  // each covering the rectangle's width.
+  for (const skity::Rect& rect :
+       {skity::Rect::MakeLTRB(10.f, 4000.f, 110.f, 40000.f),
+        skity::Rect::MakeLTRB(10.f, 4000.f, 110.f, 1e6f)}) {
+    auto spans = raster_rows(rect);
+    ASSERT_EQ(spans.size(), 4191u);
+    EXPECT_EQ(spans.front().y, 4000);
+    EXPECT_EQ(spans.back().y, kMax - 1);
+    for (const skity::Span& span : spans) {
+      ASSERT_EQ(span.x, 10);
+      ASSERT_EQ(span.len, 100);
+      ASSERT_EQ(span.cover, 255u);
+    }
+  }
+  // Reaching above it.
+  {
+    auto spans =
+        raster_rows(skity::Rect::MakeLTRB(10.f, -50000.f, 110.f, -4000.f));
+    ASSERT_EQ(spans.size(), 4191u);
+    EXPECT_EQ(spans.front().y, -kMax);
+    EXPECT_EQ(spans.back().y, -4001);
+  }
+  // Straddling it on both sides.
+  {
+    auto spans =
+        raster_rows(skity::Rect::MakeLTRB(10.f, -50000.f, 110.f, 50000.f));
+    ASSERT_EQ(spans.size(), 2 * kMax);
+    EXPECT_EQ(spans.front().y, -kMax);
+    EXPECT_EQ(spans.back().y, kMax - 1);
+  }
+  // Entirely beyond it: nothing.
+  EXPECT_TRUE(raster_rows(skity::Rect::MakeLTRB(10.f, 40010.f, 110.f, 40060.f))
+                  .empty());
+  EXPECT_TRUE(
+      raster_rows(skity::Rect::MakeLTRB(40000.f, 10.f, 50000.f, 60.f)).empty());
+  // Left of the origin: the negative x bounds convert to fixed point too.
+  {
+    auto spans = raster_rows(skity::Rect::MakeLTRB(-100.f, 10.f, 100.f, 60.f));
+    ASSERT_EQ(spans.size(), 50u);
+    EXPECT_EQ(spans.front().x, -100);
+    EXPECT_EQ(spans.front().len, 200);
+  }
+  // Wider than it: the sides beyond the range fold onto its edges.
+  {
+    auto spans =
+        raster_rows(skity::Rect::MakeLTRB(-50000.f, 10.f, 50000.f, 60.f));
+    ASSERT_EQ(spans.size(), 50u);
+    EXPECT_EQ(spans.front().x, -kMax);
+    EXPECT_EQ(spans.front().len, 2 * kMax);
+    EXPECT_EQ(spans.back().y, 59);
+  }
 }
 
 TEST(PathEdgeIter, PlanarReadsPreserveClosingEdgesAndContourBoundaries) {
