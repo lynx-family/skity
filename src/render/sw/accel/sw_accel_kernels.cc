@@ -1991,6 +1991,22 @@ void ImageRunLinearSrcOverKernel(uint8_t* HWY_RESTRICT dst,
 // Glyph mask blend kernels
 // ---------------------------------------------------------------------------
 
+// Expands `group` mask bytes into the lanes of one u8 vector, four per pixel,
+// through a stack buffer. Width-independent on purpose: a TableLookupBytes
+// broadcast depends on the table lookup staying inside 128-bit lanes, which
+// only holds for the x86 shuffles (vpermb on AVX-512 crosses the whole
+// vector). `mask_bytes` takes HWY_MAX_BYTES bytes.
+static inline void ExpandMaskBytes(const uint8_t* mask_row, size_t px,
+                                   size_t group, uint8_t* mask_bytes) {
+  for (size_t j = 0; j < group; j++) {
+    const uint8_t m = mask_row[px + j];
+    mask_bytes[j * 4 + 0] = m;
+    mask_bytes[j * 4 + 1] = m;
+    mask_bytes[j * 4 + 2] = m;
+    mask_bytes[j * 4 + 3] = m;
+  }
+}
+
 // Blends one row of A8 glyph coverage with a constant premul color, with the
 // scalar path pipeline's destination-coverage semantics: every pixel gets
 //   r = ApplyCoverage(PorterDuffBlend(src, dst, mode), dst, mask)
@@ -2003,12 +2019,6 @@ void ImageRunLinearSrcOverKernel(uint8_t* HWY_RESTRICT dst,
 // at most 65152, so u16 lanes evaluate it exactly through the wraparound of
 // (s - d), and (n + 1 + ((n + 1) >> 8)) >> 8 divides it by 255 exactly (no
 // intermediate exceeds 65407).
-//
-// The mask is one byte per pixel while a dst pixel is four, so the per-pixel
-// coverage is expanded into a stack buffer four bytes at a time before the
-// lane math. Width-independent on purpose: a TableLookupBytes broadcast
-// depends on the table lookup staying inside 128-bit lanes, which only holds
-// for the x86 shuffles (vpermb on AVX-512 crosses the whole vector).
 template <bool kBlendSrcOver>
 static void MaskRunKernelT(uint8_t* HWY_RESTRICT dst_row,
                            const uint8_t* HWY_RESTRICT mask_row, size_t count,
@@ -2038,13 +2048,7 @@ static void MaskRunKernelT(uint8_t* HWY_RESTRICT dst_row,
   size_t px = 0;
   for (; px + group <= count; px += group) {
     alignas(64) uint8_t mask_buf[64];
-    for (size_t j = 0; j < group; j++) {
-      const uint8_t m = mask_row[px + j];
-      mask_buf[j * 4 + 0] = m;
-      mask_buf[j * 4 + 1] = m;
-      mask_buf[j * 4 + 2] = m;
-      mask_buf[j * 4 + 3] = m;
-    }
+    ExpandMaskBytes(mask_row, px, group, mask_buf);
     const auto mask8 = hn::LoadU(d8, mask_buf);
     const auto mask_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, mask8));
     const auto mask_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, mask8));
@@ -2097,6 +2101,53 @@ void MaskRunSrcOverKernel(uint8_t* HWY_RESTRICT dst_row,
                           const uint8_t* HWY_RESTRICT mask_row, size_t count,
                           uint32_t src_pm) {
   MaskRunKernelT<true>(dst_row, mask_row, count, src_pm);
+}
+
+// Write-side interpolation with a per-pixel A8 mask over memory words:
+// dst[i] = ApplyCoverage(blended[i], dst[i], mask[i]), bit-exact with the
+// scalar brush. It gives every mask blend its coverage step in SIMD: the
+// caller blends a staged copy of the row through the mode's full-coverage
+// kernel and hands the result over as `blended`, the brush's own chain for a
+// solid fill. The mask expands four bytes at a time like MaskRunKernelT.
+void ApplyMaskRunKernel(uint8_t* HWY_RESTRICT dst_row,
+                        const uint8_t* HWY_RESTRICT blended_row,
+                        const uint8_t* HWY_RESTRICT mask_row, size_t count) {
+  const hn::ScalableTag<uint8_t> d8;
+  const hn::Half<decltype(d8)> d8h;
+  const hn::Rebind<uint16_t, decltype(d8h)> d16;
+  const size_t group = hn::Lanes(d8) / 4;
+
+  size_t px = 0;
+  for (; px + group <= count; px += group) {
+    alignas(64) uint8_t mask_buf[64];
+    ExpandMaskBytes(mask_row, px, group, mask_buf);
+    const auto mask8 = hn::LoadU(d8, mask_buf);
+    const auto mask_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, mask8));
+    const auto mask_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, mask8));
+    const auto b8 = hn::LoadU(d8, blended_row + px * 4);
+    const auto d8v = hn::LoadU(d8, dst_row + px * 4);
+    const auto b_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, b8));
+    const auto b_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, b8));
+    const auto d_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, d8v));
+    const auto d_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v));
+    const auto r_lo = JointLerp(b_lo, d_lo, mask_lo);
+    const auto r_hi = JointLerp(b_hi, d_hi, mask_hi);
+    hn::StoreU(
+        hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo)),
+        d8, dst_row + px * 4);
+  }
+  uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst_row);
+  const uint32_t* blended32 = reinterpret_cast<const uint32_t*>(blended_row);
+  for (; px < count; px++) {
+    const uint8_t coverage = mask_row[px];
+    if (coverage == 0) {
+      continue;
+    }
+    // Memory words are 0xAABBGGRR; interpolate in the PMColor convention.
+    const uint32_t dst_pm = PMColorSwapRB(dst32[px]);
+    dst32[px] = PMColorSwapRB(
+        ApplyCoverage(PMColorSwapRB(blended32[px]), dst_pm, coverage));
+  }
 }
 
 }  // namespace HWY_NAMESPACE
