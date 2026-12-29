@@ -62,6 +62,17 @@ class SKITY_API Image {
       GetPromiseTexture get_promise_texture, ReleaseCallback release_callback,
       PromiseTextureContext promise_texture_context);
 
+  /**
+   * Creates a lazily resolved texture image. get_promise_texture is invoked
+   * with promise_texture_context whenever the texture is needed and not yet
+   * resolved, so a failed attempt is retried on the next request.
+   *
+   * release_callback is invoked with promise_texture_context exactly once:
+   * by the resolved GPU texture when that texture is destroyed, or by the
+   * image itself when it is destroyed with the promise still unresolved. A
+   * GPU texture carries a single release callback, so it must not resolve
+   * the promises of several images.
+   */
   static std::shared_ptr<PromiseTextureImage> MakePromiseTextureImage2(
       TextureFormat format, size_t width, size_t height, AlphaType alpha_type,
       GetPromiseTexture2 get_promise_texture, ReleaseCallback release_callback,
@@ -182,7 +193,16 @@ class SKITY_API DeferredTextureImage : public Image {
 
 class SKITY_API PromiseTextureImage : public Image {
  public:
-  ~PromiseTextureImage() override = default;
+  /**
+   * Releases the promise context when the image is destroyed before its
+   * promise resolved. A resolved promise has handed the release callback to
+   * its GPU texture, which invokes it when the texture is destroyed instead.
+   */
+  ~PromiseTextureImage() override;
+
+  // Copies would resolve the same promise context twice and release it twice.
+  PromiseTextureImage(const PromiseTextureImage&) = delete;
+  PromiseTextureImage& operator=(const PromiseTextureImage&) = delete;
 
   bool IsTextureBackend() const override { return true; }
 

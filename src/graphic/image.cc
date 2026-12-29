@@ -271,6 +271,16 @@ std::shared_ptr<PromiseTextureImage> Image::MakePromiseTextureImage2(
       promise_texture_context));
 }
 
+PromiseTextureImage::~PromiseTextureImage() {
+  // A resolved promise handed the release callback to its GPU texture, which
+  // invokes it when the texture is destroyed. An image that dies unresolved
+  // was never drawn, or every attempt failed, and is the only remaining owner
+  // of the promise context, so it releases the context itself.
+  if (!texture_ && release_callback_) {
+    release_callback_(promise_texture_context_);
+  }
+}
+
 std::shared_ptr<Texture> PromiseTextureImage::GetTextureByContext(
     GPUContext* context) {
   if (get_promise_texture2_ == nullptr) {
