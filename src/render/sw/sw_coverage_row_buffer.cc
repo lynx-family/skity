@@ -23,6 +23,20 @@ void CoverageRowBuffer::AddDirectRun(int x, int y, int len, uint8_t alpha) {
   if (y != curr_y_) {
     SwitchRow(y);
   }
+  // Blending the same pixel twice darkens the output (SrcOver is not
+  // idempotent), so any overlap must be summed into the dense accumulator
+  // before emission. Two sources exist: a direct run overlapping the dense
+  // dirty extent, and two direct runs overlapping each other (the walker can
+  // emit several full-alpha trapezoid pieces into one device row that share
+  // an edge pixel). The extent prechecks keep the common non-overlapping
+  // path - including the per-pixel AAA emission loop, which walks strictly
+  // left to right - at O(1). The dense extent comes first: a run that
+  // reaches into it sums there even when it would also merge with the
+  // previous run.
+  if (max_x_ > min_x_ && x < left_ + max_x_ && x + len > left_ + min_x_) {
+    AddRun(x, y, len, alpha);
+    return;
+  }
   // Runs of one row are emitted in ascending x; merge with the previous run
   // when it is directly adjacent and has equal coverage.
   if (!direct_runs_.empty()) {
@@ -32,18 +46,6 @@ void CoverageRowBuffer::AddDirectRun(int x, int y, int len, uint8_t alpha) {
       direct_hi_ = std::max(direct_hi_, x + len);
       return;
     }
-  }
-  // Blending the same pixel twice darkens the output (SrcOver is not
-  // idempotent), so any overlap must be summed into the dense accumulator
-  // before emission. Two sources exist: a direct run overlapping the dense
-  // dirty extent, and two direct runs overlapping each other (the walker can
-  // emit several full-alpha trapezoid pieces into one device row that share
-  // an edge pixel). The extent prechecks keep the common non-overlapping
-  // path - including the per-pixel AAA emission loop, which walks strictly
-  // left to right - at O(1).
-  if (max_x_ > min_x_ && x < left_ + max_x_ && x + len > left_ + min_x_) {
-    AddRun(x, y, len, alpha);
-    return;
   }
   if (!direct_runs_.empty() && x < direct_hi_ && x + len > direct_lo_) {
     FoldDirectRunsIntoDense();
