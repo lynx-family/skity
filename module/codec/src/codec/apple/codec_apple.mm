@@ -124,9 +124,9 @@ std::shared_ptr<Pixmap> CGImageToPixmap(CGImageRef cg_image) {
     return {};
   }
 
-  CGContextTranslateCTM(ctx, 0, height);
-  CGContextScaleCTM(ctx, 1.0, -1.0);
-
+  // The default bitmap CTM already puts the top scanline first in memory.
+  // Replace the destination even where the source is transparent.
+  CGContextSetBlendMode(ctx, kCGBlendModeCopy);
   CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), cg_image);
 
   CGContextRelease(ctx);
