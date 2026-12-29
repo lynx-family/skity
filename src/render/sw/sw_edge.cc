@@ -417,20 +417,40 @@ void SWEdgeBuilder::AddLine(const Point pts[2], const Rect& clip,
   }
 }
 
+SWEdge* SWEdgeBuilder::AllocLine() {
+  const size_t block = line_count_ / kEdgesPerBlock;
+  if (block == line_blocks_.size()) {
+    line_blocks_.push_back(std::make_unique<SWEdge[]>(kEdgesPerBlock));
+  }
+  return &line_blocks_[block][line_count_++ % kEdgesPerBlock];
+}
+
+SWQuadEdge* SWEdgeBuilder::AllocQuad() {
+  const size_t block = quad_count_ / kEdgesPerBlock;
+  if (block == quad_blocks_.size()) {
+    quad_blocks_.push_back(std::make_unique<SWQuadEdge[]>(kEdgesPerBlock));
+  }
+  return &quad_blocks_[block][quad_count_++ % kEdgesPerBlock];
+}
+
 void SWEdgeBuilder::PushLine(const Point& p0, const Point& p1,
                              const Rect& scan_bounds) {
-  auto edge = std::make_unique<SWEdge>();
-  if (edge->SetLine(p0, p1) &&
-      !edge->CanBeIgnored(scan_bounds, edge->upper_y, edge->lower_y)) {
-    edges_.push_back(std::move(edge));
+  SWEdge edge{};
+  if (edge.SetLine(p0, p1) &&
+      !edge.CanBeIgnored(scan_bounds, edge.upper_y, edge.lower_y)) {
+    SWEdge* slot = AllocLine();
+    *slot = edge;
+    edges_.push_back(slot);
   }
 }
 
 void SWEdgeBuilder::AddQuad(const Point pts[3], const Rect& scan_bounds) {
-  auto edge = std::make_unique<SWQuadEdge>();
-  if (edge->SetQuad(pts) &&
-      !edge->CanBeIgnored(scan_bounds, edge->q_first_y, edge->q_last_y)) {
-    edges_.push_back(std::move(edge));
+  SWQuadEdge edge{};
+  if (edge.SetQuad(pts) &&
+      !edge.CanBeIgnored(scan_bounds, edge.q_first_y, edge.q_last_y)) {
+    SWQuadEdge* slot = AllocQuad();
+    *slot = edge;
+    edges_.push_back(slot);
   }
 }
 

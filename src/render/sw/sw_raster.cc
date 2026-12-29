@@ -536,38 +536,36 @@ void WalkEdges(SWEdge* prev_head, SWEdge* next_tail,
   }
 }
 
-static void SortEdges(std::vector<std::unique_ptr<SWEdge>>& edges) {
-  std::sort(
-      edges.begin(), edges.end(),
-      [](const std::unique_ptr<SWEdge>& a, const std::unique_ptr<SWEdge>& b) {
-        int valuea = a.get()->upper_y;
-        int valueb = b.get()->upper_y;
+static void SortEdges(std::vector<SWEdge*>& edges) {
+  std::sort(edges.begin(), edges.end(), [](const SWEdge* a, const SWEdge* b) {
+    int valuea = a->upper_y;
+    int valueb = b->upper_y;
 
-        if (valuea == valueb) {
-          valuea = a.get()->x;
-          valueb = b.get()->x;
-        }
+    if (valuea == valueb) {
+      valuea = a->x;
+      valueb = b->x;
+    }
 
-        if (valuea == valueb) {
-          valuea = a.get()->dx;
-          valueb = b.get()->dx;
-        }
+    if (valuea == valueb) {
+      valuea = a->dx;
+      valueb = b->dx;
+    }
 
-        return valuea < valueb;
-      });
+    return valuea < valueb;
+  });
   size_t count = edges.size();
 
   for (size_t i = 1; i < count; i++) {
-    edges[i - 1]->next = edges[i].get();
-    edges[i]->prev = edges[i - 1].get();
+    edges[i - 1]->next = edges[i];
+    edges[i]->prev = edges[i - 1];
   }
 }
 
-static void ProcessEdges(std::vector<std::unique_ptr<SWEdge>>& edges,
-                         SWEdge& head, SWEdge& tail) {
+static void ProcessEdges(std::vector<SWEdge*>& edges, SWEdge& head,
+                         SWEdge& tail) {
   SortEdges(edges);
-  SWEdge* first = edges[0].get();
-  SWEdge* last = edges.back().get();
+  SWEdge* first = edges[0];
+  SWEdge* last = edges.back();
 
   head.prev = nullptr;
   head.next = first;

@@ -88,7 +88,9 @@ class SWEdgeBuilder {
   // of it are folded onto its side boundaries, so every scanline keeps the
   // same winding. Edges inside it are built exactly as they were.
   int BuildEdges(const Path& path, const Rect& clip, const Rect& scan_bounds);
-  std::vector<std::unique_ptr<SWEdge>>& GetEdges() { return edges_; }
+  // The built edges. They live in the builder's storage and stay valid as
+  // long as it does.
+  std::vector<SWEdge*>& GetEdges() { return edges_; }
 
  private:
   void AddLine(const Point pts[2], const Rect& clip, const Rect& scan_bounds);
@@ -97,7 +99,17 @@ class SWEdgeBuilder {
   void AddQuadInClip(const Point pts[3], const Rect& clip,
                      const Rect& scan_bounds, int depth);
 
-  std::vector<std::unique_ptr<SWEdge>> edges_;
+  // Line and quad edges are allocated in blocks of this many, so a path
+  // pays one allocation per block instead of one per edge.
+  static constexpr size_t kEdgesPerBlock = 64;
+  SWEdge* AllocLine();
+  SWQuadEdge* AllocQuad();
+
+  std::vector<std::unique_ptr<SWEdge[]>> line_blocks_;
+  size_t line_count_ = 0;
+  std::vector<std::unique_ptr<SWQuadEdge[]>> quad_blocks_;
+  size_t quad_count_ = 0;
+  std::vector<SWEdge*> edges_;
 };
 
 }  // namespace skity
