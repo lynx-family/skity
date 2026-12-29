@@ -424,6 +424,8 @@ if(${SKITY_HW_RENDERER})
     ${CMAKE_CURRENT_LIST_DIR}/render/hw/draw/fragment/wgsl_stencil_fragment.hpp
     ${CMAKE_CURRENT_LIST_DIR}/render/hw/draw/fragment/wgsl_texture_fragment.cc
     ${CMAKE_CURRENT_LIST_DIR}/render/hw/draw/fragment/wgsl_texture_fragment.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/render/hw/draw/geometry/wgsl_blurred_rrect_geometry.cc
+    ${CMAKE_CURRENT_LIST_DIR}/render/hw/draw/geometry/wgsl_blurred_rrect_geometry.hpp
     ${CMAKE_CURRENT_LIST_DIR}/render/hw/draw/geometry/wgsl_clip_geometry.cc
     ${CMAKE_CURRENT_LIST_DIR}/render/hw/draw/geometry/wgsl_clip_geometry.hpp
     ${CMAKE_CURRENT_LIST_DIR}/render/hw/draw/geometry/wgsl_coverage_aa_tile_geometry.cc
@@ -444,6 +446,8 @@ if(${SKITY_HW_RENDERER})
     ${CMAKE_CURRENT_LIST_DIR}/render/hw/draw/geometry/wgsl_text_geometry.hpp
     ${CMAKE_CURRENT_LIST_DIR}/render/hw/draw/hw_draw_step.cc
     ${CMAKE_CURRENT_LIST_DIR}/render/hw/draw/hw_draw_step.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/render/hw/draw/hw_dynamic_blurred_rrect_draw.cc
+    ${CMAKE_CURRENT_LIST_DIR}/render/hw/draw/hw_dynamic_blurred_rrect_draw.hpp
     ${CMAKE_CURRENT_LIST_DIR}/render/hw/draw/hw_dynamic_coverage_path_draw.cc
     ${CMAKE_CURRENT_LIST_DIR}/render/hw/draw/hw_dynamic_coverage_path_draw.hpp
     ${CMAKE_CURRENT_LIST_DIR}/render/hw/draw/hw_dynamic_draw.cc

@@ -32,6 +32,8 @@ std::string HWGeometryKeyTypeToName(HWGeometryKeyType::Value value) {
       return "CoverageAA";
     case HWGeometryKeyType::kRect:
       return "Rect";
+    case HWGeometryKeyType::kBlurredRRect:
+      return "BlurredRRect";
     default:
       return "UnknownGeometry";
   }
@@ -45,6 +47,8 @@ std::string HWGeometryFSKeyTypeToName(HWGeometryFSKeyType::Value value) {
       return "RRect";
     case HWGeometryFSKeyType::kCoverageAA:
       return "CoverageAA";
+    case HWGeometryFSKeyType::kBlurredRRect:
+      return "BlurredRRect";
     case HWGeometryFSKeyType::kCoverageAAConflationCorrection:
       return "CoverageAAConflationCorrection";
     case HWGeometryFSKeyType::kTextA8:

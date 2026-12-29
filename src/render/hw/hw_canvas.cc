@@ -23,6 +23,7 @@
 #include "src/render/auto_canvas.hpp"
 #include "src/render/canvas_state.hpp"
 #include "src/render/hw/coverage/coverage_aa_renderer.hpp"
+#include "src/render/hw/draw/hw_dynamic_blurred_rrect_draw.hpp"
 #include "src/render/hw/draw/hw_dynamic_coverage_path_draw.hpp"
 #include "src/render/hw/draw/hw_dynamic_path_clip.hpp"
 #include "src/render/hw/draw/hw_dynamic_path_draw.hpp"
@@ -48,6 +49,33 @@ namespace {
 
 bool IsFillWithoutPathEffect(const Paint& paint) {
   return paint.GetStyle() == Paint::kFill_Style && !paint.GetPathEffect();
+}
+
+std::optional<Vec2> ExtractBlurredRRectSigma(const Paint& paint) {
+  if (!IsFillWithoutPathEffect(paint) || paint.GetShader() ||
+      paint.GetColorFilter() || paint.GetBlendMode() != BlendMode::kSrcOver) {
+    return std::nullopt;
+  }
+
+  const auto& mask_filter = paint.GetMaskFilter();
+  const auto& image_filter = paint.GetImageFilter();
+  if ((mask_filter != nullptr) == (image_filter != nullptr)) {
+    return std::nullopt;
+  }
+
+  if (mask_filter != nullptr) {
+    if (mask_filter->GetBlurStyle() != BlurStyle::kNormal) {
+      return std::nullopt;
+    }
+    const float sigma = ConvertRadiusToSigma(mask_filter->GetBlurRadius());
+    return Vec2{sigma, sigma};
+  }
+
+  const auto* base = As_IFB(image_filter.get());
+  if (base->GetType() != ImageFilterType::kBlur) {
+    return std::nullopt;
+  }
+  return Vec2{base->GetSigmaX(), base->GetSigmaY()};
 }
 
 bool IsPixelAlignedEdge(float edge) {
@@ -294,6 +322,11 @@ void HWCanvas::DrawShape(const Shape& shape, const Paint& paint,
     return;
   }
 
+  if (is_local && (paint.GetMaskFilter() || paint.GetImageFilter()) &&
+      TryDrawBlurredRRect(shape, paint)) {
+    return;
+  }
+
   if (is_local && QuickReject(paint.ComputeFastBounds(shape.GetBounds()))) {
     return;
   }
@@ -334,6 +367,53 @@ void HWCanvas::DrawShape(const Shape& shape, const Paint& paint,
   if (has_layer) {
     layer_stack_.pop_back();
   }
+}
+
+bool HWCanvas::TryDrawBlurredRRect(const Shape& shape, const Paint& paint) {
+  const auto sigma = ExtractBlurredRRectSigma(paint);
+  if (!sigma || !shape.IsRect()) {
+    return false;
+  }
+
+  const Rect& src_rect = *shape.GetRect();
+  if (!src_rect.IsFinite() || src_rect.IsEmpty()) {
+    return false;
+  }
+
+  auto* layer = CurrentLayer();
+  const Matrix& transform = CurrentMatrix();
+  const auto params = WGSLBlurredRRectGeometry::ComputeRectParams(
+      src_rect, *sigma, layer->GetLayerPhysicalMatrix(transform));
+  if (!params) {
+    return false;
+  }
+
+  if (QuickReject(params->quad_rect)) {
+    return true;
+  }
+
+  Color4f blur_color = paint.GetFillColor(layer->GetColorSpace());
+  // Clamp extended out-of-gamut RGB in the unpremultiplied domain before
+  // premultiplying alpha, matching WGXBlendColorFilter and image decoding so
+  // output stays in canonical RGB <= A range.
+  blur_color.r = std::clamp(blur_color.r, 0.f, 1.f);
+  blur_color.g = std::clamp(blur_color.g, 0.f, 1.f);
+  blur_color.b = std::clamp(blur_color.b, 0.f, 1.f);
+  const auto instance = WGSLBlurredRRectGeometry::MakeRectInstance(
+      *params, transform, blur_color);
+
+  Paint blur_paint(paint);
+  blur_paint.SetMaskFilter(nullptr);
+  blur_paint.SetImageFilter(nullptr);
+  auto* draw = arena_allocator_->Make<HWDynamicBlurredRRectDraw>(
+      transform, instance, blur_paint);
+  draw->SetSampleCount(GetCanvasSampleCount());
+  SetupLayerSpaceBoundsForDraw(draw, params->quad_rect, transform);
+  // Pass original paint (with filter) so source_is_opaque stays false and
+  // opaque/translucent blur draws share the same HWBlendPlan for batching.
+  SetupBlendPlanForDraw(draw, paint, /*has_fragment_mask=*/true);
+  layer->AddDraw(draw);
+  return true;
 }
 
 void HWCanvas::OnDrawPaint(const Paint& paint) {

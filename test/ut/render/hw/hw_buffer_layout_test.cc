@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "src/gpu/gpu_render_pipeline.hpp"
+#include "src/render/hw/draw/geometry/wgsl_blurred_rrect_geometry.hpp"
 #include "src/render/hw/draw/geometry/wgsl_coverage_aa_tile_geometry.hpp"
 #include "src/render/hw/draw/geometry/wgsl_filter_geometry.hpp"
 #include "src/render/hw/draw/geometry/wgsl_path_geometry.hpp"
@@ -59,6 +60,7 @@ TEST(HWBufferLayoutMap, GetBufferLayout) {
         skity::HWGeometryKeyType::kTessFill,
         skity::HWGeometryKeyType::kTessStroke, skity::HWGeometryKeyType::kText,
         skity::HWGeometryKeyType::kRRect, skity::HWGeometryKeyType::kClip,
+        skity::HWGeometryKeyType::kBlurredRRect,
         skity::HWGeometryKeyType::kFilter,
         skity::HWGeometryKeyType::kCoverageAA}) {
     std::vector<skity::GPUVertexBufferLayout> expected_buffer_layout;
@@ -90,6 +92,11 @@ TEST(HWBufferLayoutMap, GetBufferLayout) {
         break;
       case skity::HWGeometryKeyType::kRRect:
         expected_buffer_layout = skity::WGSLRRectGeometry::GetBufferLayout();
+        EXPECT_EQ(expected_buffer_layout, actual_buffer_layout);
+        break;
+      case skity::HWGeometryKeyType::kBlurredRRect:
+        expected_buffer_layout =
+            skity::WGSLBlurredRRectGeometry::GetBufferLayout();
         EXPECT_EQ(expected_buffer_layout, actual_buffer_layout);
         break;
       case skity::HWGeometryKeyType::kClip:

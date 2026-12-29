@@ -18,6 +18,7 @@
 #include "src/render/hw/draw/fragment/wgsl_blur_filter.hpp"
 #include "src/render/hw/draw/fragment/wgsl_solid_vertex_color.hpp"
 #include "src/render/hw/draw/fragment/wgsl_texture_fragment.hpp"
+#include "src/render/hw/draw/geometry/wgsl_blurred_rrect_geometry.hpp"
 #include "src/render/hw/draw/geometry/wgsl_filter_geometry.hpp"
 #include "src/render/hw/draw/geometry/wgsl_rrect_geometry.hpp"
 #include "src/render/hw/draw/geometry/wgsl_text_geometry.hpp"
@@ -829,4 +830,21 @@ TEST(HWPipelineKey, Texture) {
                                 HWGeometryFSKeyType::kRRect));
   EXPECT_EQ(step.GetVertexName(), "VS_RRect_Texture");
   EXPECT_EQ(step.GetFragmentName(), "FS_Texture_RRect");
+}
+
+TEST(HWPipelineKey, BlurredRRect_SolidColor) {
+  WGSLBlurredRRectGeometry::Instance instance{};
+  std::vector<WGSLBlurredRRectGeometry::Instance> additional_instances;
+  WGSLBlurredRRectGeometry geometry(instance, additional_instances);
+  WGSLSolidVertexColor fragment{};
+  ColorStep step(&geometry, &fragment, CoverageType::kNone);
+
+  EXPECT_EQ(step.GetVertexKey(),
+            MakeFunctionBaseKey(HWGeometryKeyType::kBlurredRRect,
+                                HWFragmentKeyType::kSolidVertex));
+  EXPECT_EQ(step.GetFragmentKey(),
+            MakeFunctionBaseKey(HWFragmentKeyType::kSolidVertex,
+                                HWGeometryFSKeyType::kBlurredRRect));
+  EXPECT_EQ(step.GetVertexName(), "VS_BlurredRRect_SolidVertexColor");
+  EXPECT_EQ(step.GetFragmentName(), "FS_SolidVertexColor_BlurredRRect");
 }
