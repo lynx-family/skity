@@ -313,6 +313,94 @@ TEST(SWRasterClip, ClipSpansComposeFillCoverage) {
   }
 }
 
+// The row merge against the plain intersection of every span with every
+// clip segment, on fills the rasterizer does not produce but the merge has
+// to survive: spans that overlap or start further left than the span before
+// them within a row, rows that come back after a later row, rows without any
+// span in between, and spans reaching outside the clip.
+TEST(SWRasterClip, ClipSpansMergeMatchesPlainIntersection) {
+  uint32_t state = 0x51ed270bu;
+  for (int32_t round = 0; round < 600; round++) {
+    SCOPED_TRACE(testing::Message() << "round " << round);
+    const bool bounds_tier = round % 4 == 0;
+    const RasterClip clip =
+        bounds_tier ? RandomBoundsClip(state) : RandomRunsClip(state);
+
+    std::vector<Span> fills;
+    for (int32_t i = 0; i < 60; i++) {
+      // Some rows and starts lie outside the clip on every side.
+      const int32_t y = static_cast<int32_t>(NextRandom(state) %
+                                             static_cast<uint32_t>(kH + 4)) -
+                        2;
+      const int32_t x = static_cast<int32_t>(NextRandom(state) %
+                                             static_cast<uint32_t>(kW + 8)) -
+                        4;
+      const int32_t len = 1 + static_cast<int32_t>(NextRandom(state) % 12);
+      const int32_t cover = 1 + static_cast<int32_t>(NextRandom(state) % 255);
+      fills.push_back(Span{x, y, len, cover});
+    }
+    // Rows ascend, the x order inside a row stays random.
+    std::stable_sort(fills.begin(), fills.end(),
+                     [](const Span& a, const Span& b) { return a.y < b.y; });
+    if (round % 3 == 0) {
+      // The last row comes first: the rows after it go back.
+      std::stable_sort(fills.begin(), fills.end(),
+                       [](const Span& a, const Span& b) {
+                         return a.y == kH + 1 && b.y != kH + 1;
+                       });
+    }
+
+    // The plain chain: every span against every clip segment of its row
+    // (the bounds, for the bounds tier), in span order.
+    std::vector<Span> expect;
+    for (const Span& fill : fills) {
+      if (bounds_tier) {
+        if (fill.y < clip.bounds.Top() || fill.y >= clip.bounds.Bottom()) {
+          continue;
+        }
+        const int32_t x0 =
+            std::max(fill.x, static_cast<int32_t>(clip.bounds.Left()));
+        const int32_t x1 = std::min(fill.x + fill.len,
+                                    static_cast<int32_t>(clip.bounds.Right()));
+        if (x0 < x1) {
+          expect.push_back(Span{x0, fill.y, x1 - x0, fill.cover});
+        }
+        continue;
+      }
+      for (const Span& run : clip.runs) {
+        if (run.y != fill.y) {
+          continue;
+        }
+        const int32_t x0 = std::max(run.x, fill.x);
+        const int32_t x1 = std::min(run.x + run.len, fill.x + fill.len);
+        if (x0 < x1) {
+          const int32_t cover = MulDiv255Round(fill.cover, run.cover);
+          if (cover > 0) {
+            expect.push_back(Span{x0, fill.y, x1 - x0, cover});
+          }
+        }
+      }
+    }
+
+    const std::vector<Span> clipped = skity::ClipSpans(clip, fills);
+    ASSERT_EQ(expect.size(), clipped.size());
+    for (size_t i = 0; i < expect.size(); i++) {
+      EXPECT_EQ(expect[i].x, clipped[i].x) << "span " << i;
+      EXPECT_EQ(expect[i].y, clipped[i].y) << "span " << i;
+      EXPECT_EQ(expect[i].len, clipped[i].len) << "span " << i;
+      EXPECT_EQ(expect[i].cover, clipped[i].cover) << "span " << i;
+    }
+
+    // The pointer overload is the same merge.
+    if (!fills.empty()) {
+      const std::vector<Span> first_ten =
+          skity::ClipSpans(clip, fills.data(), 10);
+      const std::vector<Span> prefix(fills.begin(), fills.begin() + 10);
+      ASSERT_EQ(skity::ClipSpans(clip, prefix).size(), first_ten.size());
+    }
+  }
+}
+
 TEST(SWRasterClip, StageClipRowMatchesCoverage) {
   const auto clip = skity::MakeRunsClip(
       skity::Rect::MakeLTRB(0.f, 0.f, static_cast<float>(kW),

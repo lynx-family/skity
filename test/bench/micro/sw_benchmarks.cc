@@ -8,6 +8,7 @@
 
 #include "case/basic/example.hpp"
 #include "src/render/sw/sw_raster.hpp"
+#include "src/render/sw/sw_raster_clip.hpp"
 #include "src/render/sw/sw_span_brush.hpp"
 
 #ifdef SKITY_SW_ACCEL
@@ -48,6 +49,86 @@ static void BM_SWExamplePremulAlphaLegacy(benchmark::State& state) {
   RunExamplePremulScene(state, kLegacyCanvas);
 }
 BENCHMARK(BM_SWExamplePremulAlphaLegacy)->Unit(benchmark::kMicrosecond);
+#endif
+
+// Intersecting fill spans with a run-encoded clip that splits every row into
+// about eighty segments of alternating coverage: a fill of one long span per
+// row, and one of many short spans per row.
+static void ClipSpansScene(benchmark::State& state, int32_t spans_per_row) {
+  constexpr int32_t kW = 1000;
+  constexpr int32_t kH = 800;
+  std::vector<skity::Span> runs;
+  for (int32_t y = 0; y < kH; y++) {
+    for (int32_t x = 0; x < kW; x += 12) {
+      runs.push_back(skity::Span{x, y, 12, x % 24 == 0 ? 255 : 128});
+    }
+  }
+  const skity::RasterClip clip = skity::MakeRunsClip(
+      skity::Rect::MakeWH(static_cast<float>(kW), static_cast<float>(kH)),
+      std::move(runs));
+  const int32_t len = kW / spans_per_row;
+  std::vector<skity::Span> fills;
+  for (int32_t y = 0; y < kH; y++) {
+    for (int32_t x = 0; x < kW; x += len) {
+      fills.push_back(skity::Span{x, y, len, 255});
+    }
+  }
+  for (auto _ : state) {
+    const std::vector<skity::Span> clipped = skity::ClipSpans(clip, fills);
+    benchmark::DoNotOptimize(clipped);
+  }
+}
+
+static void BM_SWClipSpansRect(benchmark::State& state) {
+  ClipSpansScene(state, 1);
+}
+BENCHMARK(BM_SWClipSpansRect)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWClipSpansStripes(benchmark::State& state) {
+  ClipSpansScene(state, 200);
+}
+BENCHMARK(BM_SWClipSpansStripes)->Unit(benchmark::kMicrosecond);
+
+// A star under a circular path clip, antialiased: every scanline of the fill
+// meets the clip's own runs, edge to edge.
+static void DrawPathClippedShapes(benchmark::State& state,
+                                  const skity::SoftwareCanvasOptions& options) {
+  skity::Bitmap bitmap(512, 512, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap, options);
+  skity::Path clip_path;
+  clip_path.AddCircle(256.f, 256.f, 200.f);
+  skity::Path star;
+  star.SetFillType(skity::Path::PathFillType::kEvenOdd);
+  star.MoveTo(256.f, 36.f);
+  star.LineTo(120.f, 460.f);
+  star.LineTo(460.f, 180.f);
+  star.LineTo(52.f, 180.f);
+  star.LineTo(392.f, 460.f);
+  star.Close();
+  skity::Paint paint;
+  paint.SetAntiAlias(true);
+  paint.SetColor(skity::ColorSetARGB(180, 60, 130, 220));
+  canvas->Save();
+  canvas->ClipPath(clip_path);
+  for (auto _ : state) {
+    canvas->DrawPath(star, paint);
+    benchmark::ClobberMemory();
+  }
+  canvas->Restore();
+}
+
+static void BM_SWDrawPathClippedShapes(benchmark::State& state) {
+  DrawPathClippedShapes(state, {});
+}
+BENCHMARK(BM_SWDrawPathClippedShapes)->Unit(benchmark::kMicrosecond);
+
+#ifdef SKITY_SW_ACCEL
+// The same draw with the SIMD kernels off: the clip merge and the raster
+// run the same, the brush is the scalar one.
+static void BM_SWDrawPathClippedShapesLegacy(benchmark::State& state) {
+  DrawPathClippedShapes(state, kLegacyCanvas);
+}
+BENCHMARK(BM_SWDrawPathClippedShapesLegacy)->Unit(benchmark::kMicrosecond);
 #endif
 
 // Per-section breakdown of the example scene. Each section is drawn with the

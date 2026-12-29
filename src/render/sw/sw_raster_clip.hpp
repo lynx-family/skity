@@ -54,9 +54,9 @@ RasterClip DifferenceClip(const RasterClip& cur, const RasterClip& sub);
 
 // Intersects fill spans with the resolved clip, producing the final blended
 // spans (coverage multiplied at clip edges, spans split where the clip
-// coverage changes). Both inputs are row-sorted. When the clip is opaque the
-// spans pass through unchanged (bounds were already applied by the
-// rasterizer).
+// coverage changes). Both inputs are row-sorted.
+std::vector<Span> ClipSpans(const RasterClip& clip, const Span* spans,
+                            size_t count);
 std::vector<Span> ClipSpans(const RasterClip& clip,
                             std::vector<Span> const& spans);
 
