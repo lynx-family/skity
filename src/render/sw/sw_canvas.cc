@@ -149,6 +149,115 @@ static bool TryAccelerateSolidFill(std::vector<Span> const& spans,
 }
 #endif
 
+#ifdef SKITY_SW_ACCEL
+// An integer-aligned rectangle in a solid fill needs no path: its scan is
+// one full-coverage span per row, which the solid kernels take as they are.
+// A bounds clip narrows the rows; everything else - strokes, shaders,
+// filters, fractional or tilted edges, clips with coverage - takes the path.
+bool SWCanvas::TryAccelerateSolidRect(const Rect& rect, const Paint& paint) {
+  // The geometry first: it settles most draws either way. A rectangle stays
+  // one with straight edges under a scale and translate.
+  const Matrix ctm = GetTotalMatrix();
+  if (!ctm.OnlyScaleAndTranslate()) {
+    return false;
+  }
+  // The rectangle under the transform the path pipeline rasterizes with:
+  // the total matrix moved by the layer offset (its w row is the identity's,
+  // so CurrentTransform() folds nothing in), mapped as Matrix::MapRect maps
+  // a scale and translate, so the edges come out at the same values.
+  const Vec2 scale{ctm[0][0], ctm[1][1]};
+  const Vec2 translate{ctm[3][0] - global_offset_.x,
+                       ctm[3][1] - global_offset_.y};
+  Vec2 p0 = scale * Vec2{rect.Left(), rect.Top()};
+  Vec2 p1 = scale * Vec2{rect.Right(), rect.Bottom()};
+  p0 += translate;
+  p1 += translate;
+  const Vec2 lo = Vec2::Min(p0, p1);
+  const Vec2 hi = Vec2::Max(p0, p1);
+  Rect region = Rect::MakeLTRB(lo.x, lo.y, hi.x, hi.y);
+  // Antialiasing changes nothing at whole pixels: the spans are the same
+  // with it on or off. Anything else takes the path before anything else
+  // is looked at.
+  const auto at_whole_pixels = [](const Rect& r) {
+    return std::floor(r.Left()) == r.Left() && std::floor(r.Top()) == r.Top() &&
+           std::floor(r.Right()) == r.Right() &&
+           std::floor(r.Bottom()) == r.Bottom();
+  };
+  if (!rect.IsFinite() || !at_whole_pixels(region)) {
+    return false;
+  }
+  if (!AccelEnabled() || paint.GetShader() || paint.GetMaskFilter() ||
+      paint.GetImageFilter() || paint.GetPathEffect() ||
+      paint.GetStyle() != Paint::kFill_Style ||
+      bitmap_->GetAlphaType() != AlphaType::kPremul_AlphaType ||
+      bitmap_->GetColorType() != ColorType::kRGBA) {
+    return false;
+  }
+  if (const auto& clip = state_stack_.back().clip; clip && !clip->opaque) {
+    return false;
+  }
+  if (!region.Intersect(GetScanClipBounds())) {
+    // Outside the clip: the path would draw nothing either.
+    return true;
+  }
+  if (!at_whole_pixels(region)) {
+    return false;
+  }
+  if (!sw_accel::SupportsSolidMode(paint.GetBlendMode())) {
+    return false;
+  }
+  const float left = region.Left();
+  const float top = region.Top();
+  const float right = region.Right();
+  const float bottom = region.Bottom();
+  // The color as the solid brush resolves it (the fill color with the
+  // paint's alpha, through the color filter).
+  const auto& bitmap_space = bitmap_->GetPixmap()->GetColorSpace();
+  uint32_t src_pm =
+      ColorToPMColor(Color4fToColor(paint.GetFillColor(bitmap_space)));
+  if (auto filter =
+          ResolveColorFilterForTarget(paint.GetColorFilter(), bitmap_space)) {
+    src_pm = filter->FilterColor(src_pm);
+  }
+  // Rows go to the kernels in batches off the stack.
+  constexpr int32_t kRows = 128;
+  Span spans[kRows];
+  const int32_t x = static_cast<int32_t>(left);
+  const int32_t width = static_cast<int32_t>(right) - x;
+  const int32_t y_bottom = static_cast<int32_t>(bottom);
+  for (int32_t y = static_cast<int32_t>(top); y < y_bottom;) {
+    int32_t count = 0;
+    for (; y < y_bottom && count < kRows; y++, count++) {
+      spans[count] = Span{x, y, width, 255};
+    }
+    if (!sw_accel::FillSolidSpans(paint.GetBlendMode(), src_pm,
+                                  bitmap_->GetPixelAddr(), bitmap_->RowBytes(),
+                                  static_cast<int32_t>(bitmap_->Width()),
+                                  static_cast<int32_t>(bitmap_->Height()),
+                                  spans, static_cast<size_t>(count))) {
+      return false;
+    }
+  }
+  return true;
+}
+#endif
+
+void SWCanvas::OnDrawRect(const Rect& rect, const Paint& paint) {
+  SKITY_TRACE_EVENT(SWCanvas_OnDrawRect);
+
+  if (PeekLayerStack()) {
+    PeekLayerStack()->canvas->DrawRect(rect, paint);
+    return;
+  }
+
+#ifdef SKITY_SW_ACCEL
+  if (TryAccelerateSolidRect(rect, paint)) {
+    return;
+  }
+#endif
+  Canvas::OnDrawRect(rect, paint);
+}
+
 static Rect ComputeBoundsIfStroke(Rect bounds, const Paint& paint) {
   if (paint.GetStyle() != Paint::kFill_Style) {
     float stroke_width = paint.GetStrokeWidth();

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <skity/effect/color_filter.hpp>
 #include <skity/effect/image_filter.hpp>
@@ -1513,7 +1514,7 @@ TEST(SWCanvas, TransformedPathMatchesItsTransformedQuadPath) {
       cubic,     round_rect,    empty_contour, trailing_move, empty_only,
       move_only, off_clip,      huge,          mixed,         horizontal,
       infinite,  infinite_start};
-  skity::Matrix skew(1.f);
+  skity::Matrix skew{};
   skew[1][0] = 0.2f;
   skew[0][1] = -0.1f;
   skew[3][0] = 5.f;
@@ -1577,6 +1578,157 @@ TEST(SWCanvas, TransformedPathMatchesItsTransformedQuadPath) {
        {cubic_after_cubic, line_and_quad_after_cubic, conic_after_cubic}) {
     EXPECT_TRUE(
         ExpectQuadPathMatch(path, scaled, skity::Rect::MakeWH(1000.f, 1000.f)));
+  }
+}
+
+// A rectangle with whole-pixel edges in a solid fill is drawn without a
+// path. It has to come out as the path pipeline draws the same rectangle,
+// under every transform, clip and paint, including those that send it back
+// to the path.
+TEST(SWCanvas, IntegerRectFillMatchesThePathFill) {
+  using namespace skity;
+  constexpr int kSize = 48;
+  const Color kBackground = ColorSetARGB(255, 40, 120, 200);
+
+  using Setup =
+      std::pair<std::function<void(Canvas*)>, std::function<void(Canvas*)>>;
+  // The fill color resolves into the surface's color space.
+  const std::vector<std::shared_ptr<const ColorSpace>> spaces = {
+      nullptr, ColorSpace::DisplayP3()};
+  const auto draw_both = [&](const Rect& rect, const Setup& setup,
+                             const Paint& paint,
+                             const std::shared_ptr<const ColorSpace>& space) {
+    Bitmap direct(kSize, kSize, kPremul_AlphaType);
+    Bitmap through_path(kSize, kSize, kPremul_AlphaType);
+    TagSurface(&direct, space);
+    TagSurface(&through_path, space);
+    auto a = Canvas::MakeSoftwareCanvas(&direct);
+    auto b = Canvas::MakeSoftwareCanvas(&through_path);
+    for (Canvas* canvas : {a.get(), b.get()}) {
+      canvas->Clear(kBackground);
+      setup.first(canvas);
+    }
+    a->DrawRect(rect, paint);
+    Path path;
+    path.AddRect(rect);
+    b->DrawPath(path, paint);
+    for (Canvas* canvas : {a.get(), b.get()}) {
+      setup.second(canvas);
+    }
+    for (int y = 0; y < kSize; y++) {
+      for (int x = 0; x < kSize; x++) {
+        if (direct.GetPixel(x, y) != through_path.GetPixel(x, y)) {
+          ADD_FAILURE() << "pixel (" << x << ", " << y
+                        << "): " << direct.GetPixel(x, y) << " vs "
+                        << through_path.GetPixel(x, y);
+          return;
+        }
+      }
+    }
+  };
+
+  Paint opaque;
+  opaque.SetColor(ColorSetARGB(255, 230, 20, 60));
+  Paint translucent;
+  translucent.SetColor(ColorSetARGB(140, 230, 20, 60));
+  Paint antialiased = translucent;
+  antialiased.SetAntiAlias(true);
+  // The alpha set apart from the color scales the fill color.
+  Paint alpha_scaled = antialiased;
+  alpha_scaled.SetColor(ColorSetARGB(255, 230, 20, 60));
+  alpha_scaled.SetAlphaF(0.5f);
+  Paint source = antialiased;
+  source.SetBlendMode(BlendMode::kSrc);
+  Paint destination = antialiased;
+  destination.SetBlendMode(BlendMode::kDst);
+  Paint filtered = antialiased;
+  const float matrix[20] = {0.f, 0.f, 1.f, 0.f, 24.f / 255.f, 0.f, 1.f,
+                            0.f, 0.f, 0.f, 1.f, 0.f,          0.f, 0.f,
+                            0.f, 0.f, 0.f, 0.f, 1.f,          0.f};
+  filtered.SetColorFilter(ColorFilters::Matrix(matrix));
+  Paint stroked = antialiased;
+  stroked.SetStyle(Paint::kStroke_Style);
+  stroked.SetStrokeWidth(3.f);
+  Paint shaded = antialiased;
+  const Point points[] = {{0.f, 0.f, 0.f, 1.f}, {kSize * 1.f, 0.f, 0.f, 1.f}};
+  const Color4f colors[] = {Color4f{1.f, 0.f, 0.f, 1.f},
+                            Color4f{0.f, 0.f, 1.f, 1.f}};
+  shaded.SetShader(Shader::MakeLinear(points, colors, nullptr, 2));
+
+  const std::vector<Paint> paints = {opaque,       translucent, antialiased,
+                                     alpha_scaled, source,      destination,
+                                     filtered,     stroked,     shaded};
+
+  const std::vector<std::pair<const char*, Setup>> setups = {
+      {"identity", {[](Canvas*) {}, [](Canvas*) {}}},
+      {"integer translate",
+       {[](Canvas* c) { c->Translate(3.f, 5.f); }, [](Canvas*) {}}},
+      {"fractional translate",
+       {[](Canvas* c) { c->Translate(3.5f, 5.f); }, [](Canvas*) {}}},
+      {"scale", {[](Canvas* c) { c->Scale(2.f, 0.5f); }, [](Canvas*) {}}},
+      {"quarter turn",
+       {[](Canvas* c) {
+          c->Concat(Matrix::RotateDeg(90.f, Vec2{24.f, 24.f}));
+        },
+        [](Canvas*) {}}},
+      {"skewed",
+       {[](Canvas* c) {
+          Matrix skew{};
+          skew[1][0] = 1.f;
+          c->Concat(skew);
+        },
+        [](Canvas*) {}}},
+      {"bounds clip",
+       {[](Canvas* c) { c->ClipRect(Rect::MakeXYWH(6.f, 2.f, 20.f, 30.f)); },
+        [](Canvas*) {}}},
+      {"fractional clip",
+       {[](Canvas* c) { c->ClipRect(Rect::MakeXYWH(6.5f, 2.f, 20.f, 30.f)); },
+        [](Canvas*) {}}},
+      {"path clip",
+       {[](Canvas* c) {
+          Path clip;
+          clip.AddCircle(24.f, 24.f, 18.f);
+          c->ClipPath(clip);
+        },
+        [](Canvas*) {}}},
+      {"subtracted clip",
+       {[](Canvas* c) {
+          c->ClipRect(Rect::MakeXYWH(0.f, 0.f, 40.f, 40.f));
+          c->ClipRect(Rect::MakeXYWH(6.f, 6.f, 10.f, 10.f),
+                      Canvas::ClipOp::kDifference);
+        },
+        [](Canvas*) {}}},
+      {"layer",
+       {[](Canvas* c) {
+          Paint layer_paint;
+          layer_paint.SetAlphaF(0.5f);
+          c->SaveLayer(Rect::MakeXYWH(2.f, 2.f, 44.f, 44.f), layer_paint);
+          c->Translate(1.f, 1.f);
+        },
+        [](Canvas* c) { c->Restore(); }}},
+  };
+
+  const std::vector<Rect> rects = {Rect::MakeXYWH(4.f, 6.f, 20.f, 12.f),
+                                   Rect::MakeXYWH(4.5f, 6.f, 20.f, 12.f),
+                                   Rect::MakeXYWH(4.f, 6.f, 0.f, 12.f),
+                                   Rect::MakeXYWH(40.f, 30.f, 20.f, 30.f),
+                                   Rect::MakeXYWH(-10.f, -10.f, 20.f, 20.f),
+                                   Rect::MakeXYWH(24.f, 18.f, -16.f, -10.f),
+                                   Rect::MakeXYWH(-1e6f, -1e6f, 2e6f, 2e6f),
+                                   Rect::MakeXYWH(60.f, 60.f, 8.f, 8.f)};
+
+  for (const auto& setup : setups) {
+    SCOPED_TRACE(setup.first);
+    for (const auto& space : spaces) {
+      SCOPED_TRACE(space ? "Display-P3 surface" : "sRGB surface");
+      for (size_t p = 0; p < paints.size(); p++) {
+        SCOPED_TRACE(testing::Message() << "paint " << p);
+        for (size_t r = 0; r < rects.size(); r++) {
+          SCOPED_TRACE(testing::Message() << "rect " << r);
+          draw_both(rects[r], setup.second, paints[p], space);
+        }
+      }
+    }
   }
 }
 

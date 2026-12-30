@@ -83,6 +83,8 @@ class SWCanvas : public Canvas {
   // Rasterizes the device-space path into a run-encoded clip and pushes it.
   void ApplyClipPath(const Path& path, ClipOp op);
 
+  void OnDrawRect(const Rect& rect, const Paint& paint) override;
+
   void OnDrawPath(const Path& path, const Paint& paint) override;
 
   void OnDrawPaint(const Paint& paint) override;
@@ -237,6 +239,12 @@ class SWCanvas : public Canvas {
   }
 
  private:
+#ifdef SKITY_SW_ACCEL
+  // Draws an integer-aligned rectangle of a solid fill straight from its
+  // rows when nothing needs the path. False leaves the draw to the caller.
+  bool TryAccelerateSolidRect(const Rect& rect, const Paint& paint);
+#endif
+
   Bitmap* bitmap_;
   // The creation-time settings (SoftwareCanvasOptions); every draw reads
   // them from here.
