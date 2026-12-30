@@ -172,6 +172,178 @@ TEST(CapiPathBuilder, AppendModesAndMatrix) {
   }
 }
 
+TEST(CapiPathBuilder, LegacyPointQueriesKeepHomogeneousCoordinates) {
+  PathGuard p;
+  skity_path_move_to(p.p, 1, 2);
+  skity_path_line_to(p.p, 3, 4);
+  skity_matrix matrix{};
+  matrix.m[0] = matrix.m[5] = matrix.m[10] = 1;
+  matrix.m[14] = 7;
+  matrix.m[15] = 2;
+  skity_path_transform(p.p, &matrix);
+  auto check = [](skity_point point, float x, float y) {
+    EXPECT_FLOAT_EQ(point.x, x);
+    EXPECT_FLOAT_EQ(point.y, y);
+    EXPECT_FLOAT_EQ(point.z, 7);
+    EXPECT_FLOAT_EQ(point.w, 2);
+  };
+  skity_point points[2]{};
+  ASSERT_EQ(skity_path_get_points(p.p, points, 1), 1);
+  check(points[0], 1, 2);
+  EXPECT_FLOAT_EQ(points[1].w, 0);
+  ASSERT_EQ(skity_path_get_point(p.p, 1, &points[0]), 1u);
+  check(points[0], 3, 4);
+  ASSERT_EQ(skity_path_get_points(p.p, points, 2), 2);
+  check(points[0], 1, 2);
+  check(points[1], 3, 4);
+  skity_path_get_last_move_pt(p.p, &points[1]);
+  check(points[1], 1, 2);
+  ASSERT_EQ(skity_path_get_last_pt(p.p, &points[0]), 1u);
+  check(points[0], 3, 4);
+  skity_path_line_to(p.p, 5, 6);
+  ASSERT_EQ(skity_path_get_last_pt(p.p, &points[0]), 1u);
+  EXPECT_FLOAT_EQ(points[0].z, 0);
+  EXPECT_FLOAT_EQ(points[0].w, 1);
+}
+
+TEST(CapiPathBuilder, LegacyEditsInvalidateCachedGeometry) {
+  PathGuard p;
+  skity_rect rect{0, 0, 10, 10};
+  skity_path_add_rect(p.p, &rect, SKITY_PATH_DIRECTION_CW);
+  EXPECT_EQ(skity_path_get_convexity_type(p.p), SKITY_CONVEXITY_CONVEX);
+  skity_rect bounds{};
+  skity_path_get_bounds(p.p, &bounds);
+  EXPECT_FLOAT_EQ(bounds.right, 10);
+  skity_path_add_circle(p.p, 25, 5, 5, SKITY_PATH_DIRECTION_CW);
+  EXPECT_EQ(skity_path_get_convexity_type(p.p), SKITY_CONVEXITY_CONCAVE);
+  skity_path_get_bounds(p.p, &bounds);
+  EXPECT_FLOAT_EQ(bounds.right, 30);
+
+  skity_path_set_convexity_type(p.p, SKITY_CONVEXITY_CONVEX);
+  skity_path_set_fill_type(p.p, SKITY_PATH_FILL_TYPE_EVEN_ODD);
+  EXPECT_EQ(skity_path_get_convexity_type(p.p), SKITY_CONVEXITY_CONVEX);
+}
+
+TEST(CapiPathBuilder, LegacyNoOpsPreserveConvexityAndBorrowedHandles) {
+  auto check = [](const char* name, auto command) {
+    SCOPED_TRACE(name);
+    PathGuard owner;
+    skity_path_line_to(owner.p, 3, 4);
+    // Override the line's natural convexity so a cache reset is observable.
+    skity_path_set_convexity_type(owner.p, SKITY_CONVEXITY_CONCAVE);
+    PathGuard borrowed{skity::capi::alloc_handle<skity_path_s>(
+        SKITY_OBJECT_TYPE_PATH, 0u, owner.p->impl)};
+    ASSERT_NE(borrowed.p, nullptr);
+    command(owner.p);
+    command(borrowed.p);
+    EXPECT_EQ(skity_path_count_points(owner.p), 2u);
+    EXPECT_EQ(skity_path_get_convexity_type(owner.p), SKITY_CONVEXITY_CONCAVE);
+    EXPECT_EQ(borrowed.p->impl.get(), owner.p->impl.get());
+    EXPECT_EQ(borrowed.p->header.flags & SKITY_HANDLE_OWNING, 0u);
+  };
+  check("add_circle", [](skity_path p) {
+    skity_path_add_circle(p, 0, 0, 0, SKITY_PATH_DIRECTION_CW);
+  });
+  check("add_round_rect", [](skity_path p) {
+    skity_rect rect{0, 0, 10, 10};
+    skity_path_add_round_rect(p, &rect, -1, 2, SKITY_PATH_DIRECTION_CW);
+  });
+  check("arc_to_oval", [](skity_path p) {
+    skity_rect oval{0, 10, 10, 0};
+    skity_path_arc_to_oval(p, &oval, 0, 90, 1);
+  });
+
+  PathGuard src;
+  skity_path_line_to(src.p, 10, 0);
+  auto measure = skity_path_measure_create(src.p, 0, 1);
+  ASSERT_NE(measure, nullptr);
+  check("get_segment", [&](skity_path p) {
+    EXPECT_EQ(skity_path_measure_get_segment(measure, 9, 2, p, 0), 0u);
+  });
+  skity_path_measure_destroy(measure);
+}
+
+TEST(CapiPathBuilder, LegacySelfAppendReadsOriginalContours) {
+  PathGuard p;
+  skity_path_move_to(p.p, 1, 2);
+  skity_path_conic_to(p.p, 3, 4, 5, 6, 0.5f);
+  skity_path_close(p.p);
+  for (auto mode : {SKITY_PATH_ADD_MODE_APPEND, SKITY_PATH_ADD_MODE_EXTEND}) {
+    PathGuard actual{skity_path_clone(p.p)};
+    PathGuard expected{skity_path_clone(p.p)};
+    skity_path_add_path_with_mode(actual.p, actual.p, mode);
+    skity_path_add_path_with_mode(expected.p, p.p, mode);
+    EXPECT_EQ(skity_path_is_equal(actual.p, expected.p), 1u);
+  }
+  PathGuard expected{skity_path_clone(p.p)};
+  skity_path_reverse_add_path(expected.p, p.p);
+  skity_path_reverse_add_path(p.p, p.p);
+  EXPECT_EQ(skity_path_is_equal(p.p, expected.p), 1u);
+  EXPECT_EQ(skity_path_count_points(p.p), 6u);
+  skity_vec2 last{};
+  ASSERT_EQ(skity_path_get_last_pt_2d(p.p, &last), 1u);
+  ExpectPoint(last, 1, 2);
+}
+
+TEST(CapiPathBuilder, ReverseContoursPreservesWeightsAndClosure) {
+  PathGuard src;
+  skity_path_move_to(src.p, 1, 2);
+  skity_path_line_to(src.p, 3, 4);
+  skity_path_quad_to(src.p, 5, 6, 7, 8);
+  skity_path_conic_to(src.p, 9, 10, 11, 12, 0.5f);
+  skity_path_close(src.p);
+  skity_path_move_to(src.p, 13, 14);
+  skity_path_cubic_to(src.p, 15, 16, 17, 18, 19, 20);
+  skity_path_conic_to(src.p, 21, 22, 23, 24, 0.75f);
+
+  PathGuard expected;
+  skity_path_move_to(expected.p, 23, 24);
+  skity_path_conic_to(expected.p, 21, 22, 19, 20, 0.75f);
+  skity_path_cubic_to(expected.p, 17, 18, 15, 16, 13, 14);
+  skity_path_move_to(expected.p, 11, 12);
+  skity_path_conic_to(expected.p, 9, 10, 7, 8, 0.5f);
+  skity_path_quad_to(expected.p, 5, 6, 3, 4);
+  skity_path_line_to(expected.p, 1, 2);
+  skity_path_close(expected.p);
+
+  PathGuard actual;
+  skity_path_reverse_add_path(actual.p, src.p);
+  EXPECT_EQ(skity_path_is_equal(actual.p, expected.p), 1u);
+}
+
+TEST(CapiPathBuilder, LegacyMeasureAppendsToDetachedPath) {
+  PathGuard src;
+  skity_path_move_to(src.p, 0, 0);
+  skity_path_line_to(src.p, 10, 0);
+  auto measure = skity_path_measure_create(src.p, 0, 1);
+  ASSERT_NE(measure, nullptr);
+  skity_vec4 pos{}, tan{};
+  EXPECT_EQ(skity_path_measure_get_pos_tan(measure, 2, &pos, &tan), 1u);
+  EXPECT_FLOAT_EQ(pos.x, 2);
+  EXPECT_FLOAT_EQ(pos.w, 1);
+  EXPECT_FLOAT_EQ(tan.x, 1);
+  EXPECT_FLOAT_EQ(tan.w, 0);
+
+  BuilderGuard b;
+  skity_path_builder_move_to(b.b, -1, -1);
+  skity_path_builder_line_to(b.b, 2, 0);
+  PathGuard dst{skity_path_builder_detach(b.b)};
+  ASSERT_NE(dst.p, nullptr);
+  const auto* original = dst.p->impl.get();
+  EXPECT_EQ(skity_path_measure_get_segment(measure, 9, 2, dst.p, 0), 0u);
+  EXPECT_EQ(skity_path_count_points(dst.p), 2u);
+  EXPECT_EQ(skity_path_measure_get_segment(measure, 2, 8, dst.p, 0), 1u);
+  skity_path_measure_destroy(measure);
+  skity_path_line_to(dst.p, 8, 1);
+  EXPECT_EQ(dst.p->impl.get(), original);
+  skity_vec2 points[4]{};
+  ASSERT_EQ(skity_path_copy_points_2d(dst.p, points, 4), 4u);
+  ExpectPoint(points[0], -1, -1);
+  ExpectPoint(points[1], 2, 0);
+  ExpectPoint(points[2], 8, 0);
+  ExpectPoint(points[3], 8, 1);
+}
+
 TEST(CapiPathBuilder, ImportSnapshotAndDetachOwnership) {
   PathGuard source;
   skity_path_add_circle(source.p, 10, 20, 30, SKITY_PATH_DIRECTION_CCW);
@@ -274,6 +446,13 @@ TEST(CapiPathBuilder, InvalidAndBorrowedHandlesDoNotConsumeGeometry) {
   EXPECT_EQ(skity_path_builder_detach_to(b.b, borrowed.p), 0u);
   BuilderGuard copied{skity_path_builder_create_from_path(borrowed.p)};
   ASSERT_NE(copied.b, nullptr);
+  skity_path_line_to(borrowed.p, 5, 6);
+  EXPECT_EQ(skity_path_count_points(borrowed.p), 3u);
+  const auto* private_path = borrowed.p->impl.get();
+  EXPECT_NE(private_path, p.p->impl.get());
+  skity_path_line_to(borrowed.p, 7, 8);
+  EXPECT_EQ(borrowed.p->impl.get(), private_path);
+  EXPECT_EQ(skity_path_count_points(p.p), 2u);
   skity_vec2 point{{{9, 9}}};
   for (int index : {-1, 2}) {
     EXPECT_EQ(skity_path_builder_get_point(b.b, index, &point), 0u);

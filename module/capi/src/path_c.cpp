@@ -5,10 +5,13 @@
 #include <skity/c/skity_path.h>
 
 #include <cstring>
+#include <memory>
 #include <skity/geometry/matrix.hpp>
 #include <skity/geometry/rect.hpp>
 #include <skity/geometry/rrect.hpp>
 #include <skity/graphic/path.hpp>
+#include <skity/graphic/path_builder.hpp>
+#include <utility>
 
 #include "handle.hpp"
 
@@ -22,12 +25,38 @@ struct skity_path_raw_iter_s : skity_handle_base<skity::Path> {
 
 namespace {
 
+using skity::PathBuilder;
+
 static_assert(sizeof(skity_vec2) == sizeof(skity::Vec2));
 static_assert(alignof(skity_vec2) == alignof(skity::Vec2));
 
-skity::Path* path_of(skity_path handle) {
+const skity::Path* path_of(skity_path handle) {
   auto* w = skity::capi::resolve<skity_path_s>(handle, SKITY_OBJECT_TYPE_PATH);
-  return w ? static_cast<skity::Path*>(w->impl.get()) : nullptr;
+  return w ? w->impl.get() : nullptr;
+}
+
+// Canvas callbacks and glyphs can lend us a const Path. Copy it on first edit.
+skity::Path* writable_path(skity_path handle) {
+  auto* w = skity::capi::resolve<skity_path_s>(handle, SKITY_OBJECT_TYPE_PATH);
+  if (!w || !w->impl) return nullptr;
+  if (!(w->header.flags & SKITY_HANDLE_OWNING)) {
+    w->impl = std::make_shared<skity::Path>(*w->impl);
+    w->header.flags |= SKITY_HANDLE_OWNING;
+  }
+  return w->impl.get();
+}
+
+// Move the geometry into a builder and return it to the same Path object.
+// Self-append needs a copy so that the source remains readable throughout.
+template <typename Command>
+void edit_path(skity_path handle, Command command,
+               const skity::Path* source = nullptr) {
+  auto* dst = writable_path(handle);
+  if (!dst) return;
+  auto builder =
+      dst == source ? PathBuilder(*dst) : PathBuilder(std::move(*dst));
+  command(builder);
+  builder.DetachTo(dst);
 }
 
 skity::Path::Direction to_dir(skity_path_direction d) {
@@ -36,6 +65,28 @@ skity::Path::Direction to_dir(skity_path_direction d) {
 
 skity::Path::AddMode to_add_mode(skity_path_add_mode m) {
   return static_cast<skity::Path::AddMode>(m);
+}
+
+skity::RRect make_rrect(const skity_rect& rect, const float radii[8]) {
+  skity::Vec2 corners[4];
+  for (size_t i = 0; i < 4; ++i) {
+    corners[i] = {radii[2 * i], radii[2 * i + 1]};
+  }
+  skity::RRect result;
+  result.SetRectRadii({rect.left, rect.top, rect.right, rect.bottom}, corners);
+  return result;
+}
+
+void add_path(skity_path path, skity_path src, const skity::Matrix& matrix,
+              skity_path_add_mode mode) {
+  const auto* source = path_of(src);
+  if (!source || source->IsEmpty()) return;
+  edit_path(
+      path,
+      [&](PathBuilder& builder) {
+        builder.AddPath(*source, matrix, to_add_mode(mode));
+      },
+      source);
 }
 
 }  // namespace
@@ -68,81 +119,92 @@ uint32_t skity_path_is_equal(skity_path a, skity_path b) {
 }
 
 void skity_path_reset(skity_path path) {
-  if (auto* p = path_of(path)) p->Reset();
+  edit_path(path, [](PathBuilder& builder) { builder.Reset(); });
 }
 
 void skity_path_set_fill_type(skity_path path, skity_path_fill_type type) {
-  if (auto* p = path_of(path))
+  if (auto* p = writable_path(path)) {
     p->SetFillType(static_cast<skity::Path::PathFillType>(type));
+  }
 }
 
 void skity_path_move_to(skity_path path, float x, float y) {
-  if (auto* p = path_of(path)) p->MoveTo(x, y);
+  edit_path(path, [&](PathBuilder& builder) { builder.MoveTo(x, y); });
 }
 
 void skity_path_line_to(skity_path path, float x, float y) {
-  if (auto* p = path_of(path)) p->LineTo(x, y);
+  edit_path(path, [&](PathBuilder& builder) { builder.LineTo(x, y); });
 }
 
 void skity_path_quad_to(skity_path path, float x1, float y1, float x2,
                         float y2) {
-  if (auto* p = path_of(path)) p->QuadTo(x1, y1, x2, y2);
+  edit_path(path,
+            [&](PathBuilder& builder) { builder.QuadTo(x1, y1, x2, y2); });
 }
 
 void skity_path_conic_to(skity_path path, float x1, float y1, float x2,
                          float y2, float weight) {
-  if (auto* p = path_of(path)) p->ConicTo(x1, y1, x2, y2, weight);
+  edit_path(path, [&](PathBuilder& builder) {
+    builder.ConicTo(x1, y1, x2, y2, weight);
+  });
 }
 
 void skity_path_cubic_to(skity_path path, float x1, float y1, float x2,
                          float y2, float x3, float y3) {
-  if (auto* p = path_of(path)) p->CubicTo(x1, y1, x2, y2, x3, y3);
+  edit_path(path, [&](PathBuilder& builder) {
+    builder.CubicTo(x1, y1, x2, y2, x3, y3);
+  });
 }
 
 void skity_path_arc_to(skity_path path, float x1, float y1, float x2, float y2,
                        float radius) {
-  if (auto* p = path_of(path)) p->ArcTo(x1, y1, x2, y2, radius);
+  edit_path(path, [&](PathBuilder& builder) {
+    builder.ArcTo(x1, y1, x2, y2, radius);
+  });
 }
 
 void skity_path_close(skity_path path) {
-  if (auto* p = path_of(path)) p->Close();
+  edit_path(path, [](PathBuilder& builder) { builder.Close(); });
 }
 
 void skity_path_add_circle(skity_path path, float x, float y, float radius,
                            skity_path_direction dir) {
-  if (auto* p = path_of(path)) p->AddCircle(x, y, radius, to_dir(dir));
+  if (!(radius > 0)) return;
+  edit_path(path, [&](PathBuilder& builder) {
+    builder.AddCircle(x, y, radius, to_dir(dir));
+  });
 }
 
 void skity_path_add_oval(skity_path path, const skity_rect* oval,
                          skity_path_direction dir) {
-  auto* p = path_of(path);
-  if (p != nullptr && oval != nullptr) {
-    p->AddOval(*reinterpret_cast<const skity::Rect*>(oval), to_dir(dir));
-  }
+  if (!oval) return;
+  edit_path(path, [&](PathBuilder& builder) {
+    builder.AddOval(*reinterpret_cast<const skity::Rect*>(oval), to_dir(dir));
+  });
 }
 
 void skity_path_add_rect(skity_path path, const skity_rect* rect,
                          skity_path_direction dir) {
-  auto* p = path_of(path);
-  if (p != nullptr && rect != nullptr) {
-    p->AddRect(*reinterpret_cast<const skity::Rect*>(rect), to_dir(dir));
-  }
+  if (!rect) return;
+  edit_path(path, [&](PathBuilder& builder) {
+    builder.AddRect(*reinterpret_cast<const skity::Rect*>(rect), to_dir(dir));
+  });
 }
 
 void skity_path_add_round_rect(skity_path path, const skity_rect* rect,
                                float rx, float ry, skity_path_direction dir) {
-  auto* p = path_of(path);
-  if (p != nullptr && rect != nullptr) {
-    p->AddRoundRect(*reinterpret_cast<const skity::Rect*>(rect), rx, ry,
-                    to_dir(dir));
-  }
+  if (!rect || rx < 0 || ry < 0) return;
+  edit_path(path, [&](PathBuilder& builder) {
+    builder.AddRoundRect(*reinterpret_cast<const skity::Rect*>(rect), rx, ry,
+                         to_dir(dir));
+  });
 }
 
 void skity_path_transform(skity_path path, const skity_matrix* matrix) {
-  auto* p = path_of(path);
-  if (p != nullptr && matrix != nullptr) {
-    *p = p->CopyWithMatrix(*reinterpret_cast<const skity::Matrix*>(matrix));
-  }
+  if (!matrix) return;
+  edit_path(path, [&](PathBuilder& builder) {
+    builder.Transform(*reinterpret_cast<const skity::Matrix*>(matrix));
+  });
 }
 
 void skity_path_get_bounds(skity_path path, skity_rect* out_bounds) {
@@ -156,20 +218,13 @@ void skity_path_get_bounds(skity_path path, skity_rect* out_bounds) {
 }
 
 void skity_path_add_path(skity_path path, skity_path src, float dx, float dy) {
-  auto* p = path_of(path);
-  auto* s = path_of(src);
-  if (p != nullptr && s != nullptr) {
-    p->AddPath(*s, dx, dy);
-  }
+  add_path(path, src, skity::Matrix::Translate(dx, dy),
+           SKITY_PATH_ADD_MODE_APPEND);
 }
 
 void skity_path_add_rrect(skity_path path, const skity_rect* rect, float rx,
                           float ry, skity_path_direction dir) {
-  auto* p = path_of(path);
-  if (p != nullptr && rect != nullptr) {
-    p->AddRoundRect(*reinterpret_cast<const skity::Rect*>(rect), rx, ry,
-                    to_dir(dir));
-  }
+  skity_path_add_round_rect(path, rect, rx, ry, dir);
 }
 
 uint32_t skity_path_contains(skity_path path, float x, float y) {
@@ -185,38 +240,31 @@ skity_path_fill_type skity_path_get_fill_type(skity_path path) {
 
 void skity_path_add_path_matrix(skity_path path, skity_path src,
                                 const skity_matrix* matrix) {
-  auto* p = path_of(path);
-  auto* s = path_of(src);
-  if (p != nullptr && s != nullptr && matrix != nullptr) {
-    p->AddPath(*s, *reinterpret_cast<const skity::Matrix*>(matrix));
-  }
+  skity_path_add_path_matrix_with_mode(path, src, matrix,
+                                       SKITY_PATH_ADD_MODE_APPEND);
 }
 
 void skity_path_add_path_with_mode(skity_path path, skity_path src,
                                    skity_path_add_mode mode) {
-  auto* p = path_of(path);
-  auto* s = path_of(src);
-  if (p != nullptr && s != nullptr) {
-    p->AddPath(*s, to_add_mode(mode));
-  }
+  add_path(path, src, skity::Matrix{}, mode);
 }
 
 void skity_path_add_path_matrix_with_mode(skity_path path, skity_path src,
                                           const skity_matrix* matrix,
                                           skity_path_add_mode mode) {
-  auto* p = path_of(path);
-  auto* s = path_of(src);
-  if (p != nullptr && s != nullptr && matrix != nullptr) {
-    p->AddPath(*s, *reinterpret_cast<const skity::Matrix*>(matrix),
-               to_add_mode(mode));
-  }
+  if (!matrix) return;
+  add_path(path, src, *reinterpret_cast<const skity::Matrix*>(matrix), mode);
 }
 
 void skity_path_reverse_add_path(skity_path path, skity_path src) {
-  auto* p = path_of(path);
-  auto* s = path_of(src);
-  if (p != nullptr && s != nullptr) {
-    p->ReverseAddPath(*s);
+  const auto* source = path_of(src);
+  if (!source || source->IsEmpty()) return;
+  auto* dst = writable_path(path);
+  if (!dst) return;
+  if (dst == source) {
+    dst->ReverseAddPath(skity::Path(*source));
+  } else {
+    dst->ReverseAddPath(*source);
   }
 }
 
@@ -336,7 +384,8 @@ skity_convexity_type skity_path_get_convexity_type(skity_path path) {
 }
 
 void skity_path_set_convexity_type(skity_path path, skity_convexity_type type) {
-  if (auto* p = path_of(path)) {
+  // The C API exposes a cache override on the finished path.
+  if (auto* p = writable_path(path)) {
     p->SetConvexityType(static_cast<skity::Path::ConvexityType>(type));
   }
 }
@@ -377,30 +426,30 @@ void skity_path_get_last_move_pt(skity_path path, skity_vec4* out) {
 void skity_path_arc_to_oval(skity_path path, const skity_rect* oval,
                             float start_angle, float sweep_angle,
                             uint32_t force_move_to) {
-  auto* p = path_of(path);
-  if (p != nullptr && oval != nullptr) {
-    p->ArcTo(*reinterpret_cast<const skity::Rect*>(oval), start_angle,
-             sweep_angle, force_move_to != 0u);
-  }
+  if (!oval || oval->right < oval->left || oval->bottom < oval->top) return;
+  edit_path(path, [&](PathBuilder& builder) {
+    builder.ArcTo(*reinterpret_cast<const skity::Rect*>(oval), start_angle,
+                  sweep_angle, force_move_to != 0u);
+  });
 }
 
 void skity_path_arc_to_svg(skity_path path, float rx, float ry,
                            float x_axis_rotate, skity_arc_size large_arc,
                            skity_path_direction sweep, float x, float y) {
-  auto* p = path_of(path);
-  if (p == nullptr) return;
-  p->ArcTo(rx, ry, x_axis_rotate, static_cast<skity::Path::ArcSize>(large_arc),
-           to_dir(sweep), x, y);
+  edit_path(path, [&](PathBuilder& builder) {
+    builder.ArcTo(rx, ry, x_axis_rotate,
+                  static_cast<skity::Path::ArcSize>(large_arc), to_dir(sweep),
+                  x, y);
+  });
 }
 
 void skity_path_add_round_rect_radii(skity_path path, const skity_rect* rect,
                                      const float* radii,
                                      skity_path_direction dir) {
-  auto* p = path_of(path);
-  if (p != nullptr && rect != nullptr && radii != nullptr) {
-    p->AddRoundRect(*reinterpret_cast<const skity::Rect*>(rect), radii,
-                    to_dir(dir));
-  }
+  if (!rect || !radii) return;
+  edit_path(path, [&](PathBuilder& builder) {
+    builder.AddRRect(make_rrect(*rect, radii), to_dir(dir));
+  });
 }
 
 void skity_path_add_round_rect_radii_start(skity_path path,
@@ -408,14 +457,11 @@ void skity_path_add_round_rect_radii_start(skity_path path,
                                            const float* radii,
                                            skity_path_direction dir,
                                            int32_t start_index) {
-  auto* p = path_of(path);
-  if (p == nullptr || rect == nullptr || radii == nullptr || start_index < 0) {
-    return;
-  }
-  skity::RRect rr;
-  rr.SetRectRadii(*reinterpret_cast<const skity::Rect*>(rect),
-                  reinterpret_cast<const skity::Vec2*>(radii));
-  p->AddRRect(rr, to_dir(dir), static_cast<uint32_t>(start_index));
+  if (!rect || !radii || start_index < 0) return;
+  edit_path(path, [&](PathBuilder& builder) {
+    builder.AddRRect(make_rrect(*rect, radii), to_dir(dir),
+                     static_cast<uint32_t>(start_index));
+  });
 }
 
 uint32_t skity_path_get_last_pt(skity_path path, skity_point* out) {
@@ -428,7 +474,7 @@ uint32_t skity_path_get_last_pt(skity_path path, skity_point* out) {
 }
 
 void skity_path_set_last_pt(skity_path path, float x, float y) {
-  if (auto* p = path_of(path)) p->SetLastPt(x, y);
+  edit_path(path, [&](PathBuilder& builder) { builder.SetLastPt(x, y); });
 }
 
 skity_path skity_path_copy_with_matrix(skity_path path,
