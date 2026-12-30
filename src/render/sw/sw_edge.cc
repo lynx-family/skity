@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <utility>
 
+#include "src/geometry/conic.hpp"
+#include "src/geometry/cubic.hpp"
 #include "src/geometry/geometry.hpp"
 #include "src/geometry/math.hpp"
 #include "src/graphic/path_priv.hpp"
@@ -379,44 +381,174 @@ int ClipSegment(const Point& p0, const Point& p1, const Rect& clip,
 
 }  // namespace
 
-int SWEdgeBuilder::BuildEdges(const Path& path, const Rect& clip,
-                              const Rect& scan_bounds) {
+int SWEdgeBuilder::BuildEdges(const Path& path, const Matrix& transform,
+                              const Rect& clip, const Rect& ignore_bounds) {
+  float min_x = std::numeric_limits<float>::infinity();
+  float min_y = std::numeric_limits<float>::infinity();
+  float max_x = -std::numeric_limits<float>::infinity();
+  float max_y = -std::numeric_limits<float>::infinity();
+  bool finite = true;
+  // The bounds of the quad path: a point that is not finite leaves them
+  // empty, as Path::GetBounds() does.
+  const auto grow = [&](const Point& p) {
+    if (!std::isfinite(p.x) || !std::isfinite(p.y)) {
+      finite = false;
+      return;
+    }
+    min_x = std::min(min_x, p.x);
+    min_y = std::min(min_y, p.y);
+    max_x = std::max(max_x, p.x);
+    max_y = std::max(max_y, p.y);
+  };
+  const auto add_quad = [&](const Point quad[3]) {
+    Point mono_x[5];
+    int n = ChopQuadAtYExtrema(quad, mono_x);
+    for (int i = 0; i <= n; i++) {
+      AddQuadInClip(&mono_x[i * 2], clip, ignore_bounds, 0);
+    }
+  };
+
+  // A move that opens no contour is in the quad path, though no edge carries
+  // it. A trailing move is not: Path::Iter, which builds that path, does not
+  // report it.
+  const auto* verb = path.VerbsBegin();
+  const auto* const verbs_stop = path.VerbsEnd();
+  const Point* pts = path.Points();
+  for (; verb != verbs_stop; verb++) {
+    switch (*verb) {
+      case Path::Verb::kMove:
+        if (verb + 1 != verbs_stop && verb[1] == Path::Verb::kClose) {
+          grow(transform * *pts);
+        }
+        pts += 1;
+        break;
+      case Path::Verb::kLine:
+        pts += 1;
+        break;
+      case Path::Verb::kQuad:
+      case Path::Verb::kConic:
+        pts += 2;
+        break;
+      case Path::Verb::kCubic:
+        pts += 3;
+        break;
+      case Path::Verb::kClose:
+      case Path::Verb::kDone:
+        break;
+    }
+  }
+
+  // Where the quad path stands, the start of its next segment: the point
+  // the previous segment ended with, which need not be the point the path
+  // holds there (a cubic's last piece ends on its evaluated end point).
+  Point current;
   PathEdgeIter iter(path);
-  while (auto e = iter.next()) {
+  while (true) {
+    auto e = iter.next();
+    if (!e || !finite) {
+      break;
+    }
+    const Point* src = e.points;
+    if (e.is_new_contour) {
+      current = transform * src[0];
+      grow(current);
+    }
     switch (e.edge) {
       case PathEdgeIter::Edge::kLine: {
-        Point line[2] = {ToPoint(e.GetPoint2D(0)), ToPoint(e.GetPoint2D(1))};
-        AddLine(line, clip, scan_bounds);
+        const Point line[2] = {current, transform * src[1]};
+        grow(line[1]);
+        if (finite) {
+          AddLine(line, clip, ignore_bounds);
+        }
+        current = line[1];
         break;
       }
       case PathEdgeIter::Edge::kQuad: {
-        Point quad[3] = {ToPoint(e.GetPoint2D(0)), ToPoint(e.GetPoint2D(1)),
-                         ToPoint(e.GetPoint2D(2))};
-        Point mono_x[5];
-        int n = ChopQuadAtYExtrema(quad, mono_x);
-        for (int i = 0; i <= n; i++) {
-          this->AddQuadInClip(&mono_x[i * 2], clip, scan_bounds, 0);
+        const Point quad[3] = {current, transform * src[1], transform * src[2]};
+        grow(quad[1]);
+        grow(quad[2]);
+        if (finite) {
+          add_quad(quad);
         }
+        current = quad[2];
+        break;
+      }
+      case PathEdgeIter::Edge::kConic: {
+        // The two quads Stroke::QuadPath makes of it, chopped before the
+        // transform so that they match its points.
+        const Vec2 conic_pts[3] = {Vec2{src[0]}, Vec2{src[1]}, Vec2{src[2]}};
+        Conic conic;
+        conic.Set(conic_pts, iter.conicWeight());
+        Point points[5];
+        conic.ChopIntoQuadsPOW2(points, 1);
+        Point quad[5] = {current, {}, {}, {}, {}};
+        for (int i = 1; i < 5; i++) {
+          quad[i] = transform * points[i];
+          grow(quad[i]);
+        }
+        if (finite) {
+          add_quad(&quad[0]);
+          add_quad(&quad[2]);
+        }
+        current = quad[4];
+        break;
+      }
+      case PathEdgeIter::Edge::kCubic: {
+        const Vec2 cubic_pts[4] = {Vec2{src[0]}, Vec2{src[1]}, Vec2{src[2]},
+                                   Vec2{src[3]}};
+        Cubic cubic(cubic_pts[0], cubic_pts[1], cubic_pts[2], cubic_pts[3]);
+        // Every piece starts where the previous one ended.
+        Point quad[3] = {current, {}, {}};
+        for (const auto& q : cubic.ToQuads()) {
+          quad[1] = transform * Point{q[1].x, q[1].y, 0.f, 1.f};
+          quad[2] = transform * Point{q[2].x, q[2].y, 0.f, 1.f};
+          grow(quad[1]);
+          grow(quad[2]);
+          if (!finite) {
+            break;
+          }
+          add_quad(quad);
+          quad[0] = quad[2];
+        }
+        current = quad[0];
         break;
       }
       default:
         break;
     }
   }
-  return edges_.size();
+
+  bounds_ = Rect::MakeEmpty();
+  if (finite && min_x <= max_x) {
+    bounds_ = Rect::MakeLTRB(min_x, min_y, max_x, max_y);
+  }
+  return finite ? static_cast<int>(edges_.size()) : 0;
+}
+
+void SWEdgeBuilder::DiscardEdgesOutside(const Rect& scan_bounds) {
+  // A quad edge carries the rows it spans in its own fields.
+  const auto outside = [&](const SWEdge* edge) {
+    if (edge->curve_count == 0) {
+      return edge->CanBeIgnored(scan_bounds, edge->upper_y, edge->lower_y);
+    }
+    const auto* quad = static_cast<const SWQuadEdge*>(edge);
+    return edge->CanBeIgnored(scan_bounds, quad->q_first_y, quad->q_last_y);
+  };
+  edges_.erase(std::remove_if(edges_.begin(), edges_.end(), outside),
+               edges_.end());
 }
 
 void SWEdgeBuilder::AddLine(const Point pts[2], const Rect& clip,
-                            const Rect& scan_bounds) {
+                            const Rect& ignore_bounds) {
   // The common case keeps the original points untouched.
   if (InsideRect(pts[0], clip) && InsideRect(pts[1], clip)) {
-    PushLine(pts[0], pts[1], scan_bounds);
+    PushLine(pts[0], pts[1], ignore_bounds);
     return;
   }
   Point seg[4];
   const int count = ClipSegment(pts[0], pts[1], clip, seg);
   for (int i = 1; i < count; i++) {
-    PushLine(seg[i - 1], seg[i], scan_bounds);
+    PushLine(seg[i - 1], seg[i], ignore_bounds);
   }
 }
 
@@ -437,20 +569,20 @@ SWQuadEdge* SWEdgeBuilder::AllocQuad() {
 }
 
 void SWEdgeBuilder::PushLine(const Point& p0, const Point& p1,
-                             const Rect& scan_bounds) {
+                             const Rect& ignore_bounds) {
   SWEdge edge{};
   if (edge.SetLine(p0, p1) &&
-      !edge.CanBeIgnored(scan_bounds, edge.upper_y, edge.lower_y)) {
+      !edge.CanBeIgnored(ignore_bounds, edge.upper_y, edge.lower_y)) {
     SWEdge* slot = AllocLine();
     *slot = edge;
     edges_.push_back(slot);
   }
 }
 
-void SWEdgeBuilder::AddQuad(const Point pts[3], const Rect& scan_bounds) {
+void SWEdgeBuilder::AddQuad(const Point pts[3], const Rect& ignore_bounds) {
   SWQuadEdge edge{};
   if (edge.SetQuad(pts) &&
-      !edge.CanBeIgnored(scan_bounds, edge.q_first_y, edge.q_last_y)) {
+      !edge.CanBeIgnored(ignore_bounds, edge.q_first_y, edge.q_last_y)) {
     SWQuadEdge* slot = AllocQuad();
     *slot = edge;
     edges_.push_back(slot);
@@ -464,7 +596,7 @@ void SWEdgeBuilder::AddQuad(const Point pts[3], const Rect& scan_bounds) {
 // preserved. Only curves beyond the fixed point range pay for this; the depth
 // cap hands the last straddling piece over as its chord.
 void SWEdgeBuilder::AddQuadInClip(const Point pts[3], const Rect& clip,
-                                  const Rect& scan_bounds, int depth) {
+                                  const Rect& ignore_bounds, int depth) {
   constexpr int kMaxDepth = 16;
 
   // The curve stays inside the convex hull of its control points.
@@ -484,7 +616,7 @@ void SWEdgeBuilder::AddQuadInClip(const Point pts[3], const Rect& clip,
 
   if (left >= clip.Left() && right <= clip.Right() && top >= clip.Top() &&
       bottom <= clip.Bottom()) {
-    AddQuad(pts, scan_bounds);
+    AddQuad(pts, ignore_bounds);
     return;
   }
   if (bottom <= clip.Top() || top >= clip.Bottom()) {
@@ -496,18 +628,18 @@ void SWEdgeBuilder::AddQuadInClip(const Point pts[3], const Rect& clip,
     const float x = right <= clip.Left() ? clip.Left() : clip.Right();
     const Point edge[2] = {Point{x, pts[0].y, 0.f, 1.f},
                            Point{x, pts[2].y, 0.f, 1.f}};
-    AddLine(edge, clip, scan_bounds);
+    AddLine(edge, clip, ignore_bounds);
     return;
   }
   if (depth >= kMaxDepth) {
     const Point chord[2] = {pts[0], pts[2]};
-    AddLine(chord, clip, scan_bounds);
+    AddLine(chord, clip, ignore_bounds);
     return;
   }
   Point halves[5];
   QuadCoeff::ChopQuadAt(pts, halves, 0.5f);
-  AddQuadInClip(halves, clip, scan_bounds, depth + 1);
-  AddQuadInClip(halves + 2, clip, scan_bounds, depth + 1);
+  AddQuadInClip(halves, clip, ignore_bounds, depth + 1);
+  AddQuadInClip(halves + 2, clip, ignore_bounds, depth + 1);
 }
 
 }  // namespace skity

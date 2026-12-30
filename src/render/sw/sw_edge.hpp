@@ -7,6 +7,7 @@
 #define SRC_RENDER_SW_SW_EDGE_HPP
 
 #include <memory>
+#include <skity/geometry/matrix.hpp>
 #include <skity/graphic/color.hpp>
 #include <skity/graphic/path.hpp>
 #include <vector>
@@ -86,22 +87,37 @@ struct SWQuadEdge : public SWEdge {
 
 class SWEdgeBuilder {
  public:
-  // Builds the edges of `path` that reach `scan_bounds`. Geometry outside
-  // `clip`, the range the 16.16 fixed point edges can hold, is clipped to it
-  // in float, before the conversion would overflow: the parts left and right
-  // of it are folded onto its side boundaries, so every scanline keeps the
-  // same winding. Edges inside it are built exactly as they were.
-  int BuildEdges(const Path& path, const Rect& clip, const Rect& scan_bounds);
+  // Builds the edges of `path` under `transform` in a single pass, turning
+  // conics and cubics into quads the way Stroke::QuadPath does, and collects
+  // the bounds of the transformed points into GetBounds(): the points of the
+  // quad path a two-pass build would have made, empty when one is not
+  // finite.
+  //
+  // Geometry outside `clip`, the range the 16.16 fixed point edges can hold,
+  // is clipped to it in float, before the conversion would overflow: the
+  // parts left and right of it are folded onto its side boundaries, so every
+  // scanline keeps the same winding. Edges inside it are built exactly as
+  // they were.
+  //
+  // Edges entirely outside `ignore_bounds`, any range holding the scan
+  // bounds, are not built; the scan bounds themselves are only known after
+  // the pass, so DiscardEdgesOutside() narrows the rest.
+  int BuildEdges(const Path& path, const Matrix& transform, const Rect& clip,
+                 const Rect& ignore_bounds);
+  // Drops the built edges that do not reach `scan_bounds`.
+  void DiscardEdgesOutside(const Rect& scan_bounds);
+  // The bounds collected by the last BuildEdges().
+  const Rect& GetBounds() const { return bounds_; }
   // The built edges. They live in the builder's storage and stay valid as
   // long as it does.
   std::vector<SWEdge*>& GetEdges() { return edges_; }
 
  private:
-  void AddLine(const Point pts[2], const Rect& clip, const Rect& scan_bounds);
-  void PushLine(const Point& p0, const Point& p1, const Rect& scan_bounds);
-  void AddQuad(const Point pts[3], const Rect& scan_bounds);
+  void AddLine(const Point pts[2], const Rect& clip, const Rect& ignore_bounds);
+  void PushLine(const Point& p0, const Point& p1, const Rect& ignore_bounds);
+  void AddQuad(const Point pts[3], const Rect& ignore_bounds);
   void AddQuadInClip(const Point pts[3], const Rect& clip,
-                     const Rect& scan_bounds, int depth);
+                     const Rect& ignore_bounds, int depth);
 
   // Line and quad edges are allocated in blocks of this many, so a path
   // pays one allocation per block instead of one per edge.
@@ -114,6 +130,7 @@ class SWEdgeBuilder {
   std::vector<std::unique_ptr<SWQuadEdge[]>> quad_blocks_;
   size_t quad_count_ = 0;
   std::vector<SWEdge*> edges_;
+  Rect bounds_ = Rect::MakeEmpty();
 };
 
 }  // namespace skity
