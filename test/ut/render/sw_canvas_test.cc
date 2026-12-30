@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <skity/effect/color_filter.hpp>
 #include <skity/effect/image_filter.hpp>
 #include <skity/effect/shader.hpp>
@@ -25,6 +26,7 @@
 #include <skity/text/text_blob.hpp>
 #include <skity/text/typeface.hpp>
 #include <thread>
+#include <vector>
 
 #include "src/graphic/color_priv.hpp"
 #include "src/graphic/path_priv.hpp"
@@ -1060,9 +1062,9 @@ TEST(SWCanvas, PathEdgesCloseEachContourAndSkipEmptyEdges) {
   skity::SWEdgeBuilder empty;
   skity::Path path;
   const auto bounds = skity::Rect::MakeWH(64.f, 64.f);
-  EXPECT_EQ(empty.BuildEdges(path, bounds, bounds), 0);
+  EXPECT_EQ(empty.BuildEdges(path, skity::Matrix{}, bounds, bounds), 0);
   path.MoveTo(1, 1).Close().MoveTo(2, 2);
-  EXPECT_EQ(empty.BuildEdges(path, bounds, bounds), 0);
+  EXPECT_EQ(empty.BuildEdges(path, skity::Matrix{}, bounds, bounds), 0);
 
   for (bool explicit_close : {false, true}) {
     SCOPED_TRACE(explicit_close);
@@ -1084,7 +1086,7 @@ TEST(SWCanvas, PathEdgesCloseEachContourAndSkipEmptyEdges) {
     }
     path.MoveTo(60, 60);
     skity::SWEdgeBuilder builder;
-    ASSERT_EQ(builder.BuildEdges(path, bounds, bounds), 7);
+    ASSERT_EQ(builder.BuildEdges(path, skity::Matrix{}, bounds, bounds), 7);
     const auto& edges = builder.GetEdges();
     EXPECT_EQ(edges[0]->winding, 1);
     EXPECT_EQ(edges[1]->winding, -1);
@@ -1142,7 +1144,8 @@ TEST(SWCanvas, PathEdgesOfALineAreClippedToTheFixedPointRange) {
     skity::Path path;
     path.MoveTo(-681.2421875f, -100000.f).LineTo(881.2578125f, 100000.f);
     skity::SWEdgeBuilder builder;
-    ASSERT_EQ(builder.BuildEdges(path, kEdgeRange, kEdgeRange), 2);
+    ASSERT_EQ(builder.BuildEdges(path, skity::Matrix{}, kEdgeRange, kEdgeRange),
+              2);
     const auto& edges = builder.GetEdges();
     ExpectPiece(*edges[0], 17412 * 256, kLeft, kRight, 512, 1);
     // x where it crosses y = 0.
@@ -1156,7 +1159,8 @@ TEST(SWCanvas, PathEdgesOfALineAreClippedToTheFixedPointRange) {
     skity::Path path;
     path.MoveTo(5000.f, -100.f).LineTo(6000.f, 300.f);
     skity::SWEdgeBuilder builder;
-    ASSERT_EQ(builder.BuildEdges(path, kEdgeRange, kEdgeRange), 2);
+    ASSERT_EQ(builder.BuildEdges(path, skity::Matrix{}, kEdgeRange, kEdgeRange),
+              2);
     const auto& edges = builder.GetEdges();
     ExpectPiece(*edges[0], kRight, SWIntToFixed(-100), SWIntToFixed(300), 0, 1);
     ExpectPiece(*edges[1], kRight, SWIntToFixed(-100), SWIntToFixed(300), 0,
@@ -1170,7 +1174,8 @@ TEST(SWCanvas, PathEdgesOfALineAreClippedToTheFixedPointRange) {
     skity::Path path;
     path.MoveTo(4000.f, -100.f).LineTo(4100.f, 100.f);
     skity::SWEdgeBuilder builder;
-    ASSERT_EQ(builder.BuildEdges(path, kEdgeRange, kEdgeRange), 4);
+    ASSERT_EQ(builder.BuildEdges(path, skity::Matrix{}, kEdgeRange, kEdgeRange),
+              4);
     const auto& edges = builder.GetEdges();
     ExpectPiece(*edges[0], SWIntToFixed(4000), SWIntToFixed(-100),
                 SWIntToFixed(90), SW_Fixed1 / 2, 1);
@@ -1187,7 +1192,8 @@ TEST(SWCanvas, PathEdgesOfALineAreClippedToTheFixedPointRange) {
     skity::Path path;
     path.MoveTo(-5985.f, 0.f).LineTo(6615.f, 105.f);
     skity::SWEdgeBuilder builder;
-    ASSERT_EQ(builder.BuildEdges(path, kEdgeRange, kEdgeRange), 6);
+    ASSERT_EQ(builder.BuildEdges(path, skity::Matrix{}, kEdgeRange, kEdgeRange),
+              6);
     const auto& edges = builder.GetEdges();
     const SWFixed kEnter = SWIntToFixed(15) + 3 * SW_FixedQuarter;
     const SWFixed kLeave = SWIntToFixed(84);
@@ -1205,7 +1211,8 @@ TEST(SWCanvas, PathEdgesOfALineAreClippedToTheFixedPointRange) {
     skity::Path path;
     path.MoveTo(-6000.f, -5000.f).LineTo(6000.f, -4100.f);
     skity::SWEdgeBuilder builder;
-    EXPECT_EQ(builder.BuildEdges(path, kEdgeRange, kEdgeRange), 0);
+    EXPECT_EQ(builder.BuildEdges(path, skity::Matrix{}, kEdgeRange, kEdgeRange),
+              0);
   }
 }
 
@@ -1249,7 +1256,8 @@ TEST(SWCanvas, PathEdgesBeyondAStorageBlockFillCorrectly) {
     stroke.QuadPath(*path, &quads);
     skity::SWEdgeBuilder builder;
     const skity::Rect bounds = skity::Rect::MakeWH(500.f, 500.f);
-    const int count = builder.BuildEdges(quads, bounds, bounds);
+    const int count =
+        builder.BuildEdges(quads, skity::Matrix{}, bounds, bounds);
     const auto& edges = builder.GetEdges();
     ASSERT_EQ(count, static_cast<int>(edges.size()));
     ASSERT_GT(count, 128);
@@ -1335,7 +1343,8 @@ TEST(SWCanvas, PathEdgesOfAHugeQuadStayOnTheCurve) {
   skity::Path path;
   path.MoveTo(-200000.f, 100000.f).QuadTo(0.f, -100000.f, 200000.f, 100000.f);
   skity::SWEdgeBuilder builder;
-  const int count = builder.BuildEdges(path, kEdgeRange, kEdgeRange);
+  const int count =
+      builder.BuildEdges(path, skity::Matrix{}, kEdgeRange, kEdgeRange);
   auto& edges = builder.GetEdges();
   ASSERT_GT(count, 0);
 
@@ -1395,6 +1404,182 @@ TEST(SWCanvas, PathEdgesOfAHugeQuadStayOnTheCurve) {
 // and nothing outside it: its scan bounds convert without overflow, and the
 // scan never runs past the edges. Rasterized without clip bounds, as the A8
 // drawable does.
+namespace {
+
+void ExpectSameSpans(const std::vector<skity::Span>& actual,
+                     const std::vector<skity::Span>& expected) {
+  ASSERT_EQ(actual.size(), expected.size());
+  for (size_t i = 0; i < expected.size(); i++) {
+    EXPECT_EQ(actual[i].x, expected[i].x) << "span " << i;
+    EXPECT_EQ(actual[i].y, expected[i].y) << "span " << i;
+    EXPECT_EQ(actual[i].len, expected[i].len) << "span " << i;
+    EXPECT_EQ(actual[i].cover, expected[i].cover) << "span " << i;
+  }
+}
+
+void ExpectSameBounds(const skity::Rect& actual, const skity::Rect& expected) {
+  EXPECT_EQ(actual.Left(), expected.Left());
+  EXPECT_EQ(actual.Top(), expected.Top());
+  EXPECT_EQ(actual.Right(), expected.Right());
+  EXPECT_EQ(actual.Bottom(), expected.Bottom());
+}
+
+// Rasterizing `path` under `transform` in a single pass gives the spans and
+// the bounds of the quad path a two-pass version built: Stroke::QuadPath,
+// CopyWithMatrix and GetBounds(), rasterized as it is. Returns whether the
+// path rasterized anything.
+bool ExpectQuadPathMatch(const skity::Path& path,
+                         const skity::Matrix& transform,
+                         const skity::Rect& clip) {
+  skity::SWRaster single;
+  single.RastePath(path, transform, clip);
+
+  skity::Paint paint;
+  skity::Stroke stroke(paint);
+  skity::Path quad_path;
+  stroke.QuadPath(path, &quad_path);
+  const skity::Path transformed = quad_path.CopyWithMatrix(transform);
+  skity::SWRaster reference;
+  reference.RastePath(transformed, skity::Matrix{}, clip);
+
+  ExpectSameSpans(single.CurrentSpans(), reference.CurrentSpans());
+  const skity::Rect expected = transformed.GetBounds();
+  const skity::Rect bounds = single.GetBounds();
+  EXPECT_EQ(bounds.Left(), std::floor(expected.Left()));
+  EXPECT_EQ(bounds.Top(), std::floor(expected.Top()));
+  EXPECT_EQ(bounds.Right(), std::ceil(expected.Right()));
+  EXPECT_EQ(bounds.Bottom(), std::ceil(expected.Bottom()));
+  ExpectSameBounds(bounds, reference.GetBounds());
+  return !single.CurrentSpans().empty();
+}
+
+}  // namespace
+
+TEST(SWCanvas, TransformedPathMatchesItsTransformedQuadPath) {
+  const skity::Rect clip = skity::Rect::MakeWH(120.f, 90.f);
+
+  // A closed contour, an open one, and a closing edge back to the start.
+  skity::Path rect;
+  rect.AddRect(skity::Rect::MakeXYWH(10.25f, 20.5f, 30.f, 40.f));
+  skity::Path polyline;
+  polyline.MoveTo(5, 5).LineTo(40, 7).LineTo(30, 50).LineTo(12, 20);
+  // Curves, with their y extrema inside.
+  skity::Path quad;
+  quad.MoveTo(10, 50).QuadTo(30, -20, 50, 50);
+  skity::Path circle;
+  circle.AddCircle(40.f, 40.f, 30.f);
+  skity::Path conic;
+  conic.MoveTo(10, 60).ConicTo(40, -10, 70, 60, 0.7f);
+  skity::Path cubic;
+  cubic.MoveTo(5, 60).CubicTo(20, -20, 60, 120, 80, 10);
+  skity::Path round_rect;
+  round_rect.AddRoundRect(skity::Rect::MakeXYWH(5.f, 5.f, 60.f, 40.f), 8.f,
+                          8.f);
+  // A contour without segments keeps its point in the bounds; a trailing
+  // move does not.
+  skity::Path empty_contour;
+  empty_contour.MoveTo(5, 5).Close().MoveTo(20, 20).LineTo(40, 30).LineTo(25,
+                                                                          45);
+  skity::Path trailing_move;
+  trailing_move.MoveTo(5, 5).LineTo(40, 10).MoveTo(100, 100);
+  skity::Path empty_only;
+  empty_only.MoveTo(5, 5).Close();
+  skity::Path move_only;
+  move_only.MoveTo(5, 5);
+  // Reaching outside the clip, and beyond the fixed point range.
+  skity::Path off_clip;
+  off_clip.MoveTo(-200, -100).LineTo(300, 50).LineTo(50, 400);
+  skity::Path huge;
+  huge.MoveTo(-681.2421875f, -100000.f).LineTo(881.2578125f, 100000.f).Close();
+  // Every kind of segment in one path, closed and open.
+  skity::Path mixed;
+  mixed.MoveTo(10, 70)
+      .LineTo(30, 10)
+      .ConicTo(50, -20, 70, 30, 0.6f)
+      .CubicTo(90, 70, 40, 110, 20, 70)
+      .Close()
+      .MoveTo(60, 80)
+      .QuadTo(80, 60, 110, 85);
+  skity::Path horizontal;
+  horizontal.MoveTo(5, 5).LineTo(50, 5);
+  skity::Path infinite;
+  infinite.MoveTo(5, 5).LineTo(std::numeric_limits<float>::infinity(), 20.f);
+  skity::Path infinite_start;
+  infinite_start.MoveTo(5.f, std::numeric_limits<float>::infinity())
+      .LineTo(50, 20);
+
+  const std::vector<skity::Path> paths = {
+      rect,      polyline,      quad,          circle,        conic,
+      cubic,     round_rect,    empty_contour, trailing_move, empty_only,
+      move_only, off_clip,      huge,          mixed,         horizontal,
+      infinite,  infinite_start};
+  skity::Matrix skew(1.f);
+  skew[1][0] = 0.2f;
+  skew[0][1] = -0.1f;
+  skew[3][0] = 5.f;
+  skew[3][1] = 2.f;
+  const std::vector<skity::Matrix> transforms = {
+      skity::Matrix{}, skity::Matrix::Translate(0.5f, -3.25f),
+      skity::Matrix::Translate(7.f, 11.f) * skity::Matrix::Scale(2.f, 0.5f),
+      skity::Matrix::RotateDeg(30.f, skity::Vec2{20.f, 20.f}), skew};
+
+  // Cases that rasterized something, so the comparison is not vacuous.
+  int filled = 0;
+  for (size_t i = 0; i < paths.size(); i++) {
+    for (const skity::Matrix& transform : transforms) {
+      SCOPED_TRACE(testing::Message() << "path " << i);
+      filled += ExpectQuadPathMatch(paths[i], transform, clip);
+    }
+  }
+  EXPECT_GT(filled, 50);
+
+  // Cubics at coordinates that do not come out exact: the quad path goes on
+  // from the evaluated end of a cubic's last piece, a rounding step away
+  // from the point the path holds there, and the coverage of an edge pixel
+  // can differ by one level. Every kind of segment takes such a start.
+  skity::Path cubic_after_cubic;
+  cubic_after_cubic.MoveTo(-101.081085f, -64.5945892f)
+      .CubicTo(215.135132f, 275.405396f, 3.78378296f, -145.675674f,
+               -86.4864883f, 68.9189148f)
+      .CubicTo(251.351349f, 67.2973022f, 182.702698f, 108.918915f, 14.5945892f,
+               262.972961f)
+      .CubicTo(28.1081085f, -197.027023f, 188.648651f, 52.1621552f,
+               -74.5945969f, 162.972961f)
+      .Close();
+  skity::Path line_and_quad_after_cubic;
+  line_and_quad_after_cubic.MoveTo(331.891907f, 76.4864807f)
+      .CubicTo(68.6486511f, 247.83783f, 30.2702637f, -177.567566f, -124.864868f,
+               88.9189148f)
+      .QuadTo(195.675659f, -172.16217f, 196.216217f, 128.918915f)
+      .CubicTo(257.297302f, 326.216187f, 136.756744f, -8.37838745f, 297.297302f,
+               -53.2432404f)
+      .ConicTo(-43.783783f, 312.702698f, 298.378357f, -181.891891f, 0.6f)
+      .CubicTo(-176.75676f, -62.4324341f, 273.513519f, 212.702698f, 334.594604f,
+               64.0540466f)
+      .LineTo(201.081085f, -140.810806f)
+      .Close();
+  skity::Path conic_after_cubic;
+  conic_after_cubic.MoveTo(339.729736f, 14.0540466f)
+      .CubicTo(320.810791f, 18.9189148f, 206.756744f, -49.7297363f, 179.189178f,
+               327.027039f)
+      .QuadTo(-168.378372f, -96.216217f, 214.864868f, -17.8378448f)
+      .CubicTo(118.108093f, 90.8108215f, -173.24324f, 333.513489f, 326.756775f,
+               234.594574f)
+      .ConicTo(286.216217f, 14.5945892f, -134.864868f, -32.4324341f, 0.6f)
+      .CubicTo(-101.891891f, -83.783783f, -42.9729767f, -78.9189224f,
+               -165.675674f, 38.3783722f)
+      .LineTo(-46.216217f, 51.8918915f)
+      .Close();
+  skity::Matrix scaled = skity::Matrix::Scale(1.88336f, 1.88336f);
+  scaled[3][0] = 376.568f;
+  scaled[3][1] = 292.01f;
+  for (const skity::Path& path :
+       {cubic_after_cubic, line_and_quad_after_cubic, conic_after_cubic}) {
+    EXPECT_TRUE(
+        ExpectQuadPathMatch(path, scaled, skity::Rect::MakeWH(1000.f, 1000.f)));
+  }
+}
+
 TEST(SWCanvas, RasterOfPathsBeyondTheFixedRangeStaysInsideIt) {
   const auto raster_rows = [](const skity::Rect& rect) {
     skity::Path path;

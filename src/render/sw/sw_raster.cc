@@ -9,7 +9,6 @@
 #include <cassert>
 #include <cmath>
 #include <cstddef>
-#include <skity/geometry/stroke.hpp>
 
 #include "src/logging.hpp"
 #include "src/render/sw/sw_coverage_row_buffer.hpp"
@@ -590,12 +589,32 @@ void SWRaster::RastePath(Path const& path, Matrix const& transform,
                          const Rect& clip_bounds) {
   SKITY_TRACE_EVENT(SWRaster_RastePath);
 
-  Paint paint;
-  Stroke stroke(paint);
-  Path quad;
-  stroke.QuadPath(path, &quad);
-  Path transformed_path = quad.CopyWithMatrix(Matrix(transform));
-  Rect scan_bounds = transformed_path.GetBounds();
+  // Edges are 16.16 fixed point built through a x256 step, and the slopes
+  // and curve coefficients double the coordinates once more, so a coordinate
+  // beyond 4095px from the origin wraps. Clip the edges to that range, grown
+  // to hold the clip bounds: it holds the scan bounds, which are only known
+  // once the path has been walked, and a clip reaching beyond the range makes
+  // no difference since the scan clamps to it anyway. Paths inside the range
+  // are built as they are.
+  // The range never grows past what a coordinate can hold: a path reaching
+  // beyond it is clipped there.
+  constexpr float kMaxEdgeCoord = 4095.f;
+  constexpr float kMaxFixedCoord = SWEdge::kMaxCoord;
+  const Rect clip = Rect::MakeLTRB(
+      std::floor(clip_bounds.Left()), std::floor(clip_bounds.Top()),
+      std::ceil(clip_bounds.Right()), std::ceil(clip_bounds.Bottom()));
+  const Rect edge_clip = Rect::MakeLTRB(
+      std::max(-kMaxFixedCoord, std::min(-kMaxEdgeCoord, clip.Left())),
+      std::max(-kMaxFixedCoord, std::min(-kMaxEdgeCoord, clip.Top())),
+      std::min(kMaxFixedCoord, std::max(kMaxEdgeCoord, clip.Right())),
+      std::min(kMaxFixedCoord, std::max(kMaxEdgeCoord, clip.Bottom())));
+
+  // One pass over the path builds its edges and collects its bounds. Edges
+  // missing the clip bounds miss the scan bounds too, which are narrowed to
+  // once they are known.
+  SWEdgeBuilder builder;
+  const int count = builder.BuildEdges(path, transform, edge_clip, clip);
+  Rect scan_bounds = builder.GetBounds();
   bounds_ = Rect::MakeLTRB(
       std::floor(scan_bounds.Left()), std::floor(scan_bounds.Top()),
       std::ceil(scan_bounds.Right()), std::ceil(scan_bounds.Bottom()));
@@ -606,28 +625,12 @@ void SWRaster::RastePath(Path const& path, Matrix const& transform,
   scan_bounds = Rect::MakeLTRB(
       std::floor(scan_bounds.Left()), std::floor(scan_bounds.Top()),
       std::ceil(scan_bounds.Right()), std::ceil(scan_bounds.Bottom()));
-  if (scan_bounds.IsEmpty()) {
+  if (scan_bounds.IsEmpty() || count == 0) {
     return;
   }
-
-  SWEdgeBuilder builder;
-  // Edges are 16.16 fixed point built through a x256 step, and the slopes
-  // and curve coefficients double the coordinates once more, so a coordinate
-  // beyond 4095px from the origin wraps. Clip the edges to that range, grown
-  // to hold the scan bounds for a surface larger than it; the scan clamps
-  // them to the clip anyway. Paths inside the range are built as they are.
-  // The range never grows past what a coordinate can hold: a path reaching
-  // beyond it is clipped there.
-  constexpr float kMaxEdgeCoord = 4095.f;
-  constexpr float kMaxFixedCoord = SWEdge::kMaxCoord;
-  Rect edge_clip = Rect::MakeLTRB(
-      std::max(-kMaxFixedCoord, std::min(-kMaxEdgeCoord, scan_bounds.Left())),
-      std::max(-kMaxFixedCoord, std::min(-kMaxEdgeCoord, scan_bounds.Top())),
-      std::min(kMaxFixedCoord, std::max(kMaxEdgeCoord, scan_bounds.Right())),
-      std::min(kMaxFixedCoord, std::max(kMaxEdgeCoord, scan_bounds.Bottom())));
-  int count = builder.BuildEdges(transformed_path, edge_clip, scan_bounds);
+  builder.DiscardEdgesOutside(scan_bounds);
   auto& edges = builder.GetEdges();
-  if (count == 0) {
+  if (edges.empty()) {
     return;
   }
   SWEdge head;
