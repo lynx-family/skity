@@ -67,8 +67,37 @@ class CoverageRowBuffer {
   bool HasPendingRow() const { return curr_y_ != SW_NaN32; }
 
  private:
+  // Appends the pending row's direct runs to spans_. A row's few runs go
+  // one by one; a long list goes through insert(), whose single memmove
+  // beats the per-run capacity checks.
+  void AppendDirectRuns() {
+    if (direct_runs_.size() <= 8) {
+      for (const Span& run : direct_runs_) {
+        spans_.push_back(run);
+      }
+    } else {
+      spans_.insert(spans_.end(), direct_runs_.begin(), direct_runs_.end());
+    }
+  }
   // Flushes the pending row (if any) and makes the buffers ready for row y.
-  void SwitchRow(int y);
+  // Defined here so that the common row, made of direct runs only, is
+  // flushed inline; a row with dense coverage takes EndDenseRow().
+  void SwitchRow(int y) {
+    if (curr_y_ != SW_NaN32) {
+      if (max_x_ <= min_x_) {
+        AppendDirectRuns();
+        direct_runs_.clear();
+        direct_lo_ = 0;
+        direct_hi_ = 0;
+      } else {
+        EndDenseRow();
+      }
+    }
+    curr_y_ = y;
+  }
+  // The slow path of SwitchRow: flushes a row with dense coverage and
+  // clears its dirty extent.
+  void EndDenseRow();
   // Coalesces the pending row into spans_.
   void FlushRow();
   // Emits a direct run, merging into the previous span when adjacent.
