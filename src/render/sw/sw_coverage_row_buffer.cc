@@ -139,20 +139,17 @@ std::vector<Span> CoverageRowBuffer::TakeSpans() {
   return std::move(spans_);
 }
 
-void CoverageRowBuffer::SwitchRow(int y) {
-  if (curr_y_ != SW_NaN32) {
-    FlushRow();
-    direct_runs_.clear();
-    direct_lo_ = 0;
-    direct_hi_ = 0;
-    // Clear only the dirty extent so the next row starts at zero.
-    for (int32_t i = min_x_; i < max_x_; i++) {
-      row_[i] = 0;
-    }
-    min_x_ = width_;
-    max_x_ = 0;
+void CoverageRowBuffer::EndDenseRow() {
+  FlushRow();
+  direct_runs_.clear();
+  direct_lo_ = 0;
+  direct_hi_ = 0;
+  // Clear only the dirty extent so the next row starts at zero.
+  for (int32_t i = min_x_; i < max_x_; i++) {
+    row_[i] = 0;
   }
-  curr_y_ = y;
+  min_x_ = width_;
+  max_x_ = 0;
 }
 
 void CoverageRowBuffer::EmitSpan(int x, int y, int len, uint8_t cover) {
@@ -179,7 +176,7 @@ void CoverageRowBuffer::FlushRow() {
   // fills) are appended in bulk; merging into spans_ is impossible across
   // rows.
   if (max_x_ <= min_x_) {
-    spans_.insert(spans_.end(), direct_runs_.begin(), direct_runs_.end());
+    AppendDirectRuns();
     return;
   }
   size_t run_index = 0;
