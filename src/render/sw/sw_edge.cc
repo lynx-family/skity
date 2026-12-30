@@ -71,22 +71,25 @@ bool SWEdge::UpdateLine(SWFixed x0, SWFixed y0, SWFixed x1, SWFixed y1,
   return true;
 }
 
+// The scan bound converts like the edges' y. Beyond the coordinate range
+// the conversion overflows, and no representable edge reaches such a bound,
+// so it becomes the `beyond` limit instead.
+static SWFixed ScanBoundToFixed(float value, SWFixed beyond) {
+  if (!(std::abs(value) <= SWEdge::kMaxCoord)) {
+    return beyond;
+  }
+  const int accuracy = SWEdge::kDefaultAccuracy;
+  const int multiplier = (1 << SWEdge::kDefaultAccuracy);
+  return SWEdge::SnapY(SWFDot6ToFixed(SkScalarToFDot6(value * multiplier)) >>
+                       accuracy);
+}
+
 bool SWEdge::CanBeIgnored(const Rect& scan_bounds, SWFixed y0,
                           SWFixed y1) const {
-  const int accuracy = kDefaultAccuracy;
-  const int multiplier = (1 << kDefaultAccuracy);
-  SWFixed start_y =
-      SnapY(SWFDot6ToFixed(SkScalarToFDot6(scan_bounds.Top() * multiplier)) >>
-            accuracy);
-  SWFixed stop_y = SnapY(
-      SWFDot6ToFixed(SkScalarToFDot6(scan_bounds.Bottom() * multiplier)) >>
-      accuracy);
+  const SWFixed start_y = ScanBoundToFixed(scan_bounds.Top(), SW_MinS32);
+  const SWFixed stop_y = ScanBoundToFixed(scan_bounds.Bottom(), SW_MaxS32);
 
-  if (y0 >= stop_y || y1 <= start_y) {
-    return true;
-  }
-
-  return false;
+  return y0 >= stop_y || y1 <= start_y;
 }
 
 /*  We store 1<<shift in a (signed) byte, so its maximum value is 1<<6 == 64.
