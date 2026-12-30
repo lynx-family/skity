@@ -47,6 +47,43 @@ bool NeedsIndexResourceRetention(const GLDriverInfo& info) {
   return false;
 }
 
+// ANGLE names its Direct3D11 backend and the D3D11 runtime version in the
+// renderer string, e.g.
+//   "ANGLE (Intel, Intel(R) HD Graphics 4600 Direct3D11 vs_5_0 ps_5_0,
+//    D3D11-20.19.15.5171)"
+// Returns the major component of the driver version, or -1 when the renderer
+// does not end with a version token.
+int32_t ParseD3D11DriverMajor(std::string_view renderer) {
+  constexpr std::string_view kVersionMarker = ", D3D11-";
+  const size_t marker = renderer.rfind(kVersionMarker);
+  if (marker == std::string_view::npos) {
+    return -1;
+  }
+  const char* const begin = renderer.data() + marker + kVersionMarker.size();
+  const char* const end = renderer.data() + renderer.size();
+  int32_t major = -1;
+  const auto parsed = std::from_chars(begin, end, major);
+  if (parsed.ec != std::errc{} || parsed.ptr == begin || parsed.ptr == end ||
+      *parsed.ptr != '.') {
+    return -1;
+  }
+  return major;
+}
+
+bool NeedsUniformBufferSeparation(const GLDriverInfo& info) {
+  // Legacy Intel Direct3D11 drivers (the pre-DCH branches, e.g. 20.19.15.5171
+  // on HD Graphics 4600) read an all-zero uniform block when the GL buffer
+  // object backing the block is also bound as a vertex or instance attribute
+  // source. DCH drivers (27.20 and later) and other vendors are not affected.
+  if (!StartsWith(info.vendor_name, "Google Inc. (Intel") ||
+      !StartsWith(info.renderer, "ANGLE (Intel,") ||
+      info.renderer.find("Direct3D11") == std::string::npos) {
+    return false;
+  }
+  const int32_t driver_major = ParseD3D11DriverMajor(info.renderer);
+  return driver_major > 0 && driver_major < 27;
+}
+
 }  // namespace
 
 GLDriverInfo GLDriverInfo::FromStrings(std::string vendor, std::string renderer,
@@ -92,11 +129,14 @@ GLDriverWorkarounds ResolveGLDriverWorkarounds(
     // Long batches of framebuffer-fetch draws can crash the Adreno 7xx driver.
     workarounds.max_fetch_draws_per_flush = 128;
   }
+  workarounds.separate_uniform_buffer =
+      NeedsUniformBufferSeparation(driver_info);
   return workarounds;
 }
 
 void ApplyGLDriverWorkarounds(const GLDriverWorkarounds& workarounds,
                               GPUCaps& caps) {
+  caps.separate_uniform_buffer = workarounds.separate_uniform_buffer;
   if (workarounds.disable_framebuffer_fetch) {
     caps.supports_framebuffer_fetch = false;
   }

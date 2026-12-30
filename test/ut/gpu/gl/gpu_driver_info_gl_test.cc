@@ -157,5 +157,59 @@ TEST(GLDriverInfoTest, LimitsIndexRetentionToReproducedVirGLVersions) {
   }
 }
 
+TEST(GLDriverInfoTest, SeparatesUniformBufferOnLegacyIntelD3D11Drivers) {
+  const struct {
+    const char* vendor;
+    const char* renderer;
+    bool enabled;
+  } cases[] = {
+      {"Google Inc. (Intel)",
+       "ANGLE (Intel, Intel(R) HD Graphics 4600 Direct3D11 vs_5_0 ps_5_0, "
+       "D3D11-20.19.15.5171)",
+       true},
+      {"Google Inc. (Intel)",
+       "ANGLE (Intel, Intel(R) HD Graphics 520 Direct3D11 vs_5_0 ps_5_0, "
+       "D3D11-26.20.100.7263)",
+       true},
+      {"Google Inc. (Intel)",
+       "ANGLE (Intel, Intel(R) UHD Graphics 630 Direct3D11 vs_5_0 ps_5_0, "
+       "D3D11-27.20.100.8729)",
+       false},
+      {"Google Inc. (Intel)",
+       "ANGLE (Intel, Intel(R) HD Graphics 4600 Direct3D9Ex vs_3_0 ps_3_0, "
+       "igdumdim64.dll -20.19.15.5171)",
+       false},
+      {"Google Inc. (AMD)",
+       "ANGLE (AMD, Radeon RX 580 Direct3D11 vs_5_0 ps_5_0, "
+       "D3D11-20.19.15.5171)",
+       false},
+      {"Google Inc. (Intel)",
+       "ANGLE (Intel, Intel(R) HD Graphics 4600 Direct3D11 vs_5_0 ps_5_0)",
+       false},
+      {"Google Inc. (Intel)",
+       "ANGLE (Intel, Intel(R) HD Graphics 4600 Direct3D11 vs_5_0 ps_5_0, "
+       "D3D11-unknown)",
+       false},
+      {"Google Inc. (Intel)",
+       "ANGLE (Intel, Intel(R) HD Graphics 4600 Direct3D11 vs_5_0 ps_5_0, "
+       "D3D11-27)",
+       false},
+      {"Intel", "Intel(R) UHD Graphics 630", false},
+      {"", "", false},
+  };
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.vendor);
+    SCOPED_TRACE(test.renderer);
+    const auto workarounds = ResolveGLDriverWorkarounds(
+        GLDriverInfo::FromStrings(test.vendor, test.renderer,
+                                  "OpenGL ES 3.0.0 (ANGLE 2.1.4)"));
+    EXPECT_EQ(workarounds.separate_uniform_buffer, test.enabled);
+
+    GPUCaps caps;
+    ApplyGLDriverWorkarounds(workarounds, caps);
+    EXPECT_EQ(caps.separate_uniform_buffer, test.enabled);
+  }
+}
+
 }  // namespace
 }  // namespace skity

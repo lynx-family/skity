@@ -53,6 +53,59 @@ TEST(HWStageBuffer, OnlyBlitUploadsRequireCopyDst) {
   }
 }
 
+TEST(HWStageBuffer, UniformBlocksShareTheStageBufferByDefault) {
+  skity::test::FakeGPUDevice device;
+  skity::HWStageBuffer stage(&device);
+  ASSERT_EQ(stage.GetGPUUniformBuffer(), stage.GetGPUBuffer());
+
+  uint32_t vertex[3] = {1, 2, 3};
+  auto vertex_view = stage.Push(vertex, sizeof(vertex));
+  EXPECT_EQ(vertex_view.buffer, stage.GetGPUBuffer());
+
+  // The uniform block follows the vertex data and is aligned to the device's
+  // UBO alignment, exactly as before the separate-buffer path existed.
+  auto uniform = stage.AllocateUniform(16);
+  EXPECT_EQ(uniform.offset, 256u);
+  ASSERT_NE(uniform.addr, nullptr);
+}
+
+TEST(HWStageBuffer, UniformBlocksUseDedicatedBufferWhenRequested) {
+  skity::test::FakeGPUDevice device;
+  auto caps = std::make_unique<skity::GPUCaps>();
+  caps->separate_uniform_buffer = true;
+  device.InitCaps(std::move(caps));
+
+  skity::HWStageBuffer stage(&device);
+  auto* uniform_buffer = stage.GetGPUUniformBuffer();
+  ASSERT_NE(uniform_buffer, nullptr);
+  EXPECT_NE(uniform_buffer, stage.GetGPUBuffer());
+  EXPECT_EQ(uniform_buffer->GetUsage() & skity::GPUBufferUsage::kVertexBuffer,
+            0u);
+  EXPECT_NE(uniform_buffer->GetUsage() & skity::GPUBufferUsage::kUniformBuffer,
+            0u);
+  EXPECT_NE(uniform_buffer->GetUsage() & skity::GPUBufferUsage::kCopyDst, 0u);
+
+  uint32_t vertex[3] = {1, 2, 3};
+  auto vertex_view = stage.Push(vertex, sizeof(vertex));
+  EXPECT_EQ(vertex_view.buffer, stage.GetGPUBuffer());
+  EXPECT_EQ(vertex_view.offset, 0u);
+
+  // Uniform blocks no longer consume space in the vertex/instance stream.
+  auto first = stage.AllocateUniform(16);
+  EXPECT_EQ(first.offset, 0u);
+  auto second = stage.AllocateUniform(20);
+  EXPECT_EQ(second.offset, 256u);
+  ASSERT_NE(first.addr, nullptr);
+  ASSERT_NE(second.addr, nullptr);
+  auto next_vertex = stage.Push(vertex, sizeof(vertex));
+  EXPECT_EQ(next_vertex.offset, sizeof(vertex));
+
+  auto command_buffer = device.CreateCommandBuffer();
+  stage.Flush(command_buffer.get());
+  EXPECT_EQ(stage.AllocateUniform(16).offset, 0u);
+  EXPECT_EQ(stage.Push(vertex, sizeof(vertex)).offset, 0u);
+}
+
 TEST(HWBufferLayoutMap, GetBufferLayout) {
   for (auto type :
        {skity::HWGeometryKeyType::kPath, skity::HWGeometryKeyType::kPathAA,

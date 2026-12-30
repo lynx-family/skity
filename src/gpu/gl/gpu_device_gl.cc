@@ -91,12 +91,13 @@ GPUDeviceGL::GPUDeviceGL() {
   ApplyGLDriverWorkarounds(driver_workarounds_, *gpu_caps);
   LOGW(
       "GPUDeviceGL effective_blend_caps=[fb_fetch={},native={},coherent={},"
-      "dual_src={},retain_last_index_buffer={}]",
+      "dual_src={},retain_last_index_buffer={},separate_uniform_buffer={}]",
       gpu_caps->supports_framebuffer_fetch,
       gpu_caps->supports_native_advanced_blend,
       gpu_caps->supports_native_advanced_blend_coherent,
       gpu_caps->supports_dual_source_blending,
-      driver_workarounds_.retain_last_index_buffer);
+      driver_workarounds_.retain_last_index_buffer,
+      driver_workarounds_.separate_uniform_buffer);
   InitCaps(std::move(gpu_caps));
 
   if (driver_workarounds_.use_draw_for_clear) {

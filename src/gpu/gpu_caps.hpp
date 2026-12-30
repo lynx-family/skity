@@ -28,6 +28,11 @@ struct GPUCaps {
   uint32_t min_storage_buffer_offset_alignment = 1;
   bool supports_vertex_storage_buffer = false;
   bool supports_fragment_storage_buffer = false;
+  // Stream uniform block data through its own GPUBuffer instead of the shared
+  // vertex/uniform stage buffer. Enabled for drivers that misread a buffer
+  // object that is bound as a uniform block and used as a vertex attribute
+  // source at the same time.
+  bool separate_uniform_buffer = false;
 };
 
 // Features a shader function may request at CreateShaderFunction time.
