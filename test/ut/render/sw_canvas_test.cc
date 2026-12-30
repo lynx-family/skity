@@ -8,9 +8,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <skity/effect/color_filter.hpp>
 #include <skity/effect/image_filter.hpp>
 #include <skity/effect/shader.hpp>
+#include <skity/geometry/stroke.hpp>
 #include <skity/graphic/bitmap.hpp>
 #include <skity/graphic/color.hpp>
 #include <skity/graphic/color_space.hpp>
@@ -1215,6 +1217,120 @@ TEST(SWCanvas, PathEdgesOfALineAreClippedToTheFixedPointRange) {
 // clamped them. The parabola y = x^2 / 400000 has its apex at the origin
 // and leaves the range at y = 42; the closing line of the contour is far
 // above the range.
+// More line and more quad edges than a storage block holds: every edge
+// gets its own slot, so the convex polygon still fills one span per row and
+// the grid of circles one span per circle and row.
+TEST(SWCanvas, PathEdgesBeyondAStorageBlockFillCorrectly) {
+  skity::Path polygon;
+  constexpr int kCount = 200;
+  for (int i = 0; i <= kCount; i++) {
+    const float angle = 6.28318530718f * i / kCount;
+    const float x = 250.f + 200.f * std::cos(angle);
+    const float y = 250.f + 200.f * std::sin(angle);
+    if (i == 0) {
+      polygon.MoveTo(x, y);
+    } else {
+      polygon.LineTo(x, y);
+    }
+  }
+  polygon.Close();
+  skity::Path circles;
+  for (int row = 0; row < 10; row++) {
+    for (int col = 0; col < 10; col++) {
+      circles.AddCircle(col * 50.f + 25.f, row * 50.f + 25.f, 20.f);
+    }
+  }
+
+  // The builder hands out distinct edges across the block boundaries.
+  for (const skity::Path* path : {&polygon, &circles}) {
+    skity::Paint paint;
+    skity::Stroke stroke(paint);
+    skity::Path quads;
+    stroke.QuadPath(*path, &quads);
+    skity::SWEdgeBuilder builder;
+    const skity::Rect bounds = skity::Rect::MakeWH(500.f, 500.f);
+    const int count = builder.BuildEdges(quads, bounds, bounds);
+    const auto& edges = builder.GetEdges();
+    ASSERT_EQ(count, static_cast<int>(edges.size()));
+    ASSERT_GT(count, 128);
+    for (size_t i = 0; i < edges.size(); i++) {
+      ASSERT_NE(edges[i]->winding, 0);
+      for (size_t j = i + 1; j < edges.size(); j++) {
+        ASSERT_NE(edges[i], edges[j]) << "edges " << i << " and " << j;
+      }
+    }
+  }
+
+  // Rows of spans, keyed by y.
+  const auto rows_of =
+      [](const skity::Path& path) -> std::vector<std::vector<skity::Span>> {
+    skity::SWRaster raster;
+    raster.RastePath(path, skity::Matrix{});
+    std::vector<std::vector<skity::Span>> rows(500);
+    for (const skity::Span& span : raster.CurrentSpans()) {
+      if (span.y < 0 || span.y >= 500) {
+        ADD_FAILURE() << "span row " << span.y;
+        continue;
+      }
+      rows[static_cast<size_t>(span.y)].push_back(span);
+    }
+    return rows;
+  };
+  // The spans of one row make up one contiguous run within [lo, hi].
+  const auto expect_run = [](const std::vector<skity::Span>& spans, int32_t lo,
+                             int32_t hi) {
+    ASSERT_FALSE(spans.empty());
+    EXPECT_GE(spans.front().x, lo);
+    EXPECT_LE(spans.front().x, hi);
+    for (size_t i = 0; i < spans.size(); i++) {
+      if (i > 0) {
+        EXPECT_EQ(spans[i].x, spans[i - 1].x + spans[i - 1].len)
+            << "span " << i;
+      }
+      EXPECT_LE(spans[i].x + spans[i].len, hi) << "span " << i;
+    }
+  };
+
+  // A convex fill: every row of its bounding box is one run inside the
+  // polygon's x range, and no other row has spans.
+  {
+    const auto rows = rows_of(polygon);
+    for (int y = 0; y < 500; y++) {
+      if (y < 50 || y >= 450) {
+        EXPECT_TRUE(rows[static_cast<size_t>(y)].empty()) << "row " << y;
+      } else {
+        EXPECT_NO_FATAL_FAILURE(
+            expect_run(rows[static_cast<size_t>(y)], 49, 451))
+            << "row " << y;
+      }
+    }
+  }
+  // The circles: one run per circle and row of its band, and nothing else.
+  {
+    const auto rows = rows_of(circles);
+    for (int y = 0; y < 500; y++) {
+      const int row = y / 50;
+      const bool in_band = y % 50 >= 5 && y % 50 < 45;
+      if (!in_band) {
+        EXPECT_TRUE(rows[static_cast<size_t>(y)].empty()) << "row " << y;
+        continue;
+      }
+      const auto& spans = rows[static_cast<size_t>(y)];
+      size_t i = 0;
+      for (int col = 0; col < 10; col++) {
+        std::vector<skity::Span> cell;
+        while (i < spans.size() && spans[i].x < col * 50 + 50) {
+          cell.push_back(spans[i]);
+          i++;
+        }
+        EXPECT_NO_FATAL_FAILURE(expect_run(cell, col * 50 + 4, col * 50 + 46))
+            << "row " << y << " col " << col;
+      }
+      EXPECT_EQ(i, spans.size()) << "row " << y;
+    }
+  }
+}
+
 TEST(SWCanvas, PathEdgesOfAHugeQuadStayOnTheCurve) {
   skity::Path path;
   path.MoveTo(-200000.f, 100000.f).QuadTo(0.f, -100000.f, 200000.f, 100000.f);
@@ -1260,7 +1376,7 @@ TEST(SWCanvas, PathEdgesOfAHugeQuadStayOnTheCurve) {
     if (edge->curve_count == 0) {
       follow(sx, sy, SegmentEndX(*edge), edge->lower_y);
     } else {
-      auto* quad = static_cast<skity::SWQuadEdge*>(edge.get());
+      auto* quad = static_cast<skity::SWQuadEdge*>(edge);
       do {
         follow(sx, sy, SegmentEndX(*quad), quad->lower_y);
       } while (quad->UpdateQuad());

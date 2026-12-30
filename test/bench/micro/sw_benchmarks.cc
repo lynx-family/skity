@@ -317,6 +317,38 @@ static void BM_SWRasterStar(benchmark::State& state) {
 }
 BENCHMARK(BM_SWRasterStar)->Unit(benchmark::kMicrosecond);
 
+// 400 small triangles: 1200 line edges, so building and sorting the edges
+// weighs as much as the scan.
+static void BM_SWRasterPolygons(benchmark::State& state) {
+  skity::Path path;
+  for (int i = 0; i < 400; i++) {
+    const float x = (i % 20) * 50.f + 5.f;
+    const float y = (i / 20) * 40.f + 5.f;
+    path.MoveTo(x, y).LineTo(x + 40.f, y + 10.f).LineTo(x + 10.f, y + 30.f);
+    path.Close();
+  }
+
+  for (auto _ : state) {
+    skity::SWRaster raster;
+    raster.RastePath(path, skity::Matrix{});
+  }
+}
+BENCHMARK(BM_SWRasterPolygons)->Unit(benchmark::kMicrosecond);
+
+// 100 circles of four conics, about 1600 quad edges after the conversion.
+static void BM_SWRasterCircles(benchmark::State& state) {
+  skity::Path path;
+  for (int i = 0; i < 100; i++) {
+    path.AddCircle((i % 10) * 50.f + 25.f, (i / 10) * 50.f + 25.f, 20.f);
+  }
+
+  for (auto _ : state) {
+    skity::SWRaster raster;
+    raster.RastePath(path, skity::Matrix{});
+  }
+}
+BENCHMARK(BM_SWRasterCircles)->Unit(benchmark::kMicrosecond);
+
 static void BM_SWDrawBigImage(benchmark::State& state) {
   skity::Bitmap bitmap1(1000, 800, skity::AlphaType::kPremul_AlphaType);
   auto canvas1 = skity::Canvas::MakeSoftwareCanvas(&bitmap1);
