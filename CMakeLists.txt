@@ -215,6 +215,11 @@ if(${SKITY_SW_ACCEL})
     if(${SKITY_UNIFIED_LIB})
       target_compile_definitions(skity_sw_accel PRIVATE SKITY_HIDE_CXX_API=1)
     endif()
+    # Highway's override hook for the evex512 target feature; see
+    # SKITY_HWY_EVEX512 in cmake/Options.cmake.
+    if(NOT SKITY_HWY_EVEX512)
+      target_compile_definitions(skity_sw_accel PRIVATE HWY_HAVE_EVEX512=0)
+    endif()
     # clang-cl also sets MSVC, but it compiles each target copy at its own ISA
     # through per-function target attributes, so the workaround below is for
     # the MSVC compiler only.

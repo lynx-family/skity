@@ -20,6 +20,22 @@ cmake_dependent_option(
   OFF
 )
 
+# Highway asks for the `evex512` target feature on Clang >= 18, but Clang
+# older than 19 does not know it: it drops the whole target attribute and the
+# AVX3 inline-asm `v` constraints fail to compile. Default to OFF there so the
+# feature is not requested. Pass -DSKITY_HWY_EVEX512=OFF to force the same on
+# any other toolchain that lacks the feature, for example a GN consumer whose
+# compiler is not the one configuring CMake when skity.gni is generated.
+set(SKITY_HWY_EVEX512_DEFAULT ON)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
+   CMAKE_CXX_COMPILER_VERSION VERSION_LESS 19)
+  set(SKITY_HWY_EVEX512_DEFAULT OFF)
+endif()
+option(SKITY_HWY_EVEX512
+       "request Highway's evex512 target feature in the SW accelerator"
+       ${SKITY_HWY_EVEX512_DEFAULT})
+unset(SKITY_HWY_EVEX512_DEFAULT)
+
 # option for metal raster open on APPLE platform by default
 # User can pass -DSKITY_MTL_BACKEND=OFF to disable metal backend if needed
 cmake_dependent_option(
