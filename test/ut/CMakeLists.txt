@@ -109,6 +109,7 @@ add_executable(skity_unit_test
     render/sw_raster_clip_test.cc
     render/sw_stack_blur_test.cc
     render/hw/hw_buffer_layout_test.cc
+    render/hw/blurred_rrect_test.cc
     render/hw/coverage_aa_line_encoder_test.cc
     render/hw/coverage_aa_path_tiler_test.cc
     render/hw/hw_blur_filter_test.cc

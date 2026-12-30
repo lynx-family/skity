@@ -30,7 +30,8 @@ struct HWGeometryKeyType {
     kFilter = 9,
     kCoverageAA = 10,
     kRect = 11,
-    kLast = kRect,
+    kBlurredRRect = 12,
+    kLast = kBlurredRRect,
   };
 };
 static_assert(HWGeometryKeyType::Value::kLast < 0xFF);
@@ -44,6 +45,7 @@ struct HWGeometryFSKeyType {
     kPathAA = HWGeometryKeyType::kPathAA,
     kRRect = HWGeometryKeyType::kRRect,
     kCoverageAA = HWGeometryKeyType::kCoverageAA,
+    kBlurredRRect = HWGeometryKeyType::kBlurredRRect,
     kCoverageAAConflationCorrection = kFragmentOnlyStart,
     kTextA8 = kFragmentOnlyStart + 1,
     kTextSDF = kFragmentOnlyStart + 2,

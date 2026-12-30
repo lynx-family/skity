@@ -20,6 +20,7 @@
 #include "src/render/hw/draw/fragment/wgsl_solid_color.hpp"
 #include "src/render/hw/draw/fragment/wgsl_solid_vertex_color.hpp"
 #include "src/render/hw/draw/fragment/wgsl_texture_fragment.hpp"
+#include "src/render/hw/draw/geometry/wgsl_blurred_rrect_geometry.hpp"
 #include "src/render/hw/draw/geometry/wgsl_coverage_aa_tile_geometry.hpp"
 #include "src/render/hw/draw/geometry/wgsl_path_geometry.hpp"
 #include "src/render/hw/draw/geometry/wgsl_rrect_geometry.hpp"
@@ -2907,4 +2908,41 @@ TEST(ShaderWriter, RRectWithTexture) {
                                        skity::HWGeometryFSKeyType::kRRect));
   ASSERT_TRUE(CompareShader(vs, GetRRectTextureVS()));
   ASSERT_TRUE(CompareShader(fs, GetTextureRRectFS()));
+}
+
+TEST(ShaderWriter, BlurredRRectWithSolidColor) {
+  skity::WGSLBlurredRRectGeometry::Instance instance{};
+  std::vector<skity::WGSLBlurredRRectGeometry::Instance> additional_instances;
+  skity::WGSLBlurredRRectGeometry geometry(instance, additional_instances);
+  skity::WGSLSolidVertexColor fragment{};
+  skity::HWWGSLShaderWriter shader_writer{&geometry, &fragment};
+
+  std::string vs = shader_writer.GenVSSourceWGSL();
+  std::string fs =
+      shader_writer.GenFSSourceWGSL(skity::HWBlendOutput::kSourceTimesCoverage);
+  ASSERT_TRUE(geometry.IsSnippet());
+  ASSERT_TRUE(fragment.IsSnippet());
+  ASSERT_TRUE(geometry.AffectsFragment());
+  ASSERT_TRUE(fragment.AffectsVertex());
+  EXPECT_EQ(shader_writer.GetVSShaderName(),
+            "VS_BlurredRRect_SolidVertexColor");
+  EXPECT_EQ(shader_writer.GetFSShaderName(),
+            "FS_SolidVertexColor_BlurredRRect");
+  EXPECT_NE(fs.find("calculate_blurred_rrect_alpha"), std::string::npos);
+
+  auto vs_program = wgx::Program::Parse(vs);
+  ASSERT_NE(vs_program, nullptr);
+  ASSERT_FALSE(vs_program->GetDiagnosis().has_value())
+      << vs_program->GetDiagnosis()->message;
+  EXPECT_TRUE(vs_program->WriteToGlsl("vs_main", wgx::GlslOptions{}).success);
+  EXPECT_TRUE(vs_program->WriteToMsl("vs_main", wgx::MslOptions{}).success);
+  EXPECT_TRUE(vs_program->WriteToSpirv("vs_main", wgx::SpirvOptions{}).success);
+
+  auto fs_program = wgx::Program::Parse(fs);
+  ASSERT_NE(fs_program, nullptr);
+  ASSERT_FALSE(fs_program->GetDiagnosis().has_value())
+      << fs_program->GetDiagnosis()->message;
+  EXPECT_TRUE(fs_program->WriteToGlsl("fs_main", wgx::GlslOptions{}).success);
+  EXPECT_TRUE(fs_program->WriteToMsl("fs_main", wgx::MslOptions{}).success);
+  EXPECT_TRUE(fs_program->WriteToSpirv("fs_main", wgx::SpirvOptions{}).success);
 }

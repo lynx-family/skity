@@ -10,4 +10,5 @@ add_golden_test_shape(
     ${CMAKE_CURRENT_LIST_DIR}/initial_color_clear.cc
     ${CMAKE_CURRENT_LIST_DIR}/path_builder.cc
     ${CMAKE_CURRENT_LIST_DIR}/rect_geometry.cc
+    ${CMAKE_CURRENT_LIST_DIR}/blurred_rrect.cc
 )

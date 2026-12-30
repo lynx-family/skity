@@ -125,6 +125,8 @@ class HWCanvas : public Canvas, private GlyphDrawTarget {
 
   void DrawShape(const Shape& shape, const Paint& paint, bool is_local = true);
 
+  bool TryDrawBlurredRRect(const Shape& shape, const Paint& paint);
+
   void DrawRectShape(const Rect& rect, const Paint& paint,
                      bool is_local = true);
 
