@@ -87,6 +87,7 @@ There are several options you can use to configure the build:
 * Options for building Skity itself:
     * `SKITY_HW_RENDERER` - Option for GPU raster. Default is ON. Pass `-DSKITY_HW_RENDERER=OFF` in command line to disable it. (It is recommended not to turn this option off)
     * `SKITY_SW_RENDERER` - Option for CPU raster. Default is ON. Pass `-DSKITY_SW_RENDERER=OFF` in command line to disable it if does not needs the CPU raster pipeline.
+    * `SKITY_HWY_EVEX512` - Whether the Highway-backed software accelerator requests the `evex512` target feature. Default is OFF on Clang older than 19, which does not know the feature, and ON otherwise. Pass `-DSKITY_HWY_EVEX512=OFF` on any other toolchain that lacks the feature.
     * `SKITY_GL_BACKEND` - Option for OpenGL backend. Default is ON. Pass `-DSKITY_GL_BACKEND=OFF` in command line to disable it. (OpenGL/GLES is almost supported by all platforms, so it is recommended not to turn this option off.)
     * `SKITY_MTL_BACKEND` - Option for Metal backend. Not available on Windows and Linux but open by default on Apple platform.
     * `SKITY_VK_BACKEND` - Option for Vulkan backend (experimental). Default is OFF. Pass `-DSKITY_VK_BACKEND=ON` in command line to enable it. Requires Vulkan at least version 1.1. Skity will attempt to create the highest available Vulkan version and leverage extensions such as dynamic rendering when supported.
