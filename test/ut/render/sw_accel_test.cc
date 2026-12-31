@@ -24,6 +24,7 @@
 #include <skity/text/text_blob.hpp>
 #include <vector>
 
+#include "src/effect/color_filter_base.hpp"
 #include "src/graphic/bitmap_sampler.hpp"
 #include "src/graphic/blend_mode_priv.hpp"
 #include "src/graphic/color_priv.hpp"
@@ -2631,6 +2632,784 @@ TEST(SWAccel, TextCanvasAccelMatchesLegacyInEveryMode) {
 }
 
 // ---------------------------------------------------------------------------
+// Drop-shadow tint
+// ---------------------------------------------------------------------------
+
+// The drop-shadow tint pass, one pixel: the coverage is the word's fourth
+// byte, the new alpha is MulDiv255Round(coverage, the shadow alpha), the
+// color channels are the shadow color's and a zero alpha writes zero.
+uint32_t TintedShadowRef(uint32_t blurred, uint32_t shadow) {
+  const auto coverage = static_cast<uint8_t>(blurred >> 24);
+  const auto alpha =
+      static_cast<uint8_t>(skity::MulDiv255Round(coverage, ColorGetA(shadow)));
+  return alpha ? skity::PMColorSwapRB(skity::ColorSetA(shadow, alpha)) : 0u;
+}
+
+// Every coverage meets every shadow alpha: a row holds the coverages
+// 0..255 under random color bytes, and each shadow alpha tints a copy.
+TEST(SWAccel, DropShadowTintCoversEveryCoverageAndAlpha) {
+  ASSERT_TRUE(skity::sw_accel::Available());
+  constexpr int32_t kCoverages = 256;
+  constexpr size_t kRowBytes = kCoverages * 4;
+  uint32_t state = 0x160f53b1u;
+  std::vector<uint32_t> blurred(kCoverages);
+  for (int32_t coverage = 0; coverage < kCoverages; coverage++) {
+    blurred[coverage] = (static_cast<uint32_t>(coverage) << 24) |
+                        (NextRandom(state) & 0xffffffu);
+  }
+  for (uint32_t alpha = 0; alpha < 256; alpha++) {
+    const uint32_t shadow = skity::ColorSetARGB(
+        alpha, NextRandom(state) & 0xffu, NextRandom(state) & 0xffu,
+        NextRandom(state) & 0xffu);
+    SCOPED_TRACE(testing::Message() << "shadow " << std::hex << shadow
+                                    << std::dec << " alpha " << alpha);
+    std::vector<uint32_t> row = blurred;
+    ASSERT_TRUE(
+        skity::sw_accel::TintShadowRows(reinterpret_cast<uint8_t*>(row.data()),
+                                        kRowBytes, kCoverages, 1, shadow));
+    for (int32_t coverage = 0; coverage < kCoverages; coverage++) {
+      ASSERT_EQ(row[coverage], TintedShadowRef(blurred[coverage], shadow))
+          << "coverage " << coverage;
+    }
+  }
+}
+
+// Whole rows of random blurred words, longer than a vector and across
+// the tail, with several shadows; and the same through padded rows.
+TEST(SWAccel, DropShadowTintMatchesScalarChain) {
+  ASSERT_TRUE(skity::sw_accel::Available());
+  constexpr int32_t kW = 73;
+  constexpr int32_t kH = 9;
+  constexpr size_t kPadding = 8;
+  constexpr uint8_t kUntouched = 0xa5;
+  uint32_t state = 0x160f53b1u;
+  for (uint32_t color :
+       {0xff204060u, 0x8070a0d0u, 0x01ffffffu, 0x00abcdefu, 0xff000000u}) {
+    SCOPED_TRACE(testing::Message() << "color " << std::hex << color);
+    const size_t row_bytes = kW * 4 + kPadding;
+    std::vector<uint8_t> plane(row_bytes * kH, kUntouched);
+    for (int32_t y = 0; y < kH; y++) {
+      for (int32_t x = 0; x < kW; x++) {
+        uint32_t px = RandomColor(state);
+        // The tint reads the alpha byte only, so any word stands in for
+        // a blurred one; a zero one now and then hits the zero write.
+        if (NextRandom(state) % 16 == 0) {
+          px &= 0x00ffffffu;
+        }
+        memcpy(&plane[y * row_bytes + x * 4], &px, 4);
+      }
+    }
+    const std::vector<uint8_t> before = plane;
+    ASSERT_TRUE(skity::sw_accel::TintShadowRows(plane.data(), row_bytes, kW, kH,
+                                                color));
+    for (int32_t y = 0; y < kH; y++) {
+      // The padding is not a pixel: nothing writes it.
+      for (size_t i = kW * 4; i < row_bytes; i++) {
+        ASSERT_EQ(plane[y * row_bytes + i], kUntouched)
+            << "padding byte " << i << " of row " << y;
+      }
+      for (int32_t x = 0; x < kW; x++) {
+        uint32_t got = 0;
+        uint32_t was = 0;
+        memcpy(&got, &plane[y * row_bytes + x * 4], 4);
+        memcpy(&was, &before[y * row_bytes + x * 4], 4);
+        ASSERT_EQ(got, TintedShadowRef(was, color))
+            << "pixel " << y * kW + x << " (x " << x << ", y " << y << ")";
+      }
+    }
+  }
+}
+
+// What the entry refuses: nothing is written, and false comes back.
+TEST(SWAccel, DropShadowTintEntryRefusesWhatItCannotRun) {
+  ASSERT_TRUE(skity::sw_accel::Available());
+  constexpr int32_t kW = 16;
+  constexpr int32_t kH = 2;
+  constexpr size_t kRowBytes = kW * 4;
+  std::vector<uint8_t> plane(kRowBytes * kH, 0x5a);
+
+  EXPECT_FALSE(
+      skity::sw_accel::TintShadowRows(nullptr, kRowBytes, kW, kH, 0xff204060u));
+  EXPECT_FALSE(skity::sw_accel::TintShadowRows(plane.data(), kRowBytes, 0, kH,
+                                               0xff204060u));
+  EXPECT_FALSE(skity::sw_accel::TintShadowRows(plane.data(), kRowBytes, kW, 0,
+                                               0xff204060u));
+  EXPECT_FALSE(skity::sw_accel::TintShadowRows(plane.data(), kRowBytes - 4, kW,
+                                               kH, 0xff204060u));
+  for (uint8_t b : plane) {
+    ASSERT_EQ(b, 0x5a);
+  }
+}
+
+void DrawDropShadowScene(skity::Canvas* canvas) {
+  skity::Paint paint;
+  paint.SetAntiAlias(true);
+  paint.SetColor(skity::ColorSetARGB(255, 30, 90, 200));
+  skity::Path path;
+  path.AddRect(skity::Rect::MakeXYWH(12.f, 12.f, 60.f, 40.f));
+  path.AddCircle(58.f, 42.f, 22.f);
+  // A shadow per style of offset and blur: down and right, up and tight,
+  // a fully and a barely opaque color.
+  const struct {
+    float dx;
+    float dy;
+    float sigma_x;
+    float sigma_y;
+    skity::Color color;
+  } kShadows[] = {
+      {6.f, -5.f, 4.f, 4.f, skity::ColorSetARGB(160, 20, 40, 60)},
+      {-4.f, 3.f, 1.5f, 6.f, skity::ColorSetARGB(255, 0, 0, 0)},
+      {0.f, 0.f, 0.f, 0.f, skity::ColorSetARGB(1, 255, 255, 255)},
+  };
+  for (const auto& shadow : kShadows) {
+    paint.SetImageFilter(
+        skity::ImageFilters::DropShadow(shadow.dx, shadow.dy, shadow.sigma_x,
+                                        shadow.sigma_y, shadow.color, nullptr));
+    canvas->DrawPath(path, paint);
+  }
+  // The content pass on top exercises the unfiltered DrawImage composite
+  // over the freshly tinted shadow.
+  paint.SetImageFilter(nullptr);
+  canvas->DrawPath(path, paint);
+}
+
+// Canvas-level A/B: the drop shadow with the accelerator on and off must
+// be pixel-identical, blur and tint both.
+TEST(SWAccel, DropShadowCanvasAccelMatchesLegacy) {
+  constexpr int32_t kW = 96;
+  constexpr int32_t kH = 72;
+
+  skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto legacy_canvas =
+      skity::Canvas::MakeSoftwareCanvas(&legacy, kScalarCanvas);
+  DrawDropShadowScene(legacy_canvas.get());
+
+  skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
+  DrawDropShadowScene(accel_canvas.get());
+
+  const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
+  const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
+  for (size_t i = 0; i < static_cast<size_t>(kW) * kH; i++) {
+    ASSERT_EQ(lp[i], ap[i])
+        << "pixel " << i << " (x " << (i % kW) << ", y " << (i / kW) << ")"
+        << std::hex << ": legacy " << lp[i] << " accel " << ap[i];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Morphology
+// ---------------------------------------------------------------------------
+
+// The scalar morphology pass, per byte channel: the min (dilate: the max)
+// over the radius pixels on either side along the pass, clamped to the
+// edge, with the radius clamped to the extent of the pass minus one.
+void ReferenceMorph(const uint8_t* src, size_t src_stride, uint8_t* dst,
+                    size_t dst_stride, int32_t width, int32_t height,
+                    int32_t radius, bool vertical, bool dilate) {
+  const int32_t extent = vertical ? height : width;
+  const int32_t r = radius < extent - 1 ? radius : extent - 1;
+  for (int32_t y = 0; y < height; y++) {
+    for (int32_t x = 0; x < width; x++) {
+      uint8_t px[4];
+      for (int32_t c = 0; c < 4; c++) {
+        int32_t acc = dilate ? 0 : 255;
+        const int32_t center = vertical ? y : x;
+        const int32_t lo = center - r > 0 ? center - r : 0;
+        const int32_t hi = center + r < extent - 1 ? center + r : extent - 1;
+        for (int32_t t = lo; t <= hi; t++) {
+          const size_t tx =
+              vertical ? static_cast<size_t>(x) : static_cast<size_t>(t);
+          const size_t ty =
+              vertical ? static_cast<size_t>(t) : static_cast<size_t>(y);
+          const int32_t v = src[ty * src_stride + tx * 4 + c];
+          acc = dilate ? (v > acc ? v : acc) : (v < acc ? v : acc);
+        }
+        px[c] = static_cast<uint8_t>(acc);
+      }
+      memcpy(dst + static_cast<size_t>(y) * dst_stride +
+                 static_cast<size_t>(x) * 4,
+             px, 4);
+    }
+  }
+}
+
+// Both passes against the scalar chain: erode and dilate, radii across the
+// small-window sweep and the doubling levels (17 and 40 put the window
+// past every vector length), sizes across the vector and the tail, a
+// radius past the extent, byte data with both extremes. Bit-exact.
+TEST(SWAccel, MorphRowsMatchScalarChain) {
+  ASSERT_TRUE(skity::sw_accel::Available());
+  constexpr int32_t kW = 73;
+  constexpr int32_t kH = 37;
+  uint32_t state = 0x2f6a91c7u;
+  std::vector<uint8_t> src(static_cast<size_t>(kW) * kH * 4);
+  for (auto& b : src) {
+    b = static_cast<uint8_t>(NextRandom(state) & 0xff);
+    if (NextRandom(state) % 16 == 0) {
+      b = NextRandom(state) & 1 ? 0 : 255;
+    }
+  }
+
+  std::vector<uint8_t> expect(src.size());
+  std::vector<uint8_t> actual(src.size());
+  for (bool dilate : {false, true}) {
+    for (int32_t radius : {1, 2, 3, 5, 7, 15, 40, kW, kH + 5}) {
+      for (int32_t w : {2, 3, 9, 16, 31, kW}) {
+        for (int32_t h : {2, 5, kH}) {
+          SCOPED_TRACE(testing::Message() << "dilate " << dilate << " radius "
+                                          << radius << " " << w << "x" << h);
+          const size_t stride = static_cast<size_t>(w) * 4;
+          ReferenceMorph(src.data(), stride, expect.data(), stride, w, h,
+                         radius, false, dilate);
+          std::fill(actual.begin(), actual.end(), 0xcc);
+          ASSERT_TRUE(skity::sw_accel::MorphHorizontalRows(
+              src.data(), stride, actual.data(), stride, w, h, radius, dilate,
+              0, h));
+          for (int32_t y = 0; y < h; y++) {
+            for (size_t i = 0; i < stride; i++) {
+              ASSERT_EQ(expect[static_cast<size_t>(y) * stride + i],
+                        actual[static_cast<size_t>(y) * stride + i])
+                  << "horizontal byte " << i << " row " << y;
+            }
+          }
+
+          ReferenceMorph(src.data(), stride, expect.data(), stride, w, h,
+                         radius, true, dilate);
+          std::fill(actual.begin(), actual.end(), 0xcc);
+          ASSERT_TRUE(skity::sw_accel::MorphVerticalRows(
+              src.data(), stride, actual.data(), stride, w, h, radius, dilate,
+              0, w * 4));
+          for (int32_t y = 0; y < h; y++) {
+            for (size_t i = 0; i < stride; i++) {
+              ASSERT_EQ(expect[static_cast<size_t>(y) * stride + i],
+                        actual[static_cast<size_t>(y) * stride + i])
+                  << "vertical byte " << i << " row " << y;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // The range parameters on padded rows: rows [1, h) and byte columns
+  // [4, stride) are rewritten, everything else keeps its fill.
+  constexpr int32_t w = 21;
+  constexpr int32_t h = 11;
+  constexpr size_t stride = static_cast<size_t>(w) * 4;
+  constexpr size_t kPadding = 8;
+  constexpr size_t row_bytes = stride + kPadding;
+  constexpr uint8_t kUntouched = 0xcc;
+  std::vector<uint8_t> padded_src(row_bytes * h, kUntouched);
+  std::vector<uint8_t> padded_dst(row_bytes * h, kUntouched);
+  for (int32_t y = 0; y < h; y++) {
+    memcpy(&padded_src[y * row_bytes], &src[y * stride], stride);
+  }
+  ReferenceMorph(padded_src.data(), row_bytes, expect.data(), stride, w, h, 3,
+                 false, true);
+  ASSERT_TRUE(skity::sw_accel::MorphHorizontalRows(padded_src.data(), row_bytes,
+                                                   padded_dst.data(), row_bytes,
+                                                   w, h, 3, true, 1, h));
+  for (int32_t y = 0; y < h; y++) {
+    for (size_t i = 0; i < row_bytes; i++) {
+      const bool written = y != 0 && i < stride;
+      const uint8_t want =
+          written ? expect[static_cast<size_t>(y) * stride + i] : kUntouched;
+      ASSERT_EQ(want, padded_dst[static_cast<size_t>(y) * row_bytes + i])
+          << "row range byte " << i << " row " << y;
+    }
+  }
+  ReferenceMorph(padded_src.data(), row_bytes, expect.data(), stride, w, h, 3,
+                 true, false);
+  std::fill(padded_dst.begin(), padded_dst.end(), kUntouched);
+  ASSERT_TRUE(skity::sw_accel::MorphVerticalRows(
+      padded_src.data(), row_bytes, padded_dst.data(), row_bytes, w, h, 3,
+      false, 4, static_cast<int32_t>(stride)));
+  for (int32_t y = 0; y < h; y++) {
+    for (size_t i = 0; i < row_bytes; i++) {
+      const bool written = i >= 4 && i < stride;
+      const uint8_t want =
+          written ? expect[static_cast<size_t>(y) * stride + i] : kUntouched;
+      ASSERT_EQ(want, padded_dst[static_cast<size_t>(y) * row_bytes + i])
+          << "column range byte " << i << " row " << y;
+    }
+  }
+
+  // What the entries refuse: nothing is written, and false comes back. A
+  // radius of 0 and a pass one pixel long are the identity, which the
+  // caller's scalar pass already is.
+  std::fill(padded_dst.begin(), padded_dst.end(), kUntouched);
+  EXPECT_FALSE(skity::sw_accel::MorphHorizontalRows(
+      nullptr, row_bytes, padded_dst.data(), row_bytes, w, h, 3, true, 0, h));
+  EXPECT_FALSE(skity::sw_accel::MorphHorizontalRows(
+      padded_src.data(), row_bytes, nullptr, row_bytes, w, h, 3, true, 0, h));
+  EXPECT_FALSE(skity::sw_accel::MorphHorizontalRows(
+      padded_src.data(), stride - 4, padded_dst.data(), row_bytes, w, h, 3,
+      true, 0, h));
+  EXPECT_FALSE(skity::sw_accel::MorphHorizontalRows(
+      padded_src.data(), row_bytes, padded_dst.data(), stride - 4, w, h, 3,
+      true, 0, h));
+  EXPECT_FALSE(skity::sw_accel::MorphHorizontalRows(
+      padded_src.data(), row_bytes, padded_dst.data(), row_bytes, w, h, 0, true,
+      0, h));
+  EXPECT_FALSE(skity::sw_accel::MorphHorizontalRows(
+      padded_src.data(), row_bytes, padded_dst.data(), row_bytes, w, 0, 3, true,
+      0, h));
+  EXPECT_FALSE(skity::sw_accel::MorphHorizontalRows(
+      padded_src.data(), row_bytes, padded_dst.data(), row_bytes, 1, h, 3, true,
+      0, h));
+  EXPECT_FALSE(skity::sw_accel::MorphVerticalRows(
+      nullptr, row_bytes, padded_dst.data(), row_bytes, w, h, 3, true, 0,
+      static_cast<int32_t>(stride)));
+  EXPECT_FALSE(skity::sw_accel::MorphVerticalRows(
+      padded_src.data(), stride - 4, padded_dst.data(), row_bytes, w, h, 3,
+      true, 0, static_cast<int32_t>(stride)));
+  EXPECT_FALSE(skity::sw_accel::MorphVerticalRows(
+      padded_src.data(), row_bytes, padded_dst.data(), row_bytes, w, 0, 3, true,
+      0, static_cast<int32_t>(stride)));
+  EXPECT_FALSE(skity::sw_accel::MorphVerticalRows(
+      padded_src.data(), row_bytes, padded_dst.data(), row_bytes, w, 1, 3, true,
+      0, static_cast<int32_t>(stride)));
+  for (uint8_t b : padded_dst) {
+    ASSERT_EQ(b, kUntouched);
+  }
+  // An empty range is nothing to do.
+  EXPECT_TRUE(skity::sw_accel::MorphHorizontalRows(padded_src.data(), row_bytes,
+                                                   padded_dst.data(), row_bytes,
+                                                   w, h, 3, true, 0, 0));
+  EXPECT_TRUE(skity::sw_accel::MorphVerticalRows(
+      padded_src.data(), row_bytes, padded_dst.data(), row_bytes, w, h, 3, true,
+      static_cast<int32_t>(stride), 0));
+  for (uint8_t b : padded_dst) {
+    ASSERT_EQ(b, kUntouched);
+  }
+}
+
+void DrawMorphologyScene(skity::Canvas* canvas) {
+  skity::Paint bg;
+  bg.SetColor(skity::ColorSetARGB(255, 28, 28, 34));
+  canvas->DrawRect(skity::Rect::MakeWH(96, 72), bg);
+
+  skity::Paint paint;
+  paint.SetAntiAlias(true);
+  paint.SetColor(skity::ColorSetARGB(255, 220, 60, 60));
+  paint.SetImageFilter(skity::ImageFilters::Dilate(3.f, 5.f));
+  canvas->DrawRect(skity::Rect::MakeXYWH(8, 8, 40, 28), paint);
+
+  paint.SetImageFilter(skity::ImageFilters::Erode(4.f, 2.f));
+  paint.SetColor(skity::ColorSetARGB(255, 40, 180, 90));
+  canvas->DrawCircle(62, 44, 18, paint);
+
+  // A radius of 0.5 truncates to an identity pass along x; only the pass
+  // along y filters.
+  paint.SetImageFilter(skity::ImageFilters::Dilate(0.5f, 3.f));
+  paint.SetColor(skity::ColorSetARGB(200, 200, 160, 30));
+  canvas->DrawRect(skity::Rect::MakeXYWH(52, 8, 36, 20), paint);
+}
+
+// Canvas-level A/B: erode and dilate with the accelerator on and off must
+// be pixel-identical.
+TEST(SWAccel, MorphologyCanvasAccelMatchesLegacy) {
+  constexpr int32_t kW = 96;
+  constexpr int32_t kH = 72;
+
+  skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto legacy_canvas =
+      skity::Canvas::MakeSoftwareCanvas(&legacy, kScalarCanvas);
+  DrawMorphologyScene(legacy_canvas.get());
+
+  skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
+  DrawMorphologyScene(accel_canvas.get());
+
+  const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
+  const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
+  for (size_t i = 0; i < static_cast<size_t>(kW) * kH; i++) {
+    ASSERT_EQ(lp[i], ap[i])
+        << "pixel " << i << " (x " << (i % kW) << ", y " << (i / kW) << ")"
+        << std::hex << ": legacy " << lp[i] << " accel " << ap[i];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Color filter rows
+// ---------------------------------------------------------------------------
+
+// A row of memory words. The color filters unpremultiply through a table
+// and take any bytes; the blends mix the operands, which is byte-exact
+// only on premul ones (the accelerator's input domain), so the blend row
+// keeps every channel under the alpha.
+std::vector<uint32_t> ColorFilterRow(uint32_t& state, size_t count,
+                                     bool premul_only) {
+  std::vector<uint32_t> row(count);
+  for (auto& w : row) {
+    w = NextRandom(state);
+    if (premul_only || NextRandom(state) % 4 == 0) {
+      const uint32_t a = NextRandom(state) % 256;
+      const auto channel = [&]() {
+        return a == 0 ? 0u : NextRandom(state) % (a + 1);
+      };
+      w = (a << 24) | (channel() << 16) | (channel() << 8) | channel();
+    }
+  }
+  return row;
+}
+
+// The matrix and gamma row kernels against the filters' own scalar call:
+// coefficient sets that stress the int16 quantization, the truncating /255
+// and both clamp directions, rows past the vector and across the tail.
+// Bit-exact. The words are kRGBA memory, the scalar call takes a PMColor.
+TEST(SWAccel, ColorFilterMatrixGammaRowsMatchScalar) {
+  ASSERT_TRUE(skity::sw_accel::Available());
+  constexpr size_t kN = 73;
+  uint32_t state = 0x5d3a81cfu;
+  const std::vector<uint32_t> row = ColorFilterRow(state, kN, false);
+  const auto scalar = [](const skity::ColorFilter& filter, uint32_t word) {
+    return skity::PMColorSwapRB(filter.FilterColor(skity::PMColorSwapRB(word)));
+  };
+
+  const float kMatrices[][20] = {
+      {1.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f,
+       0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f},
+      {0.7f, -0.2f, 0.1f, 0.f,  10.f, -0.3f, 0.9f, -0.1f, 0.f, -20.f,
+       0.1f, -0.2f, 0.8f, 0.1f, 5.f,  0.f,   0.f,  0.f,   1.f, 0.f},
+      {128.4f, 0.f, 0.f,   0.f,   -16000.f, 0.f,  -128.4f, 0.f,  0.f,   16000.f,
+       0.f,    0.f, 64.2f, 64.2f, -8000.f,  0.5f, 0.5f,    0.5f, -1.5f, 127.f},
+  };
+  for (const auto& coefficients : kMatrices) {
+    // Constructed directly: the factory folds the identity to nullptr.
+    const skity::MatrixColorFilter filter(coefficients);
+    SCOPED_TRACE(testing::Message()
+                 << "matrix " << std::hex
+                 << *reinterpret_cast<const uint32_t*>(coefficients));
+    std::vector<uint32_t> actual = row;
+    ASSERT_TRUE(skity::sw_accel::ApplyMatrixColorFilterRow(
+        actual.data(), kN, filter.GetMatrixI16()));
+    for (size_t i = 0; i < kN; i++) {
+      ASSERT_EQ(scalar(filter, row[i]), actual[i])
+          << "matrix filter word " << i << std::hex << " want "
+          << scalar(filter, row[i]) << " actual " << actual[i];
+    }
+  }
+
+  const std::shared_ptr<skity::ColorFilter> gammas[] = {
+      skity::ColorFilters::LinearToSRGBGamma(),
+      skity::ColorFilters::SRGBToLinearGamma()};
+  for (const auto& filter : gammas) {
+    ASSERT_NE(filter, nullptr);
+    const auto* gamma =
+        static_cast<const skity::SRGBGammaColorFilter*>(As_CFB(filter.get()));
+    std::vector<uint32_t> actual = row;
+    ASSERT_TRUE(skity::sw_accel::ApplyGammaColorFilterRow(actual.data(), kN,
+                                                          gamma->GetTable()));
+    for (size_t i = 0; i < kN; i++) {
+      ASSERT_EQ(scalar(*filter, row[i]), actual[i])
+          << "gamma filter word " << i << std::hex << " want "
+          << scalar(*filter, row[i]) << " actual " << actual[i];
+    }
+  }
+}
+
+// The blend stage gives the top-level blend color filter's words (see
+// ImageRowsTakeTheColorFilter): SrcOver through the exact row kernel,
+// PorterDuffBlend itself; every other mode through the solid kernels,
+// whose scalar twin truncates a few coefficient modes, and whose Sqrt for
+// kSoftLight is an approximation.
+TEST(SWAccel, BlendColorFilterRowMatchesScalar) {
+  ASSERT_TRUE(skity::sw_accel::Available());
+  constexpr size_t kN = 73;
+  uint32_t state = 0x5d3a81cfu;
+  const std::vector<uint32_t> row = ColorFilterRow(state, kN, true);
+  // Premul colors, as a blend color filter's word always is: the scalar
+  // PorterDuffBlend adds whole words, so a channel over its alpha would
+  // carry into the next one.
+  for (BlendMode mode : AllBlendModes()) {
+    for (uint32_t color :
+         {0xff204060u, 0x80407030u, 0x01010101u, 0xffffffffu, 0x00000000u}) {
+      SCOPED_TRACE(testing::Message() << "mode " << static_cast<int>(mode)
+                                      << " color " << std::hex << color);
+      std::vector<uint32_t> actual = row;
+      ASSERT_TRUE(
+          skity::sw_accel::BlendColorFilterRow(actual.data(), kN, color, mode));
+      std::vector<uint32_t> expect(kN);
+      for (size_t i = 0; i < kN; i++) {
+        const uint32_t src_pm = skity::PMColorSwapRB(row[i]);
+        expect[i] = skity::PMColorSwapRB(
+            mode == BlendMode::kSrcOver
+                ? skity::PorterDuffBlend(color, src_pm, mode)
+                : skity::sw_accel::CoeffBlendPM(color, src_pm, mode));
+      }
+      ExpectSolidReference(expect, actual, mode, "blend color filter row");
+    }
+  }
+}
+
+// What the entries refuse: nothing is written, and false comes back.
+TEST(SWAccel, ColorFilterRowsRefuseWhatTheyCannotRun) {
+  ASSERT_TRUE(skity::sw_accel::Available());
+  std::vector<uint32_t> row(16, 0x8040c020u);
+  const std::vector<uint32_t> before = row;
+  int16_t matrix[20] = {};
+  uint8_t lut[256] = {};
+
+  EXPECT_FALSE(skity::sw_accel::BlendColorFilterRow(nullptr, 16, 0xff204060u,
+                                                    BlendMode::kSrcOver));
+  EXPECT_FALSE(skity::sw_accel::BlendColorFilterRow(row.data(), 0, 0xff204060u,
+                                                    BlendMode::kSrcOver));
+  EXPECT_FALSE(skity::sw_accel::ApplyMatrixColorFilterRow(nullptr, 16, matrix));
+  EXPECT_FALSE(
+      skity::sw_accel::ApplyMatrixColorFilterRow(row.data(), 16, nullptr));
+  EXPECT_FALSE(
+      skity::sw_accel::ApplyMatrixColorFilterRow(row.data(), 0, matrix));
+  EXPECT_FALSE(skity::sw_accel::ApplyGammaColorFilterRow(nullptr, 16, lut));
+  EXPECT_FALSE(
+      skity::sw_accel::ApplyGammaColorFilterRow(row.data(), 16, nullptr));
+  EXPECT_FALSE(skity::sw_accel::ApplyGammaColorFilterRow(row.data(), 0, lut));
+  ASSERT_EQ(row, before);
+}
+
+void DrawColorFilterScene(skity::Canvas* canvas) {
+  // A texture with every alpha and unrelated channels.
+  skity::Bitmap tex(48, 48, skity::AlphaType::kPremul_AlphaType);
+  uint32_t state = 0x2468ace0u;
+  for (uint32_t y = 0; y < tex.Height(); y++) {
+    for (uint32_t x = 0; x < tex.Width(); x++) {
+      const uint32_t a = NextRandom(state) % 256;
+      const auto channel = [&]() {
+        return static_cast<uint8_t>(a == 0 ? 0 : NextRandom(state) % (a + 1));
+      };
+      const uint8_t r = channel();
+      const uint8_t g = channel();
+      const uint8_t b = channel();
+      tex.SetPixel(x, y, skity::ColorSetARGB(static_cast<uint8_t>(a), r, g, b));
+    }
+  }
+  auto image = skity::Image::MakeImage(tex.GetPixmap());
+  const skity::SamplingOptions linear{skity::FilterMode::kLinear,
+                                      skity::MipmapMode::kNone};
+
+  const float kTint[20] = {0.7f,  -0.2f, 0.1f,  0.f,  10.f,  -0.3f, 0.9f,
+                           -0.1f, 0.f,   -20.f, 0.1f, -0.2f, 0.8f,  0.1f,
+                           5.f,   0.f,   0.f,   0.f,  1.f,   0.f};
+  const float kGray[20] = {0.3f, 0.6f, 0.1f, 0.f,  0.f,  0.3f, 0.6f,
+                           0.1f, 0.f,  0.f,  0.3f, 0.6f, 0.1f, 0.f,
+                           0.f,  0.f,  0.f,  0.f,  1.f,  0.f};
+  const std::shared_ptr<skity::ColorFilter> kFilters[] = {
+      skity::ColorFilters::Matrix(kTint),
+      skity::ColorFilters::LinearToSRGBGamma(),
+      skity::ColorFilters::SRGBToLinearGamma(),
+      skity::ColorFilters::Compose(skity::ColorFilters::Matrix(kGray),
+                                   skity::ColorFilters::LinearToSRGBGamma()),
+      skity::ColorFilters::Compose(
+          skity::ColorFilters::Blend(skity::ColorSetARGB(255, 40, 200, 120),
+                                     skity::BlendMode::kMultiply),
+          skity::ColorFilters::Matrix(kTint)),
+      skity::ColorFilters::Compose(
+          skity::ColorFilters::LinearToSRGBGamma(),
+          skity::ColorFilters::Compose(
+              skity::ColorFilters::Matrix(kGray),
+              skity::ColorFilters::Blend(
+                  skity::ColorSetARGB(128, 255, 255, 255),
+                  skity::BlendMode::kSrcOver))),
+  };
+
+  skity::Paint paint;
+  int32_t slot = 0;
+  for (const auto& filter : kFilters) {
+    ASSERT_NE(filter, nullptr);
+    const float x = 4.f + 60.f * (slot % 3);
+    const float y = 4.f + 60.f * (slot / 3);
+    // Scaled with linear sampling, in place, and as the color filter image
+    // filter (which draws the layer through the same brush).
+    paint.SetColorFilter(filter);
+    canvas->DrawImageRect(image, skity::Rect::MakeWH(48.f, 48.f),
+                          skity::Rect::MakeXYWH(x, y, 56.f, 56.f), linear);
+    canvas->Save();
+    canvas->Translate(x, y);
+    paint.SetImageFilter(skity::ImageFilters::ColorFilter(filter));
+    canvas->DrawImage(image, 0.f, 0.f, linear, &paint);
+    canvas->Restore();
+    paint.SetColorFilter(nullptr);
+    paint.SetImageFilter(nullptr);
+    slot++;
+  }
+}
+
+// Canvas-level A/B: images under matrix, gamma and composed color filters
+// must be pixel-identical with the accelerator on and off.
+TEST(SWAccel, ColorFilterCanvasAccelMatchesLegacy) {
+  constexpr int32_t kW = 184;
+  constexpr int32_t kH = 124;
+
+  skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto legacy_canvas =
+      skity::Canvas::MakeSoftwareCanvas(&legacy, kScalarCanvas);
+  DrawColorFilterScene(legacy_canvas.get());
+
+  skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
+  DrawColorFilterScene(accel_canvas.get());
+
+  const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
+  const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
+  for (size_t i = 0; i < static_cast<size_t>(kW) * kH; i++) {
+    ASSERT_EQ(lp[i], ap[i])
+        << "pixel " << i << " (x " << (i % kW) << ", y " << (i / kW) << ")"
+        << std::hex << ": legacy " << lp[i] << " accel " << ap[i];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Mask filter styles
+// ---------------------------------------------------------------------------
+
+// The mask filter's scalar style pass over a blurred bitmap, with the raw
+// layer as the mask: the loops of MaskFilterOnFilter.
+void ScalarMaskStyle(skity::Bitmap* raw, skity::Bitmap* blurred,
+                     skity::BlurStyle style) {
+  for (uint32_t y = 0; y < raw->Height(); ++y) {
+    for (uint32_t x = 0; x < raw->Width(); ++x) {
+      const skity::Color raw_color = raw->GetPixel(x, y);
+      const uint32_t raw_a = ColorGetA(raw_color);
+      const skity::Color blur_c = blurred->GetPixel(x, y);
+      const uint32_t blur_a = ColorGetA(blur_c);
+      if (style == skity::BlurStyle::kSolid) {
+        if (raw_a > 0) {
+          blurred->SetPixel(x, y, raw_color);
+        }
+      } else if (style == skity::BlurStyle::kOuter) {
+        if (raw_a > 0 && raw_a >= blur_a) {
+          blurred->SetPixel(x, y, skity::Color_TRANSPARENT);
+        }
+      } else if (raw_a > 0) {
+        constexpr float kFactor = 1.f / 255.f;
+        blurred->SetPixel(x, y,
+                          skity::AlphaMulQ(blur_c, kFactor * raw_a * blur_a));
+      } else {
+        blurred->SetPixel(x, y, skity::Color_TRANSPARENT);
+      }
+    }
+  }
+}
+
+// Every pair of alphas meets the style kernels: a layer whose raw alpha is
+// the column and whose blurred alpha is the row. Then a small random one
+// with padded rows. Bit-exact with the scalar loops.
+TEST(SWAccel, MaskFilterStylesMatchScalarLoops) {
+  ASSERT_TRUE(skity::sw_accel::Available());
+  uint32_t state = 0x51ed270bu;
+  const skity::BlurStyle kStyles[] = {skity::BlurStyle::kSolid,
+                                      skity::BlurStyle::kOuter,
+                                      skity::BlurStyle::kInner};
+  const struct {
+    uint32_t w;
+    uint32_t h;
+    size_t padding;
+  } kLayers[] = {{256, 256, 0}, {73, 9, 8}};
+  constexpr uint8_t kUntouched = 0xcc;
+
+  for (const auto& layer : kLayers) {
+    const size_t pixels = static_cast<size_t>(layer.w) * layer.h * 4;
+    const size_t stride = static_cast<size_t>(layer.w) * 4 + layer.padding;
+    // The two layers as kRGBA memory words [R, G, B, A], premul.
+    std::vector<uint8_t> raw_pixels(pixels), blurred_pixels(pixels);
+    for (size_t i = 0; i < pixels; i += 4) {
+      for (std::vector<uint8_t>* plane : {&raw_pixels, &blurred_pixels}) {
+        uint32_t a;
+        if (layer.w == 256) {
+          // The raw alpha is the column, the blurred alpha the row.
+          a = plane == &raw_pixels ? (i / 4) % layer.w : (i / 4) / layer.w;
+        } else {
+          a = NextRandom(state) % 256;
+        }
+        const auto channel = [&]() {
+          return static_cast<uint8_t>(a == 0 ? 0 : NextRandom(state) % (a + 1));
+        };
+        (*plane)[i] = channel();
+        (*plane)[i + 1] = channel();
+        (*plane)[i + 2] = channel();
+        (*plane)[i + 3] = static_cast<uint8_t>(a);
+      }
+    }
+    skity::Bitmap raw(layer.w, layer.h, skity::AlphaType::kPremul_AlphaType);
+    memcpy(raw.GetPixelAddr(), raw_pixels.data(), pixels);
+
+    // The padded planes the kernel reads and writes.
+    std::vector<uint8_t> raw_rows(stride * layer.h, kUntouched);
+    std::vector<uint8_t> actual_rows(stride * layer.h, kUntouched);
+    for (uint32_t y = 0; y < layer.h; y++) {
+      memcpy(&raw_rows[y * stride], &raw_pixels[y * layer.w * 4], layer.w * 4);
+    }
+
+    for (skity::BlurStyle style : kStyles) {
+      SCOPED_TRACE(testing::Message() << "style " << static_cast<int>(style)
+                                      << " " << layer.w << "x" << layer.h);
+      skity::Bitmap expect(layer.w, layer.h,
+                           skity::AlphaType::kPremul_AlphaType);
+      memcpy(expect.GetPixelAddr(), blurred_pixels.data(), pixels);
+      ScalarMaskStyle(&raw, &expect, style);
+
+      std::fill(actual_rows.begin(), actual_rows.end(), kUntouched);
+      for (uint32_t y = 0; y < layer.h; y++) {
+        memcpy(&actual_rows[y * stride], &blurred_pixels[y * layer.w * 4],
+               layer.w * 4);
+      }
+      ASSERT_TRUE(skity::sw_accel::MaskFilterStyleRows(
+          raw_rows.data(), stride, actual_rows.data(), stride, layer.w, layer.h,
+          style));
+      for (uint32_t y = 0; y < layer.h; y++) {
+        // The padding is not a pixel: nothing writes it.
+        for (size_t i = layer.w * 4; i < stride; i++) {
+          ASSERT_EQ(actual_rows[y * stride + i], kUntouched)
+              << "padding byte " << i << " of row " << y;
+        }
+        for (uint32_t x = 0; x < layer.w; x++) {
+          const skity::Color want = expect.GetPixel(x, y);
+          const uint8_t* got = &actual_rows[y * stride + x * 4];
+          ASSERT_EQ(skity::ColorSetARGB(got[3], got[0], got[1], got[2]), want)
+              << "x=" << x << " y=" << y;
+        }
+      }
+    }
+  }
+}
+
+// What the entry refuses: nothing is written, and false comes back. The
+// normal style has no pass to run.
+TEST(SWAccel, MaskFilterStyleRowsRefuseWhatTheyCannotRun) {
+  ASSERT_TRUE(skity::sw_accel::Available());
+  constexpr int32_t kW = 16;
+  constexpr int32_t kH = 2;
+  constexpr size_t kStride = kW * 4;
+  std::vector<uint8_t> raw(kStride * kH, 0x5a);
+  std::vector<uint8_t> blurred(kStride * kH, 0x5a);
+
+  EXPECT_FALSE(skity::sw_accel::MaskFilterStyleRows(
+      nullptr, kStride, blurred.data(), kStride, kW, kH,
+      skity::BlurStyle::kOuter));
+  EXPECT_FALSE(skity::sw_accel::MaskFilterStyleRows(
+      raw.data(), kStride, nullptr, kStride, kW, kH, skity::BlurStyle::kOuter));
+  EXPECT_FALSE(skity::sw_accel::MaskFilterStyleRows(
+      raw.data(), kStride, blurred.data(), kStride, 0, kH,
+      skity::BlurStyle::kOuter));
+  EXPECT_FALSE(skity::sw_accel::MaskFilterStyleRows(
+      raw.data(), kStride, blurred.data(), kStride, kW, 0,
+      skity::BlurStyle::kOuter));
+  EXPECT_FALSE(skity::sw_accel::MaskFilterStyleRows(
+      raw.data(), kStride - 4, blurred.data(), kStride, kW, kH,
+      skity::BlurStyle::kOuter));
+  EXPECT_FALSE(skity::sw_accel::MaskFilterStyleRows(
+      raw.data(), kStride, blurred.data(), kStride - 4, kW, kH,
+      skity::BlurStyle::kOuter));
+  EXPECT_FALSE(skity::sw_accel::MaskFilterStyleRows(
+      raw.data(), kStride, blurred.data(), kStride, kW, kH,
+      skity::BlurStyle::kNormal));
+  for (uint8_t b : blurred) {
+    ASSERT_EQ(b, 0x5a);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // StackBlur kernels
 // ---------------------------------------------------------------------------
 
@@ -2867,6 +3646,62 @@ TEST(SWAccel, BlurCanvasAccelMatchesLegacy) {
   auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
   accel_canvas->DrawColor(skity::ColorSetARGB(255, 240, 240, 240));
   DrawBlurScene(accel_canvas.get());
+
+  const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
+  const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
+  for (size_t i = 0; i < static_cast<size_t>(kW) * kH; i++) {
+    ASSERT_EQ(lp[i], ap[i])
+        << "pixel " << i << " (x " << (i % kW) << ", y " << (i / kW) << ")"
+        << std::hex << ": legacy " << lp[i] << " accel " << ap[i];
+  }
+}
+
+// The three styles over layers with many alphas: translucent fills, AA
+// edges, a blur of radius 1 (a copy) and a layer of two shapes the mask
+// filter is applied to on restore.
+void DrawMaskStyleScene(skity::Canvas* canvas) {
+  const skity::BlurStyle styles[] = {skity::BlurStyle::kSolid,
+                                     skity::BlurStyle::kOuter,
+                                     skity::BlurStyle::kInner};
+  skity::Paint paint;
+  paint.SetAntiAlias(true);
+  for (size_t i = 0; i < 3; i++) {
+    paint.SetColor(skity::ColorSetARGB(140, 200, 60, 30));
+    paint.SetMaskFilter(skity::MaskFilter::MakeBlur(styles[i], 1.f));
+    canvas->DrawRect(skity::Rect::MakeXYWH(10.f + 50.f * i, 8.f, 28.f, 20.f),
+                     paint);
+    paint.SetColor(skity::ColorSetARGB(90, 20, 160, 220));
+    paint.SetMaskFilter(skity::MaskFilter::MakeBlur(styles[i], 7.f));
+    canvas->DrawCircle(24.f + 50.f * i, 54.f, 16.f, paint);
+  }
+
+  paint.SetMaskFilter(nullptr);
+  skity::Paint layer_paint;
+  layer_paint.SetMaskFilter(
+      skity::MaskFilter::MakeBlur(skity::BlurStyle::kInner, 5.f));
+  canvas->SaveLayer(skity::Rect::MakeWH(160.f, 112.f), layer_paint);
+  paint.SetColor(skity::ColorSetARGB(120, 40, 40, 40));
+  canvas->DrawCircle(40.f, 92.f, 14.f, paint);
+  canvas->DrawRect(skity::Rect::MakeXYWH(70.f, 80.f, 30.f, 24.f), paint);
+  canvas->Restore();
+}
+
+// Canvas-level A/B over the style pass: the same scene with the accelerator
+// on and off must be pixel-identical.
+TEST(SWAccel, MaskStylesCanvasAccelMatchesLegacy) {
+  constexpr int32_t kW = 160;
+  constexpr int32_t kH = 112;
+
+  skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto legacy_canvas =
+      skity::Canvas::MakeSoftwareCanvas(&legacy, kScalarCanvas);
+  legacy_canvas->DrawColor(skity::ColorSetARGB(255, 240, 240, 240));
+  DrawMaskStyleScene(legacy_canvas.get());
+
+  skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
+  accel_canvas->DrawColor(skity::ColorSetARGB(255, 240, 240, 240));
+  DrawMaskStyleScene(accel_canvas.get());
 
   const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
   const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());

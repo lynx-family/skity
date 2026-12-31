@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <vector>
 
 #include "src/graphic/blend_mode_priv.hpp"
 #include "src/graphic/color_priv.hpp"
@@ -2157,6 +2158,682 @@ void ApplyMaskRunKernel(uint8_t* HWY_RESTRICT dst_row,
     const uint32_t dst_pm = PMColorSwapRB(dst32[px]);
     dst32[px] = PMColorSwapRB(
         ApplyCoverage(PMColorSwapRB(blended32[px]), dst_pm, coverage));
+  }
+}
+
+// The tint pass of the drop shadow, in place over the blurred words: the
+// top byte (the fourth, the alpha) is the coverage; the new word is the
+// shadow color with the scaled alpha spliced into the top byte, or
+// exactly 0 when the scaled alpha is 0, as the scalar loop's
+// ColorSetA / Color_TRANSPARENT pair writes it.
+void TintShadowRowKernel(uint8_t* HWY_RESTRICT dst, size_t count,
+                         uint32_t rgb_word, uint32_t color_a) {
+  const hn::ScalableTag<uint32_t> d32;
+  const size_t vl = hn::Lanes(d32);
+  uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
+  const auto base = hn::Set(d32, rgb_word);
+  const auto shadow_a = hn::Set(d32, color_a);
+  const auto zero = hn::Set(d32, uint32_t{0});
+  size_t i = 0;
+  for (; i + vl <= count; i += vl) {
+    const auto coverage = hn::ShiftRight<24>(hn::LoadU(d32, dst32 + i));
+    const auto alpha = RoundMul(coverage, shadow_a);
+    hn::StoreU(hn::IfThenZeroElse(hn::Eq(alpha, zero),
+                                  hn::Or(base, hn::ShiftLeft<24>(alpha))),
+               d32, dst32 + i);
+  }
+  for (; i < count; i++) {
+    const auto coverage = static_cast<uint8_t>(dst32[i] >> 24);
+    const uint32_t alpha = static_cast<uint32_t>(
+        MulDiv255Round(coverage, static_cast<uint8_t>(color_a)));
+    dst32[i] = alpha ? (rgb_word | (alpha << 24)) : 0u;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ColorFilter row programs (ColorFilters::Matrix / SRGBGamma): one u32 lane
+// per pixel in PMColor convention, bit-exact with the scalar OnFilterColor
+// chain - the int16 coefficient quantization ((int16_t)(f * 255)), the
+// truncating /255, the clamp order, the UnPreMultiply reciprocal table and
+// the 256-entry gamma tables are all replicated exactly.
+
+// kRGBA memory word (0xAABBGGRR) <-> PMColor (0xAARRGGBB): bytes 0 and 2
+// trade places; G and A stay put.
+template <class D32>
+static inline hn::VFromD<D32> ColorFilterSwapRB(D32 d32, hn::VFromD<D32> w) {
+  const auto keep = hn::Set(d32, uint32_t{0xFF00FF00});
+  const auto rb = hn::AndNot(keep, w);
+  return hn::Or(hn::And(w, keep),
+                hn::Or(hn::ShiftLeft<16>(rb), hn::ShiftRight<16>(rb)));
+}
+
+// c' = (UnPreMultiply::ApplyScale(g_table_[a], c)): the scale multiply and
+// shift stay vectorized; the value-indexed table read itself has no vector
+// form on this repo's targets, so the alpha vector takes a short stack
+// round trip (buffers live in the caller, reused per row).
+template <class D32>
+static inline hn::VFromD<D32> ColorFilterScaleGather(
+    D32 d32, hn::VFromD<D32> alpha, const uint32_t* HWY_RESTRICT scale_table,
+    uint32_t* HWY_RESTRICT alpha_buf, uint32_t* HWY_RESTRICT scale_buf) {
+  const size_t vl = hn::Lanes(d32);
+  hn::StoreU(alpha, d32, alpha_buf);
+  for (size_t k = 0; k < vl; k++) {
+    scale_buf[k] = scale_table[alpha_buf[k]];
+  }
+  return hn::LoadU(d32, scale_buf);
+}
+
+template <class D32>
+static inline hn::VFromD<D32> ColorFilterUnpremul(D32 d32,
+                                                  hn::VFromD<D32> scale,
+                                                  hn::VFromD<D32> channel) {
+  return hn::ShiftRight<24>(
+      hn::Add(hn::Mul(scale, channel), hn::Set(d32, uint32_t{1} << 23)));
+}
+
+// Exact int32 trunc-toward-zero /255 for the matrix filter's bounded sums
+// (|x| <= 255 * 32767 * 4): sign split, then the two-term decomposition
+// x = 65536 * hi + lo with x / 255 = 257 * hi + (hi + lo) / 255 (65536 =
+// 255 * 257 + 1), where (hi + lo) <= 66044 and the i32-range magic
+// (t * 32897) >> 23 is exact over exactly that domain (first failure at
+// t = 66299; the fuse sweeps the whole t domain). All native 32-bit ops,
+// no widening.
+template <class DI>
+static inline hn::VFromD<DI> ColorFilterTruncDiv255(DI di, hn::VFromD<DI> v) {
+  const hn::RebindToUnsigned<DI> du;
+  const auto neg = hn::Lt(v, hn::Zero(di));
+  const auto mag = hn::BitCast(du, hn::Abs(v));
+  const auto hi = hn::ShiftRight<16>(mag);
+  const auto t = hn::Add(hi, hn::And(mag, hn::Set(du, uint32_t{0xffff})));
+  const auto q = hn::BitCast(
+      di, hn::ShiftRight<23>(hn::Mul(t, hn::Set(du, uint32_t{32897}))));
+  const auto total =
+      hn::Add(hn::BitCast(di, hn::Mul(hi, hn::Set(du, uint32_t{257}))), q);
+  return hn::IfThenElse(neg, hn::Sub(hn::Zero(di), total), total);
+}
+
+// MatrixColorFilter::OnFilterColor as a row kernel: unpremul via the
+// reciprocal table, the int16 matrix dot with truncating /255 + offset +
+// clamp per output channel, then re-premultiply. matrix is the filter's
+// row-major [out channel][cR, cG, cB, cA, offset] int16 form.
+void MatrixColorFilterRowKernel(uint32_t* HWY_RESTRICT words, size_t count,
+                                const int16_t* HWY_RESTRICT matrix,
+                                const uint32_t* HWY_RESTRICT scale_table,
+                                int32_t swap_rb) {
+  const hn::ScalableTag<uint32_t> d32;
+  const hn::Rebind<int32_t, decltype(d32)> di;
+  const size_t vl = hn::Lanes(d32);
+  const auto k255 = hn::Set(di, int32_t{255});
+  const auto k0 = hn::Zero(di);
+
+  hn::VFromD<decltype(di)> coef[4][4];
+  hn::VFromD<decltype(di)> offset[4];
+  for (int32_t j = 0; j < 4; j++) {
+    for (int32_t c = 0; c < 4; c++) {
+      coef[j][c] = hn::Set(di, static_cast<int32_t>(matrix[j * 5 + c]));
+    }
+    offset[j] = hn::Set(di, static_cast<int32_t>(matrix[j * 5 + 4]));
+  }
+
+  alignas(64) uint32_t alpha_buf[4 * (HWY_MAX_BYTES / 4)];
+  alignas(64) uint32_t scale_buf[4 * (HWY_MAX_BYTES / 4)];
+
+  // One pixel vector's full math, PMColor convention in and out.
+  auto process = [&](hn::VFromD<decltype(d32)> w,
+                     hn::VFromD<decltype(d32)> scale) SKITY_LAMBDA_ATTR {
+    const auto ur = ColorFilterUnpremul(
+        d32, scale,
+        hn::And(hn::ShiftRight<16>(w), hn::Set(d32, uint32_t{255})));
+    const auto ug = ColorFilterUnpremul(
+        d32, scale, hn::And(hn::ShiftRight<8>(w), hn::Set(d32, uint32_t{255})));
+    const auto ub = ColorFilterUnpremul(
+        d32, scale, hn::And(w, hn::Set(d32, uint32_t{255})));
+    const auto uri = hn::BitCast(di, ur);
+    const auto ugi = hn::BitCast(di, ug);
+    const auto ubi = hn::BitCast(di, ub);
+    const auto ai = hn::BitCast(di, hn::ShiftRight<24>(w));
+    hn::VFromD<decltype(di)> outv[4];
+    for (int32_t j = 0; j < 4; j++) {
+      const auto sum =
+          hn::Add(hn::Add(hn::Mul(uri, coef[j][0]), hn::Mul(ugi, coef[j][1])),
+                  hn::Add(hn::Mul(ubi, coef[j][2]), hn::Mul(ai, coef[j][3])));
+      outv[j] = hn::Min(
+          hn::Max(hn::Add(ColorFilterTruncDiv255(di, sum), offset[j]), k0),
+          k255);
+    }
+    const auto av = hn::BitCast(d32, outv[3]);
+    return hn::Or(
+        hn::ShiftLeft<24>(av),
+        hn::Or(hn::ShiftLeft<16>(RoundMul(hn::BitCast(d32, outv[0]), av)),
+               hn::Or(hn::ShiftLeft<8>(RoundMul(hn::BitCast(d32, outv[1]), av)),
+                      RoundMul(hn::BitCast(d32, outv[2]), av))));
+  };
+
+  size_t i = 0;
+  // Groups of four vectors share one scale gather: the store-to-load
+  // round trip pays its latency once per 4 * vl pixels.
+  for (; i + 4 * vl <= count; i += 4 * vl) {
+    hn::VFromD<decltype(d32)> w[4];
+    hn::VFromD<decltype(d32)> scale[4];
+    for (size_t k = 0; k < 4; k++) {
+      w[k] = hn::LoadU(d32, words + i + k * vl);
+      if (swap_rb != 0) {
+        w[k] = ColorFilterSwapRB(d32, w[k]);
+      }
+      hn::StoreU(hn::ShiftRight<24>(w[k]), d32, alpha_buf + k * vl);
+    }
+    for (size_t k = 0; k < 4 * vl; k++) {
+      scale_buf[k] = scale_table[alpha_buf[k]];
+    }
+    for (size_t k = 0; k < 4; k++) {
+      scale[k] = hn::LoadU(d32, scale_buf + k * vl);
+      auto res = process(w[k], scale[k]);
+      if (swap_rb != 0) {
+        res = ColorFilterSwapRB(d32, res);
+      }
+      hn::StoreU(res, d32, words + i + k * vl);
+    }
+  }
+  for (; i + vl <= count; i += vl) {
+    auto w = hn::LoadU(d32, words + i);
+    if (swap_rb != 0) {
+      w = ColorFilterSwapRB(d32, w);
+    }
+    const auto scale = ColorFilterScaleGather(
+        d32, hn::ShiftRight<24>(w), scale_table, alpha_buf, scale_buf);
+    auto res = process(w, scale);
+    if (swap_rb != 0) {
+      res = ColorFilterSwapRB(d32, res);
+    }
+    hn::StoreU(res, d32, words + i);
+  }
+  // Scalar tail: the OnFilterColor body itself (swizzle included), so the
+  // two forms cross-check on every call.
+  for (; i < count; i++) {
+    const uint32_t src_mem = words[i];
+    const uint32_t src_pm =
+        swap_rb != 0 ? ((src_mem & 0xFF00FF00u) | ((src_mem & 0xFFu) << 16) |
+                        ((src_mem >> 16) & 0xFFu))
+                     : src_mem;
+    const Color src = PMColorToColor(src_pm);
+    const int32_t src_u32[4] = {
+        int32_t(ColorGetR(src)), int32_t(ColorGetG(src)),
+        int32_t(ColorGetB(src)), int32_t(ColorGetA(src))};
+    uint8_t dst_u8[4];
+    for (size_t j = 0; j < 4; ++j) {
+      const int32_t mul_u32 =
+          src_u32[0] * matrix[j * 5] + src_u32[1] * matrix[j * 5 + 1] +
+          src_u32[2] * matrix[j * 5 + 2] + src_u32[3] * matrix[j * 5 + 3];
+      dst_u8[j] = static_cast<uint8_t>(
+          std::clamp(mul_u32 / 255 + matrix[j * 5 + 4], 0, 255));
+    }
+    const uint32_t out_pm = ColorToPMColor(
+        ColorSetARGB(dst_u8[3], dst_u8[0], dst_u8[1], dst_u8[2]));
+    words[i] = swap_rb != 0
+                   ? ((out_pm & 0xFF00FF00u) | ((out_pm & 0xFFu) << 16) |
+                      ((out_pm >> 16) & 0xFFu))
+                   : out_pm;
+  }
+}
+
+// SRGBGammaColorFilter::OnFilterColor as a row kernel: unpremul via the
+// reciprocal table, one 256-entry straight-channel table lookup per RGB
+// (value-indexed like the scale gather, through a stack round trip), alpha
+// passthrough, re-premultiply.
+void GammaColorFilterRowKernel(uint32_t* HWY_RESTRICT words, size_t count,
+                               const uint8_t* HWY_RESTRICT lut,
+                               const uint32_t* HWY_RESTRICT scale_table,
+                               int32_t swap_rb) {
+  const hn::ScalableTag<uint32_t> d32;
+  const size_t vl = hn::Lanes(d32);
+
+  alignas(64) uint32_t chan_buf[3][HWY_MAX_BYTES / 4];
+  alignas(64) uint32_t alpha_buf[HWY_MAX_BYTES / 4];
+  alignas(64) uint32_t scale_buf[HWY_MAX_BYTES / 4];
+  size_t i = 0;
+  for (; i + vl <= count; i += vl) {
+    auto w = hn::LoadU(d32, words + i);
+    if (swap_rb != 0) {
+      w = ColorFilterSwapRB(d32, w);
+    }
+    const auto a = hn::ShiftRight<24>(w);
+    const auto scale =
+        ColorFilterScaleGather(d32, a, scale_table, alpha_buf, scale_buf);
+    const auto ur = ColorFilterUnpremul(
+        d32, scale,
+        hn::And(hn::ShiftRight<16>(w), hn::Set(d32, uint32_t{255})));
+    const auto ug = ColorFilterUnpremul(
+        d32, scale, hn::And(hn::ShiftRight<8>(w), hn::Set(d32, uint32_t{255})));
+    const auto ub = ColorFilterUnpremul(
+        d32, scale, hn::And(w, hn::Set(d32, uint32_t{255})));
+
+    hn::StoreU(ur, d32, chan_buf[0]);
+    hn::StoreU(ug, d32, chan_buf[1]);
+    hn::StoreU(ub, d32, chan_buf[2]);
+    for (size_t k = 0; k < vl; k++) {
+      chan_buf[0][k] = lut[chan_buf[0][k]];
+      chan_buf[1][k] = lut[chan_buf[1][k]];
+      chan_buf[2][k] = lut[chan_buf[2][k]];
+    }
+    const auto lr = RoundMul(hn::LoadU(d32, chan_buf[0]), a);
+    const auto lg = RoundMul(hn::LoadU(d32, chan_buf[1]), a);
+    const auto lb = RoundMul(hn::LoadU(d32, chan_buf[2]), a);
+    auto res =
+        hn::Or(hn::ShiftLeft<24>(a),
+               hn::Or(hn::ShiftLeft<16>(lr), hn::Or(hn::ShiftLeft<8>(lg), lb)));
+    if (swap_rb != 0) {
+      res = ColorFilterSwapRB(d32, res);
+    }
+    hn::StoreU(res, d32, words + i);
+  }
+  for (; i < count; i++) {
+    const uint32_t src_mem = words[i];
+    const uint32_t src_pm =
+        swap_rb != 0 ? ((src_mem & 0xFF00FF00u) | ((src_mem & 0xFFu) << 16) |
+                        ((src_mem >> 16) & 0xFFu))
+                     : src_mem;
+    const Color src = PMColorToColor(src_pm);
+    const uint32_t out_pm =
+        ColorToPMColor(ColorSetARGB(ColorGetA(src), lut[ColorGetR(src)],
+                                    lut[ColorGetG(src)], lut[ColorGetB(src)]));
+    words[i] = swap_rb != 0
+                   ? ((out_pm & 0xFF00FF00u) | ((out_pm & 0xFFu) << 16) |
+                      ((out_pm >> 16) & 0xFFu))
+                   : out_pm;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Morphology (ImageFilters::Erode / Dilate): per-byte-channel clamped-window
+// min (erode) / max (dilate). min/max are idempotent, commutative and
+// associative, so any window decomposition matches the scalar morph<> loop
+// bit-for-bit; identity elements (0 for dilate, 255 for erode) reproduce the
+// scalar clamped window without edge branches.
+//
+// The horizontal pass treats a row as a flat 4 * width byte array: the
+// window of pixel i is the 4-byte-aligned byte range [4i, 4i + 8r + 4), so a
+// byte-wise min/max is exactly the scalar loop's per-channel min/max. The
+// vertical pass keeps every byte column independent, one column per lane.
+
+template <bool kDilate>
+static inline uint8_t MorphByte(uint8_t a, uint8_t b) {
+  return kDilate ? (a > b ? a : b) : (a < b ? a : b);
+}
+
+template <bool kDilate, class V>
+static inline V MorphVec(V a, V b) {
+  return kDilate ? hn::Max(a, b) : hn::Min(a, b);
+}
+
+// Horizontal morphology over rows [y_begin, y_end). The window of pixel i
+// is the 4-byte-aligned byte range [4i, 4i + 8r + 4) of the identity-padded
+// staging row, tapped at 4-byte strides so every byte channel stays
+// independent. Small windows sweep the taps directly (brute force, no edge
+// branches); large windows use a dyadic tap decomposition: levels[0] is the
+// staging row and levels[t][s] holds the op over the 2^t consecutive pixels
+// (of channel s % 4) starting at staging byte s, built by one shifted-load
+// doubling pass per level - pure vector loads, no lane shuffles. The 2r + 1
+// window taps tile exactly into popcount(2r + 1) power-of-two pixel runs,
+// so the output pass combines that many loads: O(log r) work per pixel
+// instead of O(r), exact for every radius (min/max are order-independent).
+// Every level carries an identity tail past the row because the doubling
+// passes read ahead up to 4 << T bytes.
+template <bool kDilate>
+static void MorphHorizontalImpl(const uint8_t* HWY_RESTRICT src,
+                                size_t src_row_bytes, uint8_t* HWY_RESTRICT dst,
+                                size_t dst_row_bytes, int32_t width,
+                                int32_t height, int32_t radius, int32_t y_begin,
+                                int32_t y_end) {
+  const uint8_t identity = kDilate ? 0 : 255;
+  const size_t n = static_cast<size_t>(width) * 4;
+  const size_t pad = static_cast<size_t>(radius) * 4;
+  const size_t p = n + 2 * pad;
+  const size_t taps = 2 * static_cast<size_t>(radius) + 1;
+
+  // Highest level needed: the largest power-of-two run of the window.
+  int32_t top = 0;
+  while ((static_cast<size_t>(2) << top) <= taps) {
+    top++;
+  }
+  const size_t buf = p + (static_cast<size_t>(4) << top);
+
+  // Binary decomposition of the 2r + 1 taps into power-of-two pixel runs.
+  int32_t run_level[34];
+  int32_t run_off[34];
+  int32_t run_count = 0;
+  {
+    size_t rem = taps;
+    size_t off = 0;
+    while (rem > 0) {
+      int32_t e = 0;
+      while ((static_cast<size_t>(2) << e) <= rem) {
+        e++;
+      }
+      run_level[run_count] = e;
+      run_off[run_count] = static_cast<int32_t>(off);
+      run_count++;
+      off += static_cast<size_t>(1) << e;
+      rem -= static_cast<size_t>(1) << e;
+    }
+  }
+
+  // One flat scratch, `top` + 1 levels of `buf` bytes each, reused across
+  // rows: level 0 gets the padded row each time, the identity tail survives.
+  std::vector<uint8_t> scratch(buf * (static_cast<size_t>(top) + 1), identity);
+  uint8_t* HWY_RESTRICT stage = scratch.data();
+
+  for (int32_t y = y_begin; y < y_end; y++) {
+    const uint8_t* HWY_RESTRICT row =
+        src + static_cast<size_t>(y) * src_row_bytes;
+    uint8_t* HWY_RESTRICT out = dst + static_cast<size_t>(y) * dst_row_bytes;
+    memcpy(stage + pad, row, n);
+
+    if constexpr (HWY_MAX_BYTES >= 16) {
+      const hn::CappedTag<uint8_t, 64> d8;
+      const size_t vl = hn::Lanes(d8);
+      const auto identity_v = hn::Set(d8, identity);
+      if (taps * 4 <= 2 * vl) {
+        size_t q = 0;
+        for (; q + vl <= n; q += vl) {
+          auto acc = identity_v;
+          for (size_t j = 0; j < taps; j++) {
+            acc = MorphVec<kDilate>(acc, hn::LoadU(d8, stage + q + 4 * j));
+          }
+          hn::StoreU(acc, d8, out + q);
+        }
+        for (; q < n; q++) {
+          uint8_t acc = identity;
+          for (size_t j = 0; j < taps; j++) {
+            acc = MorphByte<kDilate>(stage[q + 4 * j], acc);
+          }
+          out[q] = acc;
+        }
+      } else {
+        // Doubling passes: level t = op of two 2^(t-1)-pixel runs, one
+        // shifted-load apart.
+        for (int32_t t = 1; t <= top; t++) {
+          uint8_t* HWY_RESTRICT cur = stage + static_cast<size_t>(t) * buf;
+          const uint8_t* HWY_RESTRICT prev =
+              stage + static_cast<size_t>(t - 1) * buf;
+          const size_t off = static_cast<size_t>(4) << (t - 1);
+          size_t q = 0;
+          for (; q + vl <= p; q += vl) {
+            hn::StoreU(MorphVec<kDilate>(hn::LoadU(d8, prev + q),
+                                         hn::LoadU(d8, prev + q + off)),
+                       d8, cur + q);
+          }
+          for (; q < p; q++) {
+            cur[q] = MorphByte<kDilate>(prev[q], prev[q + off]);
+          }
+        }
+        // Output: combine the runs; tap j of row byte q is staged at
+        // q + 4 * j (the identity pads flank the row).
+        size_t q = 0;
+        for (; q + vl <= n; q += vl) {
+          auto acc = identity_v;
+          for (int32_t k = 0; k < run_count; k++) {
+            const uint8_t* HWY_RESTRICT level =
+                stage + static_cast<size_t>(run_level[k]) * buf;
+            acc = MorphVec<kDilate>(acc,
+                                    hn::LoadU(d8, level + q + 4 * run_off[k]));
+          }
+          hn::StoreU(acc, d8, out + q);
+        }
+        for (; q < n; q++) {
+          uint8_t acc = identity;
+          for (int32_t k = 0; k < run_count; k++) {
+            const uint8_t* HWY_RESTRICT level =
+                stage + static_cast<size_t>(run_level[k]) * buf;
+            acc = MorphByte<kDilate>(level[q + 4 * run_off[k]], acc);
+          }
+          out[q] = acc;
+        }
+      }
+    } else {
+      for (size_t q = 0; q < n; q++) {
+        uint8_t acc = identity;
+        for (size_t j = 0; j < taps; j++) {
+          acc = MorphByte<kDilate>(stage[q + 4 * j], acc);
+        }
+        out[q] = acc;
+      }
+    }
+  }
+}
+
+// One vertical strip: `count` byte columns starting at x_off, one column per
+// lane. The padded row sequence (radius identity rows, height source rows,
+// radius identity rows) is scanned down (prefix) and up (suffix) in
+// window-sized blocks; output row y is op(suffix[y], prefix[y + window - 1])
+// - the same two-adjacent-blocks property as the horizontal pass. `full`
+// strips load and store the vectors directly; the final partial strip stages
+// through identity-padded stack buffers so nothing crosses width * 4.
+template <bool kDilate>
+static void MorphVerticalStrip(const uint8_t* HWY_RESTRICT src,
+                               size_t src_row_bytes, int32_t height, size_t pad,
+                               size_t rows, size_t window, size_t x_off,
+                               size_t count, uint8_t* HWY_RESTRICT dst,
+                               size_t dst_row_bytes, uint8_t* HWY_RESTRICT pre,
+                               uint8_t* HWY_RESTRICT suf,
+                               uint8_t* HWY_RESTRICT load_buf,
+                               uint8_t* HWY_RESTRICT store_buf) {
+  const hn::CappedTag<uint8_t, 64> d8;
+  const size_t vl = hn::Lanes(d8);
+  const uint8_t identity = kDilate ? 0 : 255;
+  const auto identity_v = hn::Set(d8, identity);
+  const bool full = count >= vl;
+
+  for (size_t k = 0; k < rows; k++) {
+    auto elem = identity_v;
+    if (k >= pad && k < pad + static_cast<size_t>(height)) {
+      const uint8_t* row = src + (k - pad) * src_row_bytes + x_off;
+      if (full) {
+        elem = hn::LoadU(d8, row);
+      } else {
+        memcpy(load_buf, row, count);
+        elem = hn::LoadU(d8, load_buf);
+      }
+    }
+    if (k % window != 0) {
+      elem = MorphVec<kDilate>(elem, hn::LoadU(d8, pre + (k - 1) * vl));
+    }
+    hn::StoreU(elem, d8, pre + k * vl);
+  }
+  for (size_t k = rows; k-- > 0;) {
+    auto elem = identity_v;
+    if (k >= pad && k < pad + static_cast<size_t>(height)) {
+      const uint8_t* row = src + (k - pad) * src_row_bytes + x_off;
+      if (full) {
+        elem = hn::LoadU(d8, row);
+      } else {
+        memcpy(load_buf, row, count);
+        elem = hn::LoadU(d8, load_buf);
+      }
+    }
+    if ((k + 1) % window != 0 && k + 1 < rows) {
+      elem = MorphVec<kDilate>(elem, hn::LoadU(d8, suf + (k + 1) * vl));
+    }
+    hn::StoreU(elem, d8, suf + k * vl);
+  }
+  for (int32_t y = 0; y < height; y++) {
+    const size_t k = static_cast<size_t>(y);
+    const auto lo = hn::LoadU(d8, suf + k * vl);
+    const auto hi = hn::LoadU(d8, pre + (k + window - 1) * vl);
+    const auto res = MorphVec<kDilate>(lo, hi);
+    if (full) {
+      hn::StoreU(res, d8, dst + k * dst_row_bytes + x_off);
+    } else {
+      hn::StoreU(res, d8, store_buf);
+      memcpy(dst + k * dst_row_bytes + x_off, store_buf, count);
+    }
+  }
+}
+
+template <bool kDilate>
+static void MorphVerticalImpl(const uint8_t* HWY_RESTRICT src,
+                              size_t src_row_bytes, uint8_t* HWY_RESTRICT dst,
+                              size_t dst_row_bytes, int32_t width,
+                              int32_t height, int32_t radius, int32_t x_begin,
+                              int32_t x_end) {
+  const uint8_t identity = kDilate ? 0 : 255;
+  const size_t pad = static_cast<size_t>(radius);
+  const size_t rows = static_cast<size_t>(height) + 2 * pad;
+  const size_t window = 2 * static_cast<size_t>(radius) + 1;
+
+  if constexpr (HWY_MAX_BYTES >= 16) {
+    const hn::CappedTag<uint8_t, 64> d8;
+    const size_t vl = hn::Lanes(d8);
+    std::vector<uint8_t> prefix(rows * vl, identity);
+    std::vector<uint8_t> suffix(rows * vl, identity);
+    alignas(64) uint8_t load_buf[HWY_MAX_BYTES];
+    alignas(64) uint8_t store_buf[HWY_MAX_BYTES];
+    memset(load_buf, identity, sizeof(load_buf));
+
+    int32_t x = x_begin;
+    for (; x + static_cast<int32_t>(vl) <= x_end;
+         x += static_cast<int32_t>(vl)) {
+      MorphVerticalStrip<kDilate>(src, src_row_bytes, height, pad, rows, window,
+                                  static_cast<size_t>(x), vl, dst,
+                                  dst_row_bytes, prefix.data(), suffix.data(),
+                                  load_buf, store_buf);
+    }
+    for (; x < x_end; x += static_cast<int32_t>(vl)) {
+      MorphVerticalStrip<kDilate>(
+          src, src_row_bytes, height, pad, rows, window, static_cast<size_t>(x),
+          static_cast<size_t>(x_end) - x, dst, dst_row_bytes, prefix.data(),
+          suffix.data(), load_buf, store_buf);
+    }
+  } else {
+    for (int32_t x = x_begin; x < x_end; x++) {
+      for (int32_t y = 0; y < height; y++) {
+        uint8_t acc = identity;
+        const int32_t lo = y - radius > 0 ? y - radius : 0;
+        const int32_t hi = y + radius < height - 1 ? y + radius : height - 1;
+        for (int32_t t = lo; t <= hi; t++) {
+          acc = MorphByte<kDilate>(src[static_cast<size_t>(t) * src_row_bytes +
+                                       static_cast<size_t>(x)],
+                                   acc);
+        }
+        dst[static_cast<size_t>(y) * dst_row_bytes + static_cast<size_t>(x)] =
+            acc;
+      }
+    }
+  }
+}
+
+void MorphHorizontalKernel(const uint8_t* src, size_t src_row_bytes,
+                           uint8_t* dst, size_t dst_row_bytes, int32_t width,
+                           int32_t height, int32_t radius, int32_t dilate,
+                           int32_t y_begin, int32_t y_end) {
+  if (dilate != 0) {
+    MorphHorizontalImpl<true>(src, src_row_bytes, dst, dst_row_bytes, width,
+                              height, radius, y_begin, y_end);
+  } else {
+    MorphHorizontalImpl<false>(src, src_row_bytes, dst, dst_row_bytes, width,
+                               height, radius, y_begin, y_end);
+  }
+}
+
+void MorphVerticalKernel(const uint8_t* src, size_t src_row_bytes, uint8_t* dst,
+                         size_t dst_row_bytes, int32_t width, int32_t height,
+                         int32_t radius, int32_t dilate, int32_t x_begin,
+                         int32_t x_end) {
+  if (dilate != 0) {
+    MorphVerticalImpl<true>(src, src_row_bytes, dst, dst_row_bytes, width,
+                            height, radius, x_begin, x_end);
+  } else {
+    MorphVerticalImpl<false>(src, src_row_bytes, dst, dst_row_bytes, width,
+                             height, radius, x_begin, x_end);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Mask filter styles (BlurStyle::kSolid / kOuter / kInner): the pass after
+// the blur, in place over the blurred words with the raw layer's words as
+// the mask. Per byte channel, bit-exact with the scalar per-pixel loops:
+//   kSolid: a pixel the raw layer covers takes the raw layer's word.
+//   kOuter: a pixel the raw layer covers at least as strongly as the blur
+//           is cleared.
+//   kInner: a pixel the raw layer covers keeps (blurred * scale) >> 8 in
+//           every channel, scale the table's entry for the pair of alphas
+//           (the scalar loop's float expression, evaluated once); a pixel
+//           the raw layer does not cover is cleared.
+// The styles go by bytes, so the channel order does not matter.
+
+void MaskStyleKernel(const uint8_t* HWY_RESTRICT raw, size_t raw_row_bytes,
+                     uint8_t* HWY_RESTRICT blurred, size_t row_bytes,
+                     int32_t width, int32_t height, int32_t style,
+                     const uint8_t* HWY_RESTRICT inner_scale) {
+  const hn::ScalableTag<uint32_t> d32;
+  const size_t vl = hn::Lanes(d32);
+  const auto zero = hn::Zero(d32);
+  const auto packed = hn::Set(d32, uint32_t{0xFF00FF});
+  // The scale lookups of one vector go through the stack: no target in this
+  // repo gathers by lane index.
+  alignas(64) uint32_t index_buf[HWY_MAX_BYTES / 4];
+  alignas(64) uint32_t scale_buf[HWY_MAX_BYTES / 4];
+
+  for (int32_t y = 0; y < height; y++) {
+    const uint32_t* raw32 = reinterpret_cast<const uint32_t*>(
+        raw + static_cast<size_t>(y) * raw_row_bytes);
+    uint32_t* blurred32 = reinterpret_cast<uint32_t*>(
+        blurred + static_cast<size_t>(y) * row_bytes);
+    const size_t count = static_cast<size_t>(width);
+    size_t i = 0;
+    for (; i + vl <= count; i += vl) {
+      const auto raw_word = hn::LoadU(d32, raw32 + i);
+      const auto blurred_word = hn::LoadU(d32, blurred32 + i);
+      const auto raw_a = hn::ShiftRight<24>(raw_word);
+      const auto blurred_a = hn::ShiftRight<24>(blurred_word);
+      hn::VFromD<decltype(d32)> res;
+      if (style == static_cast<int32_t>(BlurStyle::kSolid)) {
+        res = hn::IfThenElse(hn::Eq(raw_a, zero), blurred_word, raw_word);
+      } else if (style == static_cast<int32_t>(BlurStyle::kOuter)) {
+        const auto covered =
+            hn::And(hn::Ne(raw_a, zero), hn::Ge(raw_a, blurred_a));
+        res = hn::IfThenZeroElse(covered, blurred_word);
+      } else {
+        // inner_scale[raw_a * 256 + blurred_a]
+        hn::StoreU(hn::Add(hn::ShiftLeft<8>(raw_a), blurred_a), d32, index_buf);
+        for (size_t k = 0; k < vl; k++) {
+          scale_buf[k] = inner_scale[index_buf[k]];
+        }
+        const auto scale = hn::LoadU(d32, scale_buf);
+        // AlphaMulQ's packed form on the word: (channel * scale) >> 8.
+        const auto rb =
+            hn::ShiftRight<8>(hn::Mul(hn::And(blurred_word, packed), scale));
+        const auto ag =
+            hn::Mul(hn::And(hn::ShiftRight<8>(blurred_word), packed), scale);
+        res = hn::And(rb, packed);
+        res = hn::Or(res, hn::AndNot(packed, ag));
+        res = hn::IfThenZeroElse(hn::Eq(raw_a, zero), res);
+      }
+      hn::StoreU(res, d32, blurred32 + i);
+    }
+    for (; i < count; i++) {
+      const uint32_t raw_word = raw32[i];
+      const uint32_t blurred_word = blurred32[i];
+      const uint32_t raw_a = raw_word >> 24;
+      const uint32_t blurred_a = blurred_word >> 24;
+      uint32_t res = blurred_word;
+      if (style == static_cast<int32_t>(BlurStyle::kSolid)) {
+        if (raw_a > 0) {
+          res = raw_word;
+        }
+      } else if (style == static_cast<int32_t>(BlurStyle::kOuter)) {
+        if (raw_a > 0 && raw_a >= blurred_a) {
+          res = 0;
+        }
+      } else if (raw_a > 0) {
+        const uint32_t scale = inner_scale[raw_a * 256 + blurred_a];
+        const uint32_t rb = ((blurred_word & 0xFF00FFu) * scale) >> 8;
+        const uint32_t ag = ((blurred_word >> 8) & 0xFF00FFu) * scale;
+        res = (rb & 0xFF00FFu) | (ag & ~0xFF00FFu);
+      } else {
+        res = 0;
+      }
+      blurred32[i] = res;
+    }
   }
 }
 

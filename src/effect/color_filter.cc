@@ -162,6 +162,11 @@ PMColor SRGBGammaColorFilter::OnFilterColor(PMColor src_pm) const {
                                      table[ColorGetB(src)]));
 }
 
+const uint8_t* SRGBGammaColorFilter::GetTable() const {
+  return type_ == ColorFilterType::kLinearToSRGBGamma ? linear_to_srgb_table
+                                                      : srgb_to_linear_table;
+}
+
 PMColor BlendColorFilter::OnFilterColor(PMColor src) const {
   return PorterDuffBlend(pm_color_, src, mode_);
 }

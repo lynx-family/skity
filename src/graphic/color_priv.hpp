@@ -88,5 +88,10 @@ static inline PMColor PMColorSwapRB(PMColor color) {
                       ColorGetR(color));
 }
 
+// The 256-entry reciprocal table PMColorToColor unpremultiplies through
+// (index by alpha, apply with (scale * component + (1 << 23)) >> 24);
+// exposed for the SIMD color-filter kernels, which replicate that math.
+const uint32_t* GetUnPreMultiplyScaleTable();
+
 }  // namespace skity
 #endif  // SRC_GRAPHIC_COLOR_PRIV_HPP

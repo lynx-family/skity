@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <skity/effect/mask_filter.hpp>
 #include <skity/graphic/blend_mode.hpp>
 #include <skity/graphic/tile_mode.hpp>
 #include <skity/macros.hpp>
@@ -216,6 +217,47 @@ struct ColorFilterParams {
   const void* callback_ctx = nullptr;
 };
 
+// A blend color filter over `count` words of a row in place: the filter's
+// color, a PMColor word, composited over every pixel with its blend mode
+// through the full-coverage kernels of FillSolidSpans. The words are
+// ColorType::kRGBA memory (0xAABBGGRR). Returns false (without touching
+// pixels) when the accelerator is unavailable (Validate fuse), in which
+// case the caller runs the filter's scalar call.
+SW_ACCEL_ENTRY_API bool BlendColorFilterRow(uint32_t* words, size_t count,
+                                            uint32_t color_pm, BlendMode mode);
+
+// The matrix color filter's per-pixel math as a row kernel over `count`
+// in-place kRGBA memory words: the unpremultiplication through the
+// reciprocal table, the int16 coefficient dot, the truncating /255, the
+// offset and the clamp, then the premultiplication, byte for byte the
+// filter's scalar call. matrix is the filter's row-major int16 form
+// ([out channel][R, G, B, A, offset]). Same return contract as
+// BlendColorFilterRow.
+SW_ACCEL_ENTRY_API bool ApplyMatrixColorFilterRow(uint32_t* words, size_t count,
+                                                  const int16_t* matrix);
+
+// The same for the sRGB gamma color filters: lut is the filter's shared
+// 256-entry table for the straight color channels, the alpha passes
+// through.
+SW_ACCEL_ENTRY_API bool ApplyGammaColorFilterRow(uint32_t* words, size_t count,
+                                                 const uint8_t* lut);
+
+// The pass of a blur mask filter after the blur, for the solid, outer and
+// inner styles: the blurred image (`blurred`, 4-byte pixels, in place)
+// against the raw layer it was blurred from (`raw`, 4-byte pixels, read
+// only; both images width x height with their row strides). A solid style
+// keeps the raw color wherever the raw layer has alpha; an outer style
+// clears wherever the raw alpha is at least the blurred alpha; an inner
+// style scales the blurred color by both alphas and clears the rest.
+// Bit-exact with the scalar per-pixel loops the filter keeps as its
+// fallback. The normal style has no such pass. Same return contract as
+// BlendColorFilterRow, and false for the normal style.
+SW_ACCEL_ENTRY_API bool MaskFilterStyleRows(const uint8_t* raw,
+                                            size_t raw_row_bytes,
+                                            uint8_t* blurred, size_t row_bytes,
+                                            int32_t width, int32_t height,
+                                            BlurStyle style);
+
 // Precomputed, POD description of one image draw, built by the software
 // brush from the shader's pixmap, transform and sampling options. The fetch
 // reproduces the legacy PixmapBrush chain bit-exactly (the sampled color and
@@ -333,6 +375,57 @@ SW_ACCEL_ENTRY_API bool StackBlurHorizontal(const uint8_t* src,
 SW_ACCEL_ENTRY_API bool StackBlurVertical(uint8_t* dst, size_t row_bytes,
                                           int32_t width, int32_t height,
                                           int32_t radius, int32_t x_begin,
+                                          int32_t x_end);
+
+// The tint pass of the drop shadow, in place over the blurred
+// 4-byte-per-pixel image: a pixel's fourth byte (the alpha) is its
+// coverage, its new alpha is MulDiv255Round(coverage, the alpha of
+// shadow_color) and its color channels become shadow_color's, straight
+// (not premultiplied); a pixel whose new alpha is 0 becomes exactly 0.
+// Only the fourth byte is read, so [R, G, B, A] and [B, G, R, A] words
+// both serve. shadow_color is a Color word (0xAARRGGBB, straight).
+// Bit-exact with the scalar per-pixel loop the filter keeps as its
+// fallback.
+//
+// Like FillSolidSpans, the caller must have the accelerator enabled on
+// its canvas. Returns false (without touching pixels) when the arguments
+// are invalid or the accelerator is unavailable (Validate fuse), in which
+// case the caller runs its scalar loop.
+SW_ACCEL_ENTRY_API bool TintShadowRows(uint8_t* dst_base, size_t row_bytes,
+                                       int32_t width, int32_t height,
+                                       uint32_t shadow_color);
+
+// One pass of the erode / dilate morphology over 4-byte-per-pixel images:
+// every byte channel takes the min (erode) or the max (dilate) over the
+// radius pixels on either side along the pass, clamped to the edge like
+// the scalar pass, which makes the result the same byte for byte whatever
+// the channel order or alpha type. The horizontal pass writes rows
+// [y_begin, y_end) of the height rows, reading src_row_bytes-strided rows
+// from src and writing dst_row_bytes-strided rows to dst; the vertical pass
+// writes the byte columns [x_begin, x_end) of the width * 4 a row holds,
+// in place when src and dst are the same buffer. The radius is clamped to
+// the extent of the pass minus one. Rows are independent in the horizontal
+// pass and byte columns in the vertical one, so the strips may run in
+// parallel on distinct ranges.
+//
+// Like FillSolidSpans, the caller must have the accelerator enabled on
+// its canvas. Returns false (without touching pixels) when the arguments
+// are invalid, the pass has no extent to filter (radius <= 0, or one
+// pixel along the pass) or the accelerator is unavailable (Validate
+// fuse), in which case the caller runs its scalar pass. An empty range
+// returns true and writes nothing.
+SW_ACCEL_ENTRY_API bool MorphHorizontalRows(const uint8_t* src,
+                                            size_t src_row_bytes, uint8_t* dst,
+                                            size_t dst_row_bytes, int32_t width,
+                                            int32_t height, int32_t radius,
+                                            bool dilate, int32_t y_begin,
+                                            int32_t y_end);
+
+SW_ACCEL_ENTRY_API bool MorphVerticalRows(const uint8_t* src,
+                                          size_t src_row_bytes, uint8_t* dst,
+                                          size_t dst_row_bytes, int32_t width,
+                                          int32_t height, int32_t radius,
+                                          bool dilate, int32_t x_begin,
                                           int32_t x_end);
 
 }  // namespace sw_accel

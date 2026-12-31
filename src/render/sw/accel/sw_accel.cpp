@@ -13,11 +13,13 @@
 #include <hwy/foreach_target.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <vector>
 
 #include "src/graphic/blend_mode_priv.hpp"
 #include "src/graphic/color_priv.hpp"
@@ -107,6 +109,12 @@ HWY_EXPORT(MaskRunSrcOverKernel);
 HWY_EXPORT(ApplyMaskRunKernel);
 HWY_EXPORT(StackBlurHorizontalKernel);
 HWY_EXPORT(StackBlurVerticalKernel);
+HWY_EXPORT(TintShadowRowKernel);
+HWY_EXPORT(MorphHorizontalKernel);
+HWY_EXPORT(MorphVerticalKernel);
+HWY_EXPORT(MatrixColorFilterRowKernel);
+HWY_EXPORT(GammaColorFilterRowKernel);
+HWY_EXPORT(MaskStyleKernel);
 
 namespace {
 
@@ -865,6 +873,10 @@ bool g_available = false;
 bool ValidateGradients();
 bool ValidateGradientModes();
 bool ValidateStackBlur();
+bool ValidateShadowTint();
+bool ValidateMorphology();
+bool ValidateColorFilterProgram();
+bool ValidateMaskStyles();
 
 void ValidateOnce() {
   // Same deterministic pattern shape as the unit tests: rows longer than a
@@ -1059,7 +1071,9 @@ void ValidateOnce() {
   // stage's `return false` keeps g_available false, so the renderer falls
   // back to the scalar path for the whole process.
   if (!ValidateGradients() || !ValidateImages() || !ValidateMasks() ||
-      !ValidateGradientModes() || !ValidateStackBlur()) {
+      !ValidateGradientModes() || !ValidateStackBlur() ||
+      !ValidateShadowTint() || !ValidateMorphology() ||
+      !ValidateColorFilterProgram() || !ValidateMaskStyles()) {
     return;
   }
   g_available = true;
@@ -1446,6 +1460,330 @@ bool ValidateStackBlur() {
     memcpy(before, dst, sizeof(dst));
     vert(dst, kRowBytes, kH, radius, mul, shr, 3, 19);
     if (!check(radius, before, before, false, 3, 19)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The drop-shadow tint kernel against the scalar chain it stands in for:
+// blurred words with every coverage edge, shadow alphas that hit the
+// zeroing branch and the pass-through, a row past the vector and across
+// the tail.
+bool ValidateShadowTint() {
+  constexpr size_t kN = 73;
+  uint32_t blurred[kN];
+  for (size_t i = 0; i < kN; i++) {
+    blurred[i] = ColorToPMColor(static_cast<uint32_t>(i * 2654435761u));
+  }
+  static const uint8_t kEdges[] = {0, 1, 64, 128, 254, 255};
+  for (size_t e = 0; e < sizeof(kEdges); e++) {
+    blurred[e] =
+        (blurred[e] & 0x00ffffffu) | (static_cast<uint32_t>(kEdges[e]) << 24);
+  }
+  for (uint32_t color : {0xff204060u, 0x8070a0d0u, 0x01ffffffu, 0x00abcdefu}) {
+    uint32_t row[kN];
+    memcpy(row, blurred, sizeof(row));
+    HWY_DYNAMIC_DISPATCH(TintShadowRowKernel)
+    (reinterpret_cast<uint8_t*>(row), kN, PMColorSwapRB(color) & 0x00ffffffu,
+     ColorGetA(color));
+    for (size_t i = 0; i < kN; i++) {
+      const auto coverage = static_cast<uint8_t>(blurred[i] >> 24);
+      const auto alpha =
+          static_cast<uint8_t>(MulDiv255Round(coverage, ColorGetA(color)));
+      const uint32_t expect =
+          alpha ? PMColorSwapRB(ColorSetA(color, alpha)) : 0u;
+      if (row[i] != expect) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Scalar mirrors of the two morph<> procs (MorphologyImageFilter::OnFilter):
+// per-byte-channel clamped-window min / max, radius clamped to the pass
+// extent - 1.
+void ReferenceMorphX(const uint8_t* src, size_t src_stride, uint8_t* dst,
+                     size_t dst_stride, int32_t width, int32_t height,
+                     int32_t radius, bool dilate) {
+  const int32_t r = std::min(radius, width - 1);
+  for (int32_t y = 0; y < height; y++) {
+    for (int32_t x = 0; x < width; x++) {
+      uint8_t px[4];
+      for (int32_t c = 0; c < 4; c++) {
+        const int32_t start = dilate ? 0 : 255;
+        int32_t acc = start;
+        const int32_t lo = x - r > 0 ? x - r : 0;
+        const int32_t hi = x + r < width - 1 ? x + r : width - 1;
+        for (int32_t t = lo; t <= hi; t++) {
+          const int32_t v =
+              src[static_cast<size_t>(y) * src_stride +
+                  static_cast<size_t>(t) * 4 + static_cast<size_t>(c)];
+          acc = dilate ? (v > acc ? v : acc) : (v < acc ? v : acc);
+        }
+        px[c] = static_cast<uint8_t>(acc);
+      }
+      memcpy(dst + static_cast<size_t>(y) * dst_stride +
+                 static_cast<size_t>(x) * 4,
+             px, 4);
+    }
+  }
+}
+
+void ReferenceMorphY(const uint8_t* src, size_t src_stride, uint8_t* dst,
+                     size_t dst_stride, int32_t width, int32_t height,
+                     int32_t radius, bool dilate) {
+  const int32_t r = std::min(radius, height - 1);
+  for (int32_t y = 0; y < height; y++) {
+    for (int32_t x = 0; x < width; x++) {
+      uint8_t px[4];
+      for (int32_t c = 0; c < 4; c++) {
+        const int32_t start = dilate ? 0 : 255;
+        int32_t acc = start;
+        const int32_t lo = y - r > 0 ? y - r : 0;
+        const int32_t hi = y + r < height - 1 ? y + r : height - 1;
+        for (int32_t t = lo; t <= hi; t++) {
+          const int32_t v =
+              src[static_cast<size_t>(t) * src_stride +
+                  static_cast<size_t>(x) * 4 + static_cast<size_t>(c)];
+          acc = dilate ? (v > acc ? v : acc) : (v < acc ? v : acc);
+        }
+        px[c] = static_cast<uint8_t>(acc);
+      }
+      memcpy(dst + static_cast<size_t>(y) * dst_stride +
+                 static_cast<size_t>(x) * 4,
+             px, 4);
+    }
+  }
+}
+
+bool ValidateMorphology() {
+  // The morphology kernels against the scalar morph<> reference: both
+  // directions, erode and dilate, radii across the small-window brute-force
+  // sweep and the dyadic levels (17 and 40 put the window past 128-bit and
+  // 256-bit vector lengths), row lengths across the vector and tail, plus
+  // radius >= extent clamping. Bit-exact by construction (min/max are
+  // order-independent), so any mismatch trips the fuse.
+  constexpr int32_t kW = 73;
+  constexpr int32_t kH = 37;
+  std::vector<uint8_t> src(static_cast<size_t>(kW) * kH * 4);
+  for (size_t i = 0; i < src.size(); i++) {
+    src[i] = static_cast<uint8_t>((i * 137 + 29) & 0xff);
+  }
+  // Channel edges first so the identity padding is exercised against both
+  // extreme byte values.
+  for (size_t i = 0; i < 8; i++) {
+    src[i] = static_cast<uint8_t>(i & 1 ? 255 : 0);
+  }
+  std::vector<uint8_t> expect(src.size());
+  std::vector<uint8_t> actual(src.size());
+  for (int32_t dilate = 0; dilate <= 1; dilate++) {
+    for (int32_t radius : {1, 2, 3, 5, 8, 17, 40, kW, kH}) {
+      for (int32_t w : {2, 3, 7, 16, 31, kW}) {
+        for (int32_t h : {2, 3, 5, kH}) {
+          const size_t stride = static_cast<size_t>(w) * 4;
+          ReferenceMorphX(src.data(), stride, expect.data(), stride, w, h,
+                          radius, dilate != 0);
+          memset(actual.data(), 0xcc, actual.size());
+          HWY_DYNAMIC_DISPATCH(MorphHorizontalKernel)
+          (src.data(), stride, actual.data(), stride, w, h, radius, dilate, 0,
+           h);
+          if (memcmp(expect.data(), actual.data(), stride * h) != 0) {
+            return false;
+          }
+
+          ReferenceMorphY(src.data(), stride, expect.data(), stride, w, h,
+                          radius, dilate != 0);
+          memset(actual.data(), 0xcc, actual.size());
+          HWY_DYNAMIC_DISPATCH(MorphVerticalKernel)
+          (src.data(), stride, actual.data(), stride, w, h, radius, dilate, 0,
+           stride);
+          if (memcmp(expect.data(), actual.data(), stride * h) != 0) {
+            return false;
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool ValidateColorFilterProgram() {
+  // The Matrix / SRGBGamma row kernels against local scalar mirrors of the
+  // OnFilterColor math (this TU has no SKITY_CPU, so the ColorFilter
+  // classes are off limits; the kernels take the raw int16 matrix / table
+  // bytes, and the real tables are shared by pointer identity). First the
+  // truncating /255 two-term magic: the decomposition x / 255 =
+  // hi + (hi + lo) / 255 is exact arithmetic, and the i32-range magic
+  // (t * 32897) >> 23 is proven exhaustively over the whole reachable
+  // t domain (first failure sits at t = 66299, past the 66044 bound).
+  constexpr int64_t kMaxSum = 255ll * 32767 * 4;
+  for (int64_t t = 0; t <= kMaxSum / 65536 + 65535; t++) {
+    if ((t * 32897) >> 23 != t / 255) {
+      return false;
+    }
+  }
+
+  constexpr size_t kN = 73;  // spans the vector and the scalar tail
+  uint32_t row[kN];
+  for (size_t i = 0; i < kN; i++) {
+    row[i] = static_cast<uint32_t>(i * 2654435761u + 0x1020304u);
+  }
+  const uint32_t* scale_table = GetUnPreMultiplyScaleTable();
+
+  // int16 matrices as the filters quantize them: identity, a mild color
+  // matrix with negative coefficients and offsets, and extreme magnitudes
+  // that exercise the magic's full range and the clamps.
+  const int16_t kMatrices[][20] = {
+      {256, 0, 0, 0, 0, 0, 256, 0, 0, 0, 0, 0, 256, 0, 0, 0, 0, 0, 256, 0},
+      {178, -51, 26,  0,  2550, -77, 230, -26, 0,   -5100,
+       26,  -51, 204, 26, 1275, 0,   0,   0,   256, 0},
+      {32767, 0, 0,     0,     -32767, 0,   -32767, 0,   0,    32767,
+       0,     0, 16384, 16384, -32767, 128, 128,    128, -383, 32385},
+  };
+  for (const auto& matrix : kMatrices) {
+    for (int32_t swap = 0; swap <= 1; swap++) {
+      uint32_t out[kN];
+      memcpy(out, row, sizeof(out));
+      HWY_DYNAMIC_DISPATCH(MatrixColorFilterRowKernel)
+      (out, kN, matrix, scale_table, swap);
+      for (size_t i = 0; i < kN; i++) {
+        const uint32_t src = swap != 0 ? PMColorSwapRB(row[i]) : row[i];
+        // Scalar mirror: PMColorToColor, the int16 dot with truncating
+        // /255 + offset + clamp, PremultiplyARGB.
+        const uint32_t a = src >> 24;
+        const uint32_t scale = scale_table[a];
+        const uint32_t c[4] = {(scale * ((src >> 16) & 0xff) + (1 << 23)) >> 24,
+                               (scale * ((src >> 8) & 0xff) + (1 << 23)) >> 24,
+                               (scale * (src & 0xff) + (1 << 23)) >> 24, a};
+        uint8_t dst_u8[4];
+        for (size_t j = 0; j < 4; j++) {
+          const int32_t mul = static_cast<int32_t>(c[0]) * matrix[j * 5] +
+                              static_cast<int32_t>(c[1]) * matrix[j * 5 + 1] +
+                              static_cast<int32_t>(c[2]) * matrix[j * 5 + 2] +
+                              static_cast<int32_t>(c[3]) * matrix[j * 5 + 3];
+          int32_t v = mul / 255 + matrix[j * 5 + 4];
+          v = v < 0 ? 0 : (v > 255 ? 255 : v);
+          dst_u8[j] = static_cast<uint8_t>(v);
+        }
+        uint32_t expect = static_cast<uint32_t>(dst_u8[3]) << 24;
+        expect |= MulDiv255Round(dst_u8[0], dst_u8[3]) << 16;
+        expect |= MulDiv255Round(dst_u8[1], dst_u8[3]) << 8;
+        expect |= MulDiv255Round(dst_u8[2], dst_u8[3]);
+        const uint32_t want = swap != 0 ? PMColorSwapRB(expect) : expect;
+        if (out[i] != want) {
+          return false;
+        }
+      }
+    }
+  }
+
+  // Gamma kernel: an arbitrary non-monotonic test table; the real tables
+  // are the same bytes the scalar path reads (shared pointer).
+  uint8_t lut[256];
+  for (size_t i = 0; i < 256; i++) {
+    lut[i] = static_cast<uint8_t>((i * 37 + 11) ^ (i >> 3));
+  }
+  for (int32_t swap = 0; swap <= 1; swap++) {
+    uint32_t out[kN];
+    memcpy(out, row, sizeof(out));
+    HWY_DYNAMIC_DISPATCH(GammaColorFilterRowKernel)
+    (out, kN, lut, scale_table, swap);
+    for (size_t i = 0; i < kN; i++) {
+      const uint32_t src = swap != 0 ? PMColorSwapRB(row[i]) : row[i];
+      const uint32_t a = src >> 24;
+      const uint32_t scale = scale_table[a];
+      const uint32_t r = lut[(scale * ((src >> 16) & 0xff) + (1 << 23)) >> 24];
+      const uint32_t g = lut[(scale * ((src >> 8) & 0xff) + (1 << 23)) >> 24];
+      const uint32_t b = lut[(scale * (src & 0xff) + (1 << 23)) >> 24];
+      uint32_t expect = a << 24;
+      expect |= MulDiv255Round(r, a) << 16;
+      expect |= MulDiv255Round(g, a) << 8;
+      expect |= MulDiv255Round(b, a);
+      const uint32_t want = swap != 0 ? PMColorSwapRB(expect) : expect;
+      if (out[i] != want) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// The inner style's scale for every pair of the raw and the blurred alpha:
+// the scalar loop computes (1.f / 255.f) * raw * blurred in float and
+// truncates it to the argument of AlphaMulQ; the table holds that result,
+// evaluated once with the same expression.
+const uint8_t* InnerMaskScaleTable() {
+  static const std::array<uint8_t, 256 * 256> table = [] {
+    std::array<uint8_t, 256 * 256> scales{};
+    constexpr float kFactor = 1.f / 255.f;
+    for (uint32_t raw = 0; raw < 256; raw++) {
+      for (uint32_t blurred = 0; blurred < 256; blurred++) {
+        scales[raw * 256 + blurred] =
+            static_cast<uint8_t>(kFactor * raw * blurred);
+      }
+    }
+    return scales;
+  }();
+  return table.data();
+}
+
+// The style kernel against the scalar loops it stands in for, on a small
+// plane whose raw and blurred alphas both walk the byte range with steps
+// that share no factor.
+bool ValidateMaskStyles() {
+  constexpr int32_t kW = 73;
+  constexpr int32_t kH = 9;
+  std::vector<uint8_t> raw(kW * kH * 4);
+  std::vector<uint8_t> blurred(kW * kH * 4);
+  for (int32_t y = 0; y < kH; y++) {
+    for (int32_t x = 0; x < kW; x++) {
+      const size_t i = (static_cast<size_t>(y) * kW + x) * 4;
+      raw[i + 3] = static_cast<uint8_t>((x * 7 + y * 31) & 0xff);
+      blurred[i + 3] = static_cast<uint8_t>((x * 13 + y * 5) & 0xff);
+      for (int32_t c = 0; c < 3; c++) {
+        raw[i + c] = static_cast<uint8_t>(raw[i + 3] * (c + 1) / 3);
+        blurred[i + c] = static_cast<uint8_t>(blurred[i + 3] * (c + 1) / 3);
+      }
+    }
+  }
+  const uint8_t* inner_scale = InnerMaskScaleTable();
+  std::vector<uint8_t> expect(blurred.size());
+  std::vector<uint8_t> actual(blurred.size());
+  for (BlurStyle style :
+       {BlurStyle::kSolid, BlurStyle::kOuter, BlurStyle::kInner}) {
+    for (size_t i = 0; i < blurred.size(); i += 4) {
+      const uint32_t raw_word = raw[i] | (raw[i + 1] << 8) |
+                                (raw[i + 2] << 16) |
+                                (static_cast<uint32_t>(raw[i + 3]) << 24);
+      const uint32_t blurred_word =
+          blurred[i] | (blurred[i + 1] << 8) | (blurred[i + 2] << 16) |
+          (static_cast<uint32_t>(blurred[i + 3]) << 24);
+      uint32_t res = blurred_word;
+      if (style == BlurStyle::kSolid) {
+        if (raw[i + 3] > 0) {
+          res = raw_word;
+        }
+      } else if (style == BlurStyle::kOuter) {
+        if (raw[i + 3] > 0 && raw[i + 3] >= blurred[i + 3]) {
+          res = 0;
+        }
+      } else if (raw[i + 3] > 0) {
+        // AlphaMulQ on the Color word is the same per channel as on the
+        // memory word.
+        res = AlphaMulQ(blurred_word,
+                        inner_scale[raw[i + 3] * 256 + blurred[i + 3]]);
+      } else {
+        res = 0;
+      }
+      memcpy(&expect[i], &res, 4);
+    }
+    actual = blurred;
+    HWY_DYNAMIC_DISPATCH(MaskStyleKernel)
+    (raw.data(), kW * 4, actual.data(), kW * 4, kW, kH,
+     static_cast<int32_t>(style), inner_scale);
+    if (expect != actual) {
       return false;
     }
   }
@@ -2240,6 +2578,167 @@ bool StackBlurVertical(uint8_t* dst, size_t row_bytes, int32_t width,
   (dst, row_bytes, height, radius,
    static_cast<uint32_t>(StackBlurMulSum(radius)), StackBlurShrSum(radius), x0,
    x1);
+  return true;
+}
+
+bool TintShadowRows(uint8_t* dst_base, size_t row_bytes, int32_t width,
+                    int32_t height, uint32_t shadow_color) {
+  // Same contract as FillSolidSpans: the caller checked the canvas'
+  // accelerator setting.
+  if (!Available()) {
+    return false;
+  }
+  if (dst_base == nullptr || width <= 0 || height <= 0 ||
+      row_bytes < static_cast<size_t>(width) * 4) {
+    return false;
+  }
+  const uint32_t color_a = ColorGetA(shadow_color);
+  // The color word's channels in memory order, without the alpha.
+  const uint32_t rgb_word = PMColorSwapRB(shadow_color) & 0x00ffffffu;
+  for (int32_t y = 0; y < height; y++) {
+    HWY_DYNAMIC_DISPATCH(TintShadowRowKernel)
+    (dst_base + static_cast<size_t>(y) * row_bytes, static_cast<size_t>(width),
+     rgb_word, color_a);
+  }
+  return true;
+}
+
+bool MorphHorizontalRows(const uint8_t* src, size_t src_row_bytes, uint8_t* dst,
+                         size_t dst_row_bytes, int32_t width, int32_t height,
+                         int32_t radius, bool dilate, int32_t y_begin,
+                         int32_t y_end) {
+  // Same contract as FillSolidSpans: the caller checked the canvas'
+  // accelerator setting.
+  if (!Available()) {
+    return false;
+  }
+  // width <= 1 degenerates to the identity (the radius clamps to 0), which
+  // the caller's scalar procs already handle; the size guard keeps the
+  // kernel's scratch buffers bounded.
+  if (src == nullptr || dst == nullptr || width <= 1 || height <= 0 ||
+      radius <= 0 || radius > (1 << 20) ||
+      src_row_bytes < static_cast<size_t>(width) * 4 ||
+      dst_row_bytes < static_cast<size_t>(width) * 4 ||
+      static_cast<int64_t>(width) + 2 * radius > (1 << 27)) {
+    return false;
+  }
+  const int32_t y0 = std::max<int32_t>(0, y_begin);
+  const int32_t y1 = std::min<int32_t>(height, y_end);
+  if (y0 >= y1) {
+    return true;
+  }
+  if (radius > width - 1) {
+    radius = width - 1;
+  }
+  HWY_DYNAMIC_DISPATCH(MorphHorizontalKernel)
+  (src, src_row_bytes, dst, dst_row_bytes, width, height, radius,
+   dilate ? 1 : 0, y0, y1);
+  return true;
+}
+
+bool MorphVerticalRows(const uint8_t* src, size_t src_row_bytes, uint8_t* dst,
+                       size_t dst_row_bytes, int32_t width, int32_t height,
+                       int32_t radius, bool dilate, int32_t x_begin,
+                       int32_t x_end) {
+  // Same contract as FillSolidSpans: the caller checked the canvas'
+  // accelerator setting.
+  if (!Available()) {
+    return false;
+  }
+  // height <= 1 degenerates to the identity along the pass direction.
+  if (src == nullptr || dst == nullptr || width <= 0 || height <= 1 ||
+      radius <= 0 || radius > (1 << 20) ||
+      src_row_bytes < static_cast<size_t>(width) * 4 ||
+      dst_row_bytes < static_cast<size_t>(width) * 4 ||
+      static_cast<int64_t>(height) + 2 * radius > (1 << 27)) {
+    return false;
+  }
+  const int32_t x0 = std::max<int32_t>(0, x_begin);
+  const int32_t x1 = std::min<int32_t>(static_cast<int32_t>(width) * 4, x_end);
+  if (x0 >= x1) {
+    return true;
+  }
+  if (radius > height - 1) {
+    radius = height - 1;
+  }
+  HWY_DYNAMIC_DISPATCH(MorphVerticalKernel)
+  (src, src_row_bytes, dst, dst_row_bytes, width, height, radius,
+   dilate ? 1 : 0, x0, x1);
+  return true;
+}
+
+bool BlendColorFilterRow(uint32_t* words, size_t count, uint32_t color_pm,
+                         BlendMode mode) {
+  // Same contract as FillSolidSpans: the caller checked the canvas'
+  // accelerator setting.
+  if (!Available() || words == nullptr || count == 0) {
+    return false;
+  }
+  if (mode == BlendMode::kSrcOver) {
+    // The exact row SrcOver kernel, where the solid one truncates: a run
+    // of the filter's color is its source, like the staged filter path.
+    const VariableKernelFn src_over =
+        HWY_DYNAMIC_DISPATCH(VariableRunSrcOverKernel);
+    alignas(64) uint32_t color_row[kStagedChunk];
+    const uint32_t word = PMColorSwapRB(color_pm);
+    for (int32_t k = 0; k < kStagedChunk; k++) {
+      color_row[k] = word;
+    }
+    for (size_t off = 0; off < count; off += kStagedChunk) {
+      src_over(reinterpret_cast<uint8_t*>(words + off),
+               reinterpret_cast<const uint8_t*>(color_row),
+               std::min(static_cast<size_t>(kStagedChunk), count - off));
+    }
+    return true;
+  }
+  const RunKernelFn kernel = SelectRunKernel(mode);
+  if (kernel == nullptr) {
+    return false;
+  }
+  kernel(reinterpret_cast<uint8_t*>(words), count, color_pm);
+  return true;
+}
+
+bool ApplyMatrixColorFilterRow(uint32_t* words, size_t count,
+                               const int16_t* matrix) {
+  // Same contract as FillSolidSpans: the caller checked the canvas'
+  // accelerator setting.
+  if (!Available() || words == nullptr || matrix == nullptr || count == 0) {
+    return false;
+  }
+  // kRGBA memory words against the PMColor convention: the kernel swaps.
+  HWY_DYNAMIC_DISPATCH(MatrixColorFilterRowKernel)
+  (words, count, matrix, GetUnPreMultiplyScaleTable(), 1);
+  return true;
+}
+
+bool ApplyGammaColorFilterRow(uint32_t* words, size_t count,
+                              const uint8_t* lut) {
+  // Same contract as FillSolidSpans: the caller checked the canvas'
+  // accelerator setting.
+  if (!Available() || words == nullptr || lut == nullptr || count == 0) {
+    return false;
+  }
+  HWY_DYNAMIC_DISPATCH(GammaColorFilterRowKernel)
+  (words, count, lut, GetUnPreMultiplyScaleTable(), 1);
+  return true;
+}
+
+bool MaskFilterStyleRows(const uint8_t* raw, size_t raw_row_bytes,
+                         uint8_t* blurred, size_t row_bytes, int32_t width,
+                         int32_t height, BlurStyle style) {
+  // Same contract as FillSolidSpans: the caller checked the canvas'
+  // accelerator setting.
+  if (!Available() || raw == nullptr || blurred == nullptr || width <= 0 ||
+      height <= 0 || raw_row_bytes < static_cast<size_t>(width) * 4 ||
+      row_bytes < static_cast<size_t>(width) * 4 ||
+      (style != BlurStyle::kSolid && style != BlurStyle::kOuter &&
+       style != BlurStyle::kInner)) {
+    return false;
+  }
+  HWY_DYNAMIC_DISPATCH(MaskStyleKernel)
+  (raw, raw_row_bytes, blurred, row_bytes, width, height,
+   static_cast<int32_t>(style), InnerMaskScaleTable());
   return true;
 }
 
