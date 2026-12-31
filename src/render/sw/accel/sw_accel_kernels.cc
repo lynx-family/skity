@@ -248,6 +248,16 @@ static void SolidRunCoeffKernel(uint8_t* HWY_RESTRICT dst, size_t count,
 // kSrcOver: r = s + (1 - sa) * d
 void SolidRunSrcOverKernel(uint8_t* HWY_RESTRICT dst, size_t count,
                            uint32_t src_pm) {
+  // The two ends of the source alpha are settled without the row: an
+  // opaque source is the result itself, a fully transparent one (premul,
+  // so all zero) leaves the row as it is. Both are the common fills.
+  if (src_pm == 0) {
+    return;
+  }
+  if (ColorGetA(src_pm) == 255) {
+    SolidRunSrcKernel(dst, count, src_pm);
+    return;
+  }
   SolidRunCoeffKernel<BlendMode::kSrcOver, ScaleKind::kOne,
                       ScaleKind::kInvSrcA>(dst, count, src_pm);
 }
