@@ -492,6 +492,58 @@ static void BM_SWDrawPathWithDropShadowLegacy(benchmark::State& state) {
 BENCHMARK(BM_SWDrawPathWithDropShadowLegacy)->Unit(benchmark::kMicrosecond);
 #endif
 
+// A square through erode / dilate: the draw rasterizes the enlarged bounds
+// and runs the two passes of the morphology. Radius 3 takes the small-window
+// sweep of the kernels, radius 15 the doubling levels.
+static void RunMorphologyScene(
+    benchmark::State& state, float radius, bool dilate,
+    const skity::SoftwareCanvasOptions& canvas_options = {}) {
+  skity::Bitmap bitmap(256, 256, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap, canvas_options);
+  skity::Paint bg;
+  bg.SetColor(skity::Color_WHITE);
+  canvas->DrawPaint(bg);
+  skity::Paint paint;
+  paint.SetColor(skity::ColorSetARGB(255, 200, 40, 80));
+  paint.SetImageFilter(dilate ? skity::ImageFilters::Dilate(radius, radius)
+                              : skity::ImageFilters::Erode(radius, radius));
+  for (auto _ : state) {
+    canvas->DrawRect(skity::Rect::MakeXYWH(28, 28, 200, 200), paint);
+  }
+}
+
+static void BM_SWMorphDilateR3(benchmark::State& state) {
+  RunMorphologyScene(state, 3.f, true);
+}
+BENCHMARK(BM_SWMorphDilateR3)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWMorphDilateR15(benchmark::State& state) {
+  RunMorphologyScene(state, 15.f, true);
+}
+BENCHMARK(BM_SWMorphDilateR15)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWMorphErodeR15(benchmark::State& state) {
+  RunMorphologyScene(state, 15.f, false);
+}
+BENCHMARK(BM_SWMorphErodeR15)->Unit(benchmark::kMicrosecond);
+
+#ifdef SKITY_SW_ACCEL
+static void BM_SWMorphDilateR3Legacy(benchmark::State& state) {
+  RunMorphologyScene(state, 3.f, true, kLegacyCanvas);
+}
+BENCHMARK(BM_SWMorphDilateR3Legacy)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWMorphDilateR15Legacy(benchmark::State& state) {
+  RunMorphologyScene(state, 15.f, true, kLegacyCanvas);
+}
+BENCHMARK(BM_SWMorphDilateR15Legacy)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWMorphErodeR15Legacy(benchmark::State& state) {
+  RunMorphologyScene(state, 15.f, false, kLegacyCanvas);
+}
+BENCHMARK(BM_SWMorphErodeR15Legacy)->Unit(benchmark::kMicrosecond);
+#endif
+
 // Down-scaled linear sampling: the fetch costs per pixel, not per source
 // image, so a half-size destination isolates the scaled-sampling path from
 // the 1:1 blit measured by BM_SWDrawBigImageLinear.

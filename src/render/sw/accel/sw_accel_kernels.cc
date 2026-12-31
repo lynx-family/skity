@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <vector>
 
 #include "src/graphic/blend_mode_priv.hpp"
 #include "src/graphic/color_priv.hpp"
@@ -2186,6 +2187,310 @@ void TintShadowRowKernel(uint8_t* HWY_RESTRICT dst, size_t count,
     const uint32_t alpha = static_cast<uint32_t>(
         MulDiv255Round(coverage, static_cast<uint8_t>(color_a)));
     dst32[i] = alpha ? (rgb_word | (alpha << 24)) : 0u;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Morphology (ImageFilters::Erode / Dilate): per-byte-channel clamped-window
+// min (erode) / max (dilate). min/max are idempotent, commutative and
+// associative, so any window decomposition matches the scalar morph<> loop
+// bit-for-bit; identity elements (0 for dilate, 255 for erode) reproduce the
+// scalar clamped window without edge branches.
+//
+// The horizontal pass treats a row as a flat 4 * width byte array: the
+// window of pixel i is the 4-byte-aligned byte range [4i, 4i + 8r + 4), so a
+// byte-wise min/max is exactly the scalar loop's per-channel min/max. The
+// vertical pass keeps every byte column independent, one column per lane.
+
+template <bool kDilate>
+static inline uint8_t MorphByte(uint8_t a, uint8_t b) {
+  return kDilate ? (a > b ? a : b) : (a < b ? a : b);
+}
+
+template <bool kDilate, class V>
+static inline V MorphVec(V a, V b) {
+  return kDilate ? hn::Max(a, b) : hn::Min(a, b);
+}
+
+// Horizontal morphology over rows [y_begin, y_end). The window of pixel i
+// is the 4-byte-aligned byte range [4i, 4i + 8r + 4) of the identity-padded
+// staging row, tapped at 4-byte strides so every byte channel stays
+// independent. Small windows sweep the taps directly (brute force, no edge
+// branches); large windows use a dyadic tap decomposition: levels[0] is the
+// staging row and levels[t][s] holds the op over the 2^t consecutive pixels
+// (of channel s % 4) starting at staging byte s, built by one shifted-load
+// doubling pass per level - pure vector loads, no lane shuffles. The 2r + 1
+// window taps tile exactly into popcount(2r + 1) power-of-two pixel runs,
+// so the output pass combines that many loads: O(log r) work per pixel
+// instead of O(r), exact for every radius (min/max are order-independent).
+// Every level carries an identity tail past the row because the doubling
+// passes read ahead up to 4 << T bytes.
+template <bool kDilate>
+static void MorphHorizontalImpl(const uint8_t* HWY_RESTRICT src,
+                                size_t src_row_bytes, uint8_t* HWY_RESTRICT dst,
+                                size_t dst_row_bytes, int32_t width,
+                                int32_t height, int32_t radius, int32_t y_begin,
+                                int32_t y_end) {
+  const uint8_t identity = kDilate ? 0 : 255;
+  const size_t n = static_cast<size_t>(width) * 4;
+  const size_t pad = static_cast<size_t>(radius) * 4;
+  const size_t p = n + 2 * pad;
+  const size_t taps = 2 * static_cast<size_t>(radius) + 1;
+
+  // Highest level needed: the largest power-of-two run of the window.
+  int32_t top = 0;
+  while ((static_cast<size_t>(2) << top) <= taps) {
+    top++;
+  }
+  const size_t buf = p + (static_cast<size_t>(4) << top);
+
+  // Binary decomposition of the 2r + 1 taps into power-of-two pixel runs.
+  int32_t run_level[34];
+  int32_t run_off[34];
+  int32_t run_count = 0;
+  {
+    size_t rem = taps;
+    size_t off = 0;
+    while (rem > 0) {
+      int32_t e = 0;
+      while ((static_cast<size_t>(2) << e) <= rem) {
+        e++;
+      }
+      run_level[run_count] = e;
+      run_off[run_count] = static_cast<int32_t>(off);
+      run_count++;
+      off += static_cast<size_t>(1) << e;
+      rem -= static_cast<size_t>(1) << e;
+    }
+  }
+
+  // One flat scratch, `top` + 1 levels of `buf` bytes each, reused across
+  // rows: level 0 gets the padded row each time, the identity tail survives.
+  std::vector<uint8_t> scratch(buf * (static_cast<size_t>(top) + 1), identity);
+  uint8_t* HWY_RESTRICT stage = scratch.data();
+
+  for (int32_t y = y_begin; y < y_end; y++) {
+    const uint8_t* HWY_RESTRICT row =
+        src + static_cast<size_t>(y) * src_row_bytes;
+    uint8_t* HWY_RESTRICT out = dst + static_cast<size_t>(y) * dst_row_bytes;
+    memcpy(stage + pad, row, n);
+
+    if constexpr (HWY_MAX_BYTES >= 16) {
+      const hn::CappedTag<uint8_t, 64> d8;
+      const size_t vl = hn::Lanes(d8);
+      const auto identity_v = hn::Set(d8, identity);
+      if (taps * 4 <= 2 * vl) {
+        size_t q = 0;
+        for (; q + vl <= n; q += vl) {
+          auto acc = identity_v;
+          for (size_t j = 0; j < taps; j++) {
+            acc = MorphVec<kDilate>(acc, hn::LoadU(d8, stage + q + 4 * j));
+          }
+          hn::StoreU(acc, d8, out + q);
+        }
+        for (; q < n; q++) {
+          uint8_t acc = identity;
+          for (size_t j = 0; j < taps; j++) {
+            acc = MorphByte<kDilate>(stage[q + 4 * j], acc);
+          }
+          out[q] = acc;
+        }
+      } else {
+        // Doubling passes: level t = op of two 2^(t-1)-pixel runs, one
+        // shifted-load apart.
+        for (int32_t t = 1; t <= top; t++) {
+          uint8_t* HWY_RESTRICT cur = stage + static_cast<size_t>(t) * buf;
+          const uint8_t* HWY_RESTRICT prev =
+              stage + static_cast<size_t>(t - 1) * buf;
+          const size_t off = static_cast<size_t>(4) << (t - 1);
+          size_t q = 0;
+          for (; q + vl <= p; q += vl) {
+            hn::StoreU(MorphVec<kDilate>(hn::LoadU(d8, prev + q),
+                                         hn::LoadU(d8, prev + q + off)),
+                       d8, cur + q);
+          }
+          for (; q < p; q++) {
+            cur[q] = MorphByte<kDilate>(prev[q], prev[q + off]);
+          }
+        }
+        // Output: combine the runs; tap j of row byte q is staged at
+        // q + 4 * j (the identity pads flank the row).
+        size_t q = 0;
+        for (; q + vl <= n; q += vl) {
+          auto acc = identity_v;
+          for (int32_t k = 0; k < run_count; k++) {
+            const uint8_t* HWY_RESTRICT level =
+                stage + static_cast<size_t>(run_level[k]) * buf;
+            acc = MorphVec<kDilate>(acc,
+                                    hn::LoadU(d8, level + q + 4 * run_off[k]));
+          }
+          hn::StoreU(acc, d8, out + q);
+        }
+        for (; q < n; q++) {
+          uint8_t acc = identity;
+          for (int32_t k = 0; k < run_count; k++) {
+            const uint8_t* HWY_RESTRICT level =
+                stage + static_cast<size_t>(run_level[k]) * buf;
+            acc = MorphByte<kDilate>(level[q + 4 * run_off[k]], acc);
+          }
+          out[q] = acc;
+        }
+      }
+    } else {
+      for (size_t q = 0; q < n; q++) {
+        uint8_t acc = identity;
+        for (size_t j = 0; j < taps; j++) {
+          acc = MorphByte<kDilate>(stage[q + 4 * j], acc);
+        }
+        out[q] = acc;
+      }
+    }
+  }
+}
+
+// One vertical strip: `count` byte columns starting at x_off, one column per
+// lane. The padded row sequence (radius identity rows, height source rows,
+// radius identity rows) is scanned down (prefix) and up (suffix) in
+// window-sized blocks; output row y is op(suffix[y], prefix[y + window - 1])
+// - the same two-adjacent-blocks property as the horizontal pass. `full`
+// strips load and store the vectors directly; the final partial strip stages
+// through identity-padded stack buffers so nothing crosses width * 4.
+template <bool kDilate>
+static void MorphVerticalStrip(const uint8_t* HWY_RESTRICT src,
+                               size_t src_row_bytes, int32_t height, size_t pad,
+                               size_t rows, size_t window, size_t x_off,
+                               size_t count, uint8_t* HWY_RESTRICT dst,
+                               size_t dst_row_bytes, uint8_t* HWY_RESTRICT pre,
+                               uint8_t* HWY_RESTRICT suf,
+                               uint8_t* HWY_RESTRICT load_buf,
+                               uint8_t* HWY_RESTRICT store_buf) {
+  const hn::CappedTag<uint8_t, 64> d8;
+  const size_t vl = hn::Lanes(d8);
+  const uint8_t identity = kDilate ? 0 : 255;
+  const auto identity_v = hn::Set(d8, identity);
+  const bool full = count >= vl;
+
+  for (size_t k = 0; k < rows; k++) {
+    auto elem = identity_v;
+    if (k >= pad && k < pad + static_cast<size_t>(height)) {
+      const uint8_t* row = src + (k - pad) * src_row_bytes + x_off;
+      if (full) {
+        elem = hn::LoadU(d8, row);
+      } else {
+        memcpy(load_buf, row, count);
+        elem = hn::LoadU(d8, load_buf);
+      }
+    }
+    if (k % window != 0) {
+      elem = MorphVec<kDilate>(elem, hn::LoadU(d8, pre + (k - 1) * vl));
+    }
+    hn::StoreU(elem, d8, pre + k * vl);
+  }
+  for (size_t k = rows; k-- > 0;) {
+    auto elem = identity_v;
+    if (k >= pad && k < pad + static_cast<size_t>(height)) {
+      const uint8_t* row = src + (k - pad) * src_row_bytes + x_off;
+      if (full) {
+        elem = hn::LoadU(d8, row);
+      } else {
+        memcpy(load_buf, row, count);
+        elem = hn::LoadU(d8, load_buf);
+      }
+    }
+    if ((k + 1) % window != 0 && k + 1 < rows) {
+      elem = MorphVec<kDilate>(elem, hn::LoadU(d8, suf + (k + 1) * vl));
+    }
+    hn::StoreU(elem, d8, suf + k * vl);
+  }
+  for (int32_t y = 0; y < height; y++) {
+    const size_t k = static_cast<size_t>(y);
+    const auto lo = hn::LoadU(d8, suf + k * vl);
+    const auto hi = hn::LoadU(d8, pre + (k + window - 1) * vl);
+    const auto res = MorphVec<kDilate>(lo, hi);
+    if (full) {
+      hn::StoreU(res, d8, dst + k * dst_row_bytes + x_off);
+    } else {
+      hn::StoreU(res, d8, store_buf);
+      memcpy(dst + k * dst_row_bytes + x_off, store_buf, count);
+    }
+  }
+}
+
+template <bool kDilate>
+static void MorphVerticalImpl(const uint8_t* HWY_RESTRICT src,
+                              size_t src_row_bytes, uint8_t* HWY_RESTRICT dst,
+                              size_t dst_row_bytes, int32_t width,
+                              int32_t height, int32_t radius, int32_t x_begin,
+                              int32_t x_end) {
+  const uint8_t identity = kDilate ? 0 : 255;
+  const size_t pad = static_cast<size_t>(radius);
+  const size_t rows = static_cast<size_t>(height) + 2 * pad;
+  const size_t window = 2 * static_cast<size_t>(radius) + 1;
+
+  if constexpr (HWY_MAX_BYTES >= 16) {
+    const hn::CappedTag<uint8_t, 64> d8;
+    const size_t vl = hn::Lanes(d8);
+    std::vector<uint8_t> prefix(rows * vl, identity);
+    std::vector<uint8_t> suffix(rows * vl, identity);
+    alignas(64) uint8_t load_buf[HWY_MAX_BYTES];
+    alignas(64) uint8_t store_buf[HWY_MAX_BYTES];
+    memset(load_buf, identity, sizeof(load_buf));
+
+    int32_t x = x_begin;
+    for (; x + static_cast<int32_t>(vl) <= x_end;
+         x += static_cast<int32_t>(vl)) {
+      MorphVerticalStrip<kDilate>(src, src_row_bytes, height, pad, rows, window,
+                                  static_cast<size_t>(x), vl, dst,
+                                  dst_row_bytes, prefix.data(), suffix.data(),
+                                  load_buf, store_buf);
+    }
+    for (; x < x_end; x += static_cast<int32_t>(vl)) {
+      MorphVerticalStrip<kDilate>(
+          src, src_row_bytes, height, pad, rows, window, static_cast<size_t>(x),
+          static_cast<size_t>(x_end) - x, dst, dst_row_bytes, prefix.data(),
+          suffix.data(), load_buf, store_buf);
+    }
+  } else {
+    for (int32_t x = x_begin; x < x_end; x++) {
+      for (int32_t y = 0; y < height; y++) {
+        uint8_t acc = identity;
+        const int32_t lo = y - radius > 0 ? y - radius : 0;
+        const int32_t hi = y + radius < height - 1 ? y + radius : height - 1;
+        for (int32_t t = lo; t <= hi; t++) {
+          acc = MorphByte<kDilate>(src[static_cast<size_t>(t) * src_row_bytes +
+                                       static_cast<size_t>(x)],
+                                   acc);
+        }
+        dst[static_cast<size_t>(y) * dst_row_bytes + static_cast<size_t>(x)] =
+            acc;
+      }
+    }
+  }
+}
+
+void MorphHorizontalKernel(const uint8_t* src, size_t src_row_bytes,
+                           uint8_t* dst, size_t dst_row_bytes, int32_t width,
+                           int32_t height, int32_t radius, int32_t dilate,
+                           int32_t y_begin, int32_t y_end) {
+  if (dilate != 0) {
+    MorphHorizontalImpl<true>(src, src_row_bytes, dst, dst_row_bytes, width,
+                              height, radius, y_begin, y_end);
+  } else {
+    MorphHorizontalImpl<false>(src, src_row_bytes, dst, dst_row_bytes, width,
+                               height, radius, y_begin, y_end);
+  }
+}
+
+void MorphVerticalKernel(const uint8_t* src, size_t src_row_bytes, uint8_t* dst,
+                         size_t dst_row_bytes, int32_t width, int32_t height,
+                         int32_t radius, int32_t dilate, int32_t x_begin,
+                         int32_t x_end) {
+  if (dilate != 0) {
+    MorphVerticalImpl<true>(src, src_row_bytes, dst, dst_row_bytes, width,
+                            height, radius, x_begin, x_end);
+  } else {
+    MorphVerticalImpl<false>(src, src_row_bytes, dst, dst_row_bytes, width,
+                             height, radius, x_begin, x_end);
   }
 }
 

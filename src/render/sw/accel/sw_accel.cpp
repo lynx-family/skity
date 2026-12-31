@@ -18,6 +18,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <vector>
 
 #include "src/graphic/blend_mode_priv.hpp"
 #include "src/graphic/color_priv.hpp"
@@ -108,6 +109,8 @@ HWY_EXPORT(ApplyMaskRunKernel);
 HWY_EXPORT(StackBlurHorizontalKernel);
 HWY_EXPORT(StackBlurVerticalKernel);
 HWY_EXPORT(TintShadowRowKernel);
+HWY_EXPORT(MorphHorizontalKernel);
+HWY_EXPORT(MorphVerticalKernel);
 
 namespace {
 
@@ -867,6 +870,7 @@ bool ValidateGradients();
 bool ValidateGradientModes();
 bool ValidateStackBlur();
 bool ValidateShadowTint();
+bool ValidateMorphology();
 
 void ValidateOnce() {
   // Same deterministic pattern shape as the unit tests: rows longer than a
@@ -1062,7 +1066,7 @@ void ValidateOnce() {
   // back to the scalar path for the whole process.
   if (!ValidateGradients() || !ValidateImages() || !ValidateMasks() ||
       !ValidateGradientModes() || !ValidateStackBlur() ||
-      !ValidateShadowTint()) {
+      !ValidateShadowTint() || !ValidateMorphology()) {
     return;
   }
   g_available = true;
@@ -1484,6 +1488,114 @@ bool ValidateShadowTint() {
           alpha ? PMColorSwapRB(ColorSetA(color, alpha)) : 0u;
       if (row[i] != expect) {
         return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Scalar mirrors of the two morph<> procs (MorphologyImageFilter::OnFilter):
+// per-byte-channel clamped-window min / max, radius clamped to the pass
+// extent - 1.
+void ReferenceMorphX(const uint8_t* src, size_t src_stride, uint8_t* dst,
+                     size_t dst_stride, int32_t width, int32_t height,
+                     int32_t radius, bool dilate) {
+  const int32_t r = std::min(radius, width - 1);
+  for (int32_t y = 0; y < height; y++) {
+    for (int32_t x = 0; x < width; x++) {
+      uint8_t px[4];
+      for (int32_t c = 0; c < 4; c++) {
+        const int32_t start = dilate ? 0 : 255;
+        int32_t acc = start;
+        const int32_t lo = x - r > 0 ? x - r : 0;
+        const int32_t hi = x + r < width - 1 ? x + r : width - 1;
+        for (int32_t t = lo; t <= hi; t++) {
+          const int32_t v =
+              src[static_cast<size_t>(y) * src_stride +
+                  static_cast<size_t>(t) * 4 + static_cast<size_t>(c)];
+          acc = dilate ? (v > acc ? v : acc) : (v < acc ? v : acc);
+        }
+        px[c] = static_cast<uint8_t>(acc);
+      }
+      memcpy(dst + static_cast<size_t>(y) * dst_stride +
+                 static_cast<size_t>(x) * 4,
+             px, 4);
+    }
+  }
+}
+
+void ReferenceMorphY(const uint8_t* src, size_t src_stride, uint8_t* dst,
+                     size_t dst_stride, int32_t width, int32_t height,
+                     int32_t radius, bool dilate) {
+  const int32_t r = std::min(radius, height - 1);
+  for (int32_t y = 0; y < height; y++) {
+    for (int32_t x = 0; x < width; x++) {
+      uint8_t px[4];
+      for (int32_t c = 0; c < 4; c++) {
+        const int32_t start = dilate ? 0 : 255;
+        int32_t acc = start;
+        const int32_t lo = y - r > 0 ? y - r : 0;
+        const int32_t hi = y + r < height - 1 ? y + r : height - 1;
+        for (int32_t t = lo; t <= hi; t++) {
+          const int32_t v =
+              src[static_cast<size_t>(t) * src_stride +
+                  static_cast<size_t>(x) * 4 + static_cast<size_t>(c)];
+          acc = dilate ? (v > acc ? v : acc) : (v < acc ? v : acc);
+        }
+        px[c] = static_cast<uint8_t>(acc);
+      }
+      memcpy(dst + static_cast<size_t>(y) * dst_stride +
+                 static_cast<size_t>(x) * 4,
+             px, 4);
+    }
+  }
+}
+
+bool ValidateMorphology() {
+  // The morphology kernels against the scalar morph<> reference: both
+  // directions, erode and dilate, radii across the small-window brute-force
+  // sweep and the dyadic levels (17 and 40 put the window past 128-bit and
+  // 256-bit vector lengths), row lengths across the vector and tail, plus
+  // radius >= extent clamping. Bit-exact by construction (min/max are
+  // order-independent), so any mismatch trips the fuse.
+  constexpr int32_t kW = 73;
+  constexpr int32_t kH = 37;
+  std::vector<uint8_t> src(static_cast<size_t>(kW) * kH * 4);
+  for (size_t i = 0; i < src.size(); i++) {
+    src[i] = static_cast<uint8_t>((i * 137 + 29) & 0xff);
+  }
+  // Channel edges first so the identity padding is exercised against both
+  // extreme byte values.
+  for (size_t i = 0; i < 8; i++) {
+    src[i] = static_cast<uint8_t>(i & 1 ? 255 : 0);
+  }
+  std::vector<uint8_t> expect(src.size());
+  std::vector<uint8_t> actual(src.size());
+  for (int32_t dilate = 0; dilate <= 1; dilate++) {
+    for (int32_t radius : {1, 2, 3, 5, 8, 17, 40, kW, kH}) {
+      for (int32_t w : {2, 3, 7, 16, 31, kW}) {
+        for (int32_t h : {2, 3, 5, kH}) {
+          const size_t stride = static_cast<size_t>(w) * 4;
+          ReferenceMorphX(src.data(), stride, expect.data(), stride, w, h,
+                          radius, dilate != 0);
+          memset(actual.data(), 0xcc, actual.size());
+          HWY_DYNAMIC_DISPATCH(MorphHorizontalKernel)
+          (src.data(), stride, actual.data(), stride, w, h, radius, dilate, 0,
+           h);
+          if (memcmp(expect.data(), actual.data(), stride * h) != 0) {
+            return false;
+          }
+
+          ReferenceMorphY(src.data(), stride, expect.data(), stride, w, h,
+                          radius, dilate != 0);
+          memset(actual.data(), 0xcc, actual.size());
+          HWY_DYNAMIC_DISPATCH(MorphVerticalKernel)
+          (src.data(), stride, actual.data(), stride, w, h, radius, dilate, 0,
+           stride);
+          if (memcmp(expect.data(), actual.data(), stride * h) != 0) {
+            return false;
+          }
+        }
       }
     }
   }
@@ -2300,6 +2412,70 @@ bool TintShadowRows(uint8_t* dst_base, size_t row_bytes, int32_t width,
     (dst_base + static_cast<size_t>(y) * row_bytes, static_cast<size_t>(width),
      rgb_word, color_a);
   }
+  return true;
+}
+
+bool MorphHorizontalRows(const uint8_t* src, size_t src_row_bytes, uint8_t* dst,
+                         size_t dst_row_bytes, int32_t width, int32_t height,
+                         int32_t radius, bool dilate, int32_t y_begin,
+                         int32_t y_end) {
+  // Same contract as FillSolidSpans: the caller checked the canvas'
+  // accelerator setting.
+  if (!Available()) {
+    return false;
+  }
+  // width <= 1 degenerates to the identity (the radius clamps to 0), which
+  // the caller's scalar procs already handle; the size guard keeps the
+  // kernel's scratch buffers bounded.
+  if (src == nullptr || dst == nullptr || width <= 1 || height <= 0 ||
+      radius <= 0 || radius > (1 << 20) ||
+      src_row_bytes < static_cast<size_t>(width) * 4 ||
+      dst_row_bytes < static_cast<size_t>(width) * 4 ||
+      static_cast<int64_t>(width) + 2 * radius > (1 << 27)) {
+    return false;
+  }
+  const int32_t y0 = std::max<int32_t>(0, y_begin);
+  const int32_t y1 = std::min<int32_t>(height, y_end);
+  if (y0 >= y1) {
+    return true;
+  }
+  if (radius > width - 1) {
+    radius = width - 1;
+  }
+  HWY_DYNAMIC_DISPATCH(MorphHorizontalKernel)
+  (src, src_row_bytes, dst, dst_row_bytes, width, height, radius,
+   dilate ? 1 : 0, y0, y1);
+  return true;
+}
+
+bool MorphVerticalRows(const uint8_t* src, size_t src_row_bytes, uint8_t* dst,
+                       size_t dst_row_bytes, int32_t width, int32_t height,
+                       int32_t radius, bool dilate, int32_t x_begin,
+                       int32_t x_end) {
+  // Same contract as FillSolidSpans: the caller checked the canvas'
+  // accelerator setting.
+  if (!Available()) {
+    return false;
+  }
+  // height <= 1 degenerates to the identity along the pass direction.
+  if (src == nullptr || dst == nullptr || width <= 0 || height <= 1 ||
+      radius <= 0 || radius > (1 << 20) ||
+      src_row_bytes < static_cast<size_t>(width) * 4 ||
+      dst_row_bytes < static_cast<size_t>(width) * 4 ||
+      static_cast<int64_t>(height) + 2 * radius > (1 << 27)) {
+    return false;
+  }
+  const int32_t x0 = std::max<int32_t>(0, x_begin);
+  const int32_t x1 = std::min<int32_t>(static_cast<int32_t>(width) * 4, x_end);
+  if (x0 >= x1) {
+    return true;
+  }
+  if (radius > height - 1) {
+    radius = height - 1;
+  }
+  HWY_DYNAMIC_DISPATCH(MorphVerticalKernel)
+  (src, src_row_bytes, dst, dst_row_bytes, width, height, radius,
+   dilate ? 1 : 0, x0, x1);
   return true;
 }
 

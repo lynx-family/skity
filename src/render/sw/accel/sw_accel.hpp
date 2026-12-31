@@ -353,6 +353,39 @@ SW_ACCEL_ENTRY_API bool TintShadowRows(uint8_t* dst_base, size_t row_bytes,
                                        int32_t width, int32_t height,
                                        uint32_t shadow_color);
 
+// One pass of the erode / dilate morphology over 4-byte-per-pixel images:
+// every byte channel takes the min (erode) or the max (dilate) over the
+// radius pixels on either side along the pass, clamped to the edge like
+// the scalar pass, which makes the result the same byte for byte whatever
+// the channel order or alpha type. The horizontal pass writes rows
+// [y_begin, y_end) of the height rows, reading src_row_bytes-strided rows
+// from src and writing dst_row_bytes-strided rows to dst; the vertical pass
+// writes the byte columns [x_begin, x_end) of the width * 4 a row holds,
+// in place when src and dst are the same buffer. The radius is clamped to
+// the extent of the pass minus one. Rows are independent in the horizontal
+// pass and byte columns in the vertical one, so the strips may run in
+// parallel on distinct ranges.
+//
+// Like FillSolidSpans, the caller must have the accelerator enabled on
+// its canvas. Returns false (without touching pixels) when the arguments
+// are invalid, the pass has no extent to filter (radius <= 0, or one
+// pixel along the pass) or the accelerator is unavailable (Validate
+// fuse), in which case the caller runs its scalar pass. An empty range
+// returns true and writes nothing.
+SW_ACCEL_ENTRY_API bool MorphHorizontalRows(const uint8_t* src,
+                                            size_t src_row_bytes, uint8_t* dst,
+                                            size_t dst_row_bytes, int32_t width,
+                                            int32_t height, int32_t radius,
+                                            bool dilate, int32_t y_begin,
+                                            int32_t y_end);
+
+SW_ACCEL_ENTRY_API bool MorphVerticalRows(const uint8_t* src,
+                                          size_t src_row_bytes, uint8_t* dst,
+                                          size_t dst_row_bytes, int32_t width,
+                                          int32_t height, int32_t radius,
+                                          bool dilate, int32_t x_begin,
+                                          int32_t x_end);
+
 }  // namespace sw_accel
 }  // namespace skity
 
