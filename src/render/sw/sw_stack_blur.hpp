@@ -7,9 +7,16 @@
 
 #include <skity/graphic/color.hpp>
 
+#include "src/render/sw/sw_filter_context.hpp"
+
 namespace skity {
 
 class Bitmap;
+
+// The fixed-point scale and shift a StackBlur pass of the given radius
+// (0..254) turns a channel sum into a byte with: byte = (sum * mul) >> shr.
+int32_t StackBlurMulSum(int32_t radius);
+int32_t StackBlurShrSum(int32_t radius);
 
 // My implement about
 // Mario Kingemann's StackBlur
@@ -27,11 +34,15 @@ class SWStackBlur final {
 
   ~SWStackBlur() = default;
 
-  void Blur();
+  // Blurs src into dst. The context picks the accelerated or the scalar
+  // passes; both give the same bytes.
+  void Blur(const SWFilterContext& ctx);
 
  private:
-  static int32_t GetMulSum(int32_t radius);
-  static int32_t GetShrSum(int32_t radius);
+  // The pass with radius <= 1 is the identity, but the horizontal one must
+  // still copy the source into dst so the vertical pass (and the caller)
+  // sees the unmodified rows.
+  void CopySourceToDst();
 
   void BlurHorizontal(int32_t radius);
   void BlurVertical(int32_t radius);

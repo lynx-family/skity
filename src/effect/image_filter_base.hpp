@@ -11,6 +11,8 @@
 #include <skity/graphic/color_space.hpp>
 #include <vector>
 
+#include "src/render/sw/sw_filter_context.hpp"
+
 namespace skity {
 
 class Bitmap;
@@ -68,8 +70,12 @@ class ImageFilterBase : public ImageFilter {
   static bool InheritColorSpace(Bitmap& bitmap, const Bitmap& source);
   static void BlurBitmapToCanvas(Canvas* canvas, Bitmap& bitmap,
                                  const Rect& filter_bounds, const Paint& paint,
-                                 float radius_x, float radius_y);
-  virtual void OnFilter(Canvas*, Bitmap&, const Rect&, const Paint&) const {}
+                                 float radius_x, float radius_y,
+                                 const SWFilterContext& ctx);
+  // Filters the layer bitmap into the canvas. ctx carries the settings of
+  // the canvas the draw goes to.
+  virtual void OnFilter(Canvas*, Bitmap&, const Rect&, const Paint&,
+                        const SWFilterContext&) const {}
 #endif
   ~ImageFilterBase() override = default;
 
@@ -110,7 +116,7 @@ class BlurImageFilter : public ImageFilterBase {
   float GetSigmaY() const override { return sigma_y_; }
 #if defined(SKITY_CPU)
   void OnFilter(Canvas* canvas, Bitmap& bitmap, const Rect& filter_bounds,
-                const Paint& paint) const override;
+                const Paint& paint, const SWFilterContext& ctx) const override;
 #endif
 
   ImageFilterType GetType() const override { return ImageFilterType::kBlur; }
@@ -156,7 +162,7 @@ class DropShadowImageFilter : public ImageFilterBase {
   }
 #if defined(SKITY_CPU)
   void OnFilter(Canvas* canvas, Bitmap& bitmap, const Rect& filter_bounds,
-                const Paint& paint) const override;
+                const Paint& paint, const SWFilterContext& ctx) const override;
 #endif
 
   ImageFilterType GetType() const override {
@@ -200,7 +206,7 @@ class MorphologyImageFilter : public ImageFilterBase {
   float GetRadiusY() const { return radius_y_; }
 #if defined(SKITY_CPU)
   void OnFilter(Canvas* canvas, Bitmap& bitmap, const Rect& filter_bounds,
-                const Paint& paint) const override;
+                const Paint& paint, const SWFilterContext& ctx) const override;
 #endif
 
   /**
@@ -242,7 +248,7 @@ class MatrixImageFilter : public ImageFilterBase {
 
 #if defined(SKITY_CPU)
   void OnFilter(Canvas* canvas, Bitmap& bitmap, const Rect& filter_bounds,
-                const Paint& paint) const override;
+                const Paint& paint, const SWFilterContext& ctx) const override;
 #endif
 
   std::string_view ProcName() const override;
@@ -267,7 +273,7 @@ class ColorFilterImageFilter : public ImageFilterBase {
 
 #if defined(SKITY_CPU)
   void OnFilter(Canvas* canvas, Bitmap& bitmap, const Rect& filter_bounds,
-                const Paint& paint) const override;
+                const Paint& paint, const SWFilterContext& ctx) const override;
 #endif
 
   std::string_view ProcName() const override;
@@ -312,7 +318,7 @@ class ComposeImageFilter : public ImageFilterBase {
 
 #if defined(SKITY_CPU)
   void OnFilter(Canvas* canvas, Bitmap& bitmap, const Rect& filter_bounds,
-                const Paint& paint) const override;
+                const Paint& paint, const SWFilterContext& ctx) const override;
 #endif
 
   std::string_view ProcName() const override { return "SkComposeImageFilter"; }

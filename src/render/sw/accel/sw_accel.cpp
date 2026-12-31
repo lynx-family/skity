@@ -12,7 +12,9 @@
 
 #include <hwy/foreach_target.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -21,6 +23,7 @@
 #include "src/graphic/color_priv.hpp"
 #include "src/render/sw/accel/sw_accel_blend.hpp"
 #include "src/render/sw/accel/sw_accel_kernels.cc"
+#include "src/render/sw/sw_stack_blur.hpp"
 
 namespace skity {
 namespace sw_accel {
@@ -102,6 +105,8 @@ HWY_EXPORT(PrepareBlitRowKernel);
 HWY_EXPORT(MaskRunSrcKernel);
 HWY_EXPORT(MaskRunSrcOverKernel);
 HWY_EXPORT(ApplyMaskRunKernel);
+HWY_EXPORT(StackBlurHorizontalKernel);
+HWY_EXPORT(StackBlurVerticalKernel);
 
 namespace {
 
@@ -859,6 +864,7 @@ bool g_available = false;
 
 bool ValidateGradients();
 bool ValidateGradientModes();
+bool ValidateStackBlur();
 
 void ValidateOnce() {
   // Same deterministic pattern shape as the unit tests: rows longer than a
@@ -1053,7 +1059,7 @@ void ValidateOnce() {
   // stage's `return false` keeps g_available false, so the renderer falls
   // back to the scalar path for the whole process.
   if (!ValidateGradients() || !ValidateImages() || !ValidateMasks() ||
-      !ValidateGradientModes()) {
+      !ValidateGradientModes() || !ValidateStackBlur()) {
     return;
   }
   g_available = true;
@@ -1357,6 +1363,90 @@ bool ValidateGradientModes() {
           return false;
         }
       }
+    }
+  }
+  return true;
+}
+
+// One output byte of a StackBlur pass along the row (horizontal) or the
+// column, in its direct form: the triangular weight sum over the window
+// clamped to the plane. Independent of the kernels' sliding ring.
+uint8_t StackBlurByteRef(const uint8_t* plane, size_t row_bytes, int32_t width,
+                         int32_t height, int32_t radius, int32_t x, int32_t y,
+                         int32_t c, bool horizontal) {
+  const int32_t length = horizontal ? width : height;
+  uint64_t acc = 0;
+  for (int32_t k = -radius; k <= radius; k++) {
+    int32_t sx = x;
+    int32_t sy = y;
+    if (horizontal) {
+      sx = std::min(std::max(x + k, 0), length - 1);
+    } else {
+      sy = std::min(std::max(y + k, 0), length - 1);
+    }
+    const uint64_t weight = static_cast<uint64_t>(radius + 1 - std::abs(k));
+    acc += weight * plane[static_cast<size_t>(sy) * row_bytes +
+                          static_cast<size_t>(sx) * 4 + static_cast<size_t>(c)];
+  }
+  return static_cast<uint8_t>(
+      (acc * static_cast<uint64_t>(StackBlurMulSum(radius))) >>
+      StackBlurShrSum(radius));
+}
+
+// The StackBlur kernels against the direct form, on strips: the strip gets
+// the pass of the plane it read, and the rest of the plane keeps the bytes
+// it had before.
+bool ValidateStackBlur() {
+  constexpr int32_t kW = 23;  // more columns than a 512-bit group
+  constexpr int32_t kH = 11;  // four interleaved rows and a tail
+  constexpr size_t kRowBytes = kW * 4;
+  constexpr uint8_t kUntouched = 0xa5;
+  uint8_t src[kW * kH * 4];
+  for (size_t i = 0; i < sizeof(src); i++) {
+    src[i] = static_cast<uint8_t>((i * 73 + 19) & 0xff);
+  }
+  uint8_t untouched[kW * kH * 4];
+  memset(untouched, kUntouched, sizeof(untouched));
+  uint8_t dst[kW * kH * 4];
+  uint8_t before[kW * kH * 4];
+  const auto check = [&](int32_t radius, const uint8_t* input,
+                         const uint8_t* prior, bool horizontal, int32_t begin,
+                         int32_t end) {
+    for (int32_t y = 0; y < kH; y++) {
+      for (int32_t x = 0; x < kW; x++) {
+        const bool inside =
+            horizontal ? y >= begin && y < end : x >= begin && x < end;
+        for (int32_t c = 0; c < 4; c++) {
+          const size_t i = static_cast<size_t>(y) * kRowBytes +
+                           static_cast<size_t>(x) * 4 + c;
+          const uint8_t expect =
+              inside ? StackBlurByteRef(input, kRowBytes, kW, kH, radius, x, y,
+                                        c, horizontal)
+                     : prior[i];
+          if (dst[i] != expect) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  };
+  const auto horiz = HWY_DYNAMIC_DISPATCH(StackBlurHorizontalKernel);
+  const auto vert = HWY_DYNAMIC_DISPATCH(StackBlurVerticalKernel);
+
+  for (int32_t radius : {2, 7, 19}) {
+    const uint32_t mul = static_cast<uint32_t>(StackBlurMulSum(radius));
+    const int32_t shr = StackBlurShrSum(radius);
+    memset(dst, kUntouched, sizeof(dst));
+    horiz(src, kRowBytes, dst, kRowBytes, kW, radius, mul, shr, 2, 9);
+    if (!check(radius, src, untouched, true, 2, 9)) {
+      return false;
+    }
+    // The vertical pass continues from the horizontal result, in place.
+    memcpy(before, dst, sizeof(dst));
+    vert(dst, kRowBytes, kH, radius, mul, shr, 3, 19);
+    if (!check(radius, before, before, false, 3, 19)) {
+      return false;
     }
   }
   return true;
@@ -2100,6 +2190,56 @@ bool BlendMaskRect(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
     }
     mask += mask_stride;
   }
+  return true;
+}
+
+bool StackBlurHorizontal(const uint8_t* src, size_t src_row_bytes, uint8_t* dst,
+                         size_t dst_row_bytes, int32_t width, int32_t height,
+                         int32_t radius, int32_t y_begin, int32_t y_end) {
+  // Same contract as FillSolidSpans: the caller checked the canvas'
+  // accelerator setting.
+  if (!Available()) {
+    return false;
+  }
+  if (src == nullptr || dst == nullptr || width <= 0 || height <= 0 ||
+      radius < 2 || radius > 254 ||
+      src_row_bytes < static_cast<size_t>(width) * 4 ||
+      dst_row_bytes < static_cast<size_t>(width) * 4) {
+    return false;
+  }
+  const int32_t y0 = std::max<int32_t>(0, y_begin);
+  const int32_t y1 = std::min<int32_t>(height, y_end);
+  if (y0 >= y1) {
+    return true;  // An empty strip: nothing to blur.
+  }
+  HWY_DYNAMIC_DISPATCH(StackBlurHorizontalKernel)
+  (src, src_row_bytes, dst, dst_row_bytes, width, radius,
+   static_cast<uint32_t>(StackBlurMulSum(radius)), StackBlurShrSum(radius), y0,
+   y1);
+  return true;
+}
+
+bool StackBlurVertical(uint8_t* dst, size_t row_bytes, int32_t width,
+                       int32_t height, int32_t radius, int32_t x_begin,
+                       int32_t x_end) {
+  // Same contract as FillSolidSpans: the caller checked the canvas'
+  // accelerator setting.
+  if (!Available()) {
+    return false;
+  }
+  if (dst == nullptr || width <= 0 || height <= 0 || radius < 2 ||
+      radius > 254 || row_bytes < static_cast<size_t>(width) * 4) {
+    return false;
+  }
+  const int32_t x0 = std::max<int32_t>(0, x_begin);
+  const int32_t x1 = std::min<int32_t>(width, x_end);
+  if (x0 >= x1) {
+    return true;  // An empty strip: nothing to blur.
+  }
+  HWY_DYNAMIC_DISPATCH(StackBlurVerticalKernel)
+  (dst, row_bytes, height, radius,
+   static_cast<uint32_t>(StackBlurMulSum(radius)), StackBlurShrSum(radius), x0,
+   x1);
   return true;
 }
 

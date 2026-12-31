@@ -2160,6 +2160,588 @@ void ApplyMaskRunKernel(uint8_t* HWY_RESTRICT dst_row,
   }
 }
 
+// ---------------------------------------------------------------------------
+// Separable StackBlur kernels (4 bytes per pixel, bit-exact with SWStackBlur)
+// ---------------------------------------------------------------------------
+
+// Maximum radius is 254 (div = 509):
+// - in_sum / out_sum <= 255 * 255 = 65025 (fits in uint16_t)
+// - sum <= 255 * 255^2 = 16581375 (fits in uint32_t)
+// - sum * mul_sum <= 4294576125 <= UINT32_MAX across all radii 0..254.
+// All four byte channels run identical arithmetic, so both RGBA and BGRA
+// surfaces are supported without swizzling.
+
+// Interleave 4 rows at once: each row's 4 channels sit in one u32x4 register,
+// and running 4 independent dependency chains hides the serial sum recurrence
+// across multiple SIMD execution pipes.
+static void StackBlurHorizontal4Rows(const uint8_t* src, size_t src_row_bytes,
+                                     uint8_t* dst, size_t dst_row_bytes,
+                                     int32_t width, int32_t radius,
+                                     uint32_t mul_sum, int32_t shr_sum,
+                                     int32_t y_begin, int32_t y_end) {
+  const int32_t div = 2 * radius + 1;
+  const int32_t width_minus_1 = width - 1;
+  const int32_t radius_plus_1 = radius + 1;
+  const uint32_t sum_factor =
+      static_cast<uint32_t>(radius_plus_1 * (radius_plus_1 + 1) / 2);
+  const hn::CappedTag<uint8_t, 4> d4;
+  const hn::Rebind<uint16_t, decltype(d4)> d16;
+  const hn::Rebind<uint32_t, decltype(d4)> d32;
+  const auto mul_v = hn::Set(d32, mul_sum);
+  const auto r1_v = hn::Set(d32, static_cast<uint32_t>(radius_plus_1));
+  const auto sf_v = hn::Set(d32, sum_factor);
+
+  alignas(64) uint8_t stack4[509 * 16];
+  for (int32_t y = y_begin; y + 4 <= y_end; y += 4) {
+    const uint8_t* s0 = src + static_cast<size_t>(y) * src_row_bytes;
+    const uint8_t* s1 = src + static_cast<size_t>(y + 1) * src_row_bytes;
+    const uint8_t* s2 = src + static_cast<size_t>(y + 2) * src_row_bytes;
+    const uint8_t* s3 = src + static_cast<size_t>(y + 3) * src_row_bytes;
+    uint8_t* d0 = dst + static_cast<size_t>(y) * dst_row_bytes;
+    uint8_t* d1 = dst + static_cast<size_t>(y + 1) * dst_row_bytes;
+    uint8_t* d2 = dst + static_cast<size_t>(y + 2) * dst_row_bytes;
+    uint8_t* d3 = dst + static_cast<size_t>(y + 3) * dst_row_bytes;
+
+    const auto p0_8 = hn::LoadU(d4, s0);
+    const auto p1_8 = hn::LoadU(d4, s1);
+    const auto p2_8 = hn::LoadU(d4, s2);
+    const auto p3_8 = hn::LoadU(d4, s3);
+
+    for (int32_t i = 0; i < radius_plus_1; i++) {
+      uint8_t* slot = stack4 + static_cast<size_t>(i) * 16;
+      hn::StoreU(p0_8, d4, slot);
+      hn::StoreU(p1_8, d4, slot + 4);
+      hn::StoreU(p2_8, d4, slot + 8);
+      hn::StoreU(p3_8, d4, slot + 12);
+    }
+
+    const auto p0 = hn::PromoteTo(d32, p0_8);
+    const auto p1 = hn::PromoteTo(d32, p1_8);
+    const auto p2 = hn::PromoteTo(d32, p2_8);
+    const auto p3 = hn::PromoteTo(d32, p3_8);
+
+    auto out0 = hn::Mul(p0, r1_v);
+    auto out1 = hn::Mul(p1, r1_v);
+    auto out2 = hn::Mul(p2, r1_v);
+    auto out3 = hn::Mul(p3, r1_v);
+
+    auto sum0 = hn::Mul(p0, sf_v);
+    auto sum1 = hn::Mul(p1, sf_v);
+    auto sum2 = hn::Mul(p2, sf_v);
+    auto sum3 = hn::Mul(p3, sf_v);
+
+    auto in0 = hn::Zero(d32);
+    auto in1 = hn::Zero(d32);
+    auto in2 = hn::Zero(d32);
+    auto in3 = hn::Zero(d32);
+
+    for (int32_t i = 1; i <= radius; i++) {
+      const size_t px_off =
+          static_cast<size_t>(i < width_minus_1 ? i : width_minus_1) * 4;
+      const auto c0_8 = hn::LoadU(d4, s0 + px_off);
+      const auto c1_8 = hn::LoadU(d4, s1 + px_off);
+      const auto c2_8 = hn::LoadU(d4, s2 + px_off);
+      const auto c3_8 = hn::LoadU(d4, s3 + px_off);
+
+      uint8_t* slot = stack4 + static_cast<size_t>(radius_plus_1 + i - 1) * 16;
+      hn::StoreU(c0_8, d4, slot);
+      hn::StoreU(c1_8, d4, slot + 4);
+      hn::StoreU(c2_8, d4, slot + 8);
+      hn::StoreU(c3_8, d4, slot + 12);
+
+      const auto c0 = hn::PromoteTo(d32, c0_8);
+      const auto c1 = hn::PromoteTo(d32, c1_8);
+      const auto c2 = hn::PromoteTo(d32, c2_8);
+      const auto c3 = hn::PromoteTo(d32, c3_8);
+
+      const auto rbs = hn::Set(d32, static_cast<uint32_t>(radius_plus_1 - i));
+      sum0 = hn::Add(sum0, hn::Mul(c0, rbs));
+      sum1 = hn::Add(sum1, hn::Mul(c1, rbs));
+      sum2 = hn::Add(sum2, hn::Mul(c2, rbs));
+      sum3 = hn::Add(sum3, hn::Mul(c3, rbs));
+
+      in0 = hn::Add(in0, c0);
+      in1 = hn::Add(in1, c1);
+      in2 = hn::Add(in2, c2);
+      in3 = hn::Add(in3, c3);
+    }
+
+    int32_t stack_in = 0;
+    int32_t stack_out = radius_plus_1;
+    for (int32_t x = 0; x < width; x++) {
+      const size_t x_off = static_cast<size_t>(x) * 4;
+      hn::StoreU(
+          hn::TruncateTo(
+              d4, hn::TruncateTo(
+                      d16, hn::ShiftRightSame(hn::Mul(sum0, mul_v), shr_sum))),
+          d4, d0 + x_off);
+      hn::StoreU(
+          hn::TruncateTo(
+              d4, hn::TruncateTo(
+                      d16, hn::ShiftRightSame(hn::Mul(sum1, mul_v), shr_sum))),
+          d4, d1 + x_off);
+      hn::StoreU(
+          hn::TruncateTo(
+              d4, hn::TruncateTo(
+                      d16, hn::ShiftRightSame(hn::Mul(sum2, mul_v), shr_sum))),
+          d4, d2 + x_off);
+      hn::StoreU(
+          hn::TruncateTo(
+              d4, hn::TruncateTo(
+                      d16, hn::ShiftRightSame(hn::Mul(sum3, mul_v), shr_sum))),
+          d4, d3 + x_off);
+
+      sum0 = hn::Sub(sum0, out0);
+      sum1 = hn::Sub(sum1, out1);
+      sum2 = hn::Sub(sum2, out2);
+      sum3 = hn::Sub(sum3, out3);
+
+      uint8_t* in_slot = stack4 + static_cast<size_t>(stack_in) * 16;
+      out0 = hn::Sub(out0, hn::PromoteTo(d32, hn::LoadU(d4, in_slot)));
+      out1 = hn::Sub(out1, hn::PromoteTo(d32, hn::LoadU(d4, in_slot + 4)));
+      out2 = hn::Sub(out2, hn::PromoteTo(d32, hn::LoadU(d4, in_slot + 8)));
+      out3 = hn::Sub(out3, hn::PromoteTo(d32, hn::LoadU(d4, in_slot + 12)));
+
+      const int32_t next_x = x + radius_plus_1;
+      const size_t in_off =
+          static_cast<size_t>(next_x < width_minus_1 ? next_x : width_minus_1) *
+          4;
+      const auto n0_8 = hn::LoadU(d4, s0 + in_off);
+      const auto n1_8 = hn::LoadU(d4, s1 + in_off);
+      const auto n2_8 = hn::LoadU(d4, s2 + in_off);
+      const auto n3_8 = hn::LoadU(d4, s3 + in_off);
+
+      hn::StoreU(n0_8, d4, in_slot);
+      hn::StoreU(n1_8, d4, in_slot + 4);
+      hn::StoreU(n2_8, d4, in_slot + 8);
+      hn::StoreU(n3_8, d4, in_slot + 12);
+
+      in0 = hn::Add(in0, hn::PromoteTo(d32, n0_8));
+      in1 = hn::Add(in1, hn::PromoteTo(d32, n1_8));
+      in2 = hn::Add(in2, hn::PromoteTo(d32, n2_8));
+      in3 = hn::Add(in3, hn::PromoteTo(d32, n3_8));
+
+      sum0 = hn::Add(sum0, in0);
+      sum1 = hn::Add(sum1, in1);
+      sum2 = hn::Add(sum2, in2);
+      sum3 = hn::Add(sum3, in3);
+
+      if (++stack_in >= div) {
+        stack_in = 0;
+      }
+
+      const uint8_t* out_slot = stack4 + static_cast<size_t>(stack_out) * 16;
+      const auto m0 = hn::PromoteTo(d32, hn::LoadU(d4, out_slot));
+      const auto m1 = hn::PromoteTo(d32, hn::LoadU(d4, out_slot + 4));
+      const auto m2 = hn::PromoteTo(d32, hn::LoadU(d4, out_slot + 8));
+      const auto m3 = hn::PromoteTo(d32, hn::LoadU(d4, out_slot + 12));
+
+      out0 = hn::Add(out0, m0);
+      out1 = hn::Add(out1, m1);
+      out2 = hn::Add(out2, m2);
+      out3 = hn::Add(out3, m3);
+
+      in0 = hn::Sub(in0, m0);
+      in1 = hn::Sub(in1, m1);
+      in2 = hn::Sub(in2, m2);
+      in3 = hn::Sub(in3, m3);
+
+      if (++stack_out >= div) {
+        stack_out = 0;
+      }
+    }
+  }
+}
+
+void StackBlurHorizontalKernel(const uint8_t* src, size_t src_row_bytes,
+                               uint8_t* dst, size_t dst_row_bytes,
+                               int32_t width, int32_t radius, uint32_t mul_sum,
+                               int32_t shr_sum, int32_t y_begin,
+                               int32_t y_end) {
+  const int32_t div = 2 * radius + 1;
+  const int32_t width_minus_1 = width - 1;
+  const int32_t radius_plus_1 = radius + 1;
+  const uint32_t sum_factor =
+      static_cast<uint32_t>(radius_plus_1 * (radius_plus_1 + 1) / 2);
+
+  if constexpr (HWY_MAX_BYTES >= 16) {
+    const int32_t aligned_end = y_begin + ((y_end - y_begin) & ~3);
+    if (aligned_end > y_begin) {
+      StackBlurHorizontal4Rows(src, src_row_bytes, dst, dst_row_bytes, width,
+                               radius, mul_sum, shr_sum, y_begin, aligned_end);
+    }
+
+    const hn::CappedTag<uint8_t, 4> d4;
+    const hn::Rebind<uint16_t, decltype(d4)> d16;
+    const hn::Rebind<uint32_t, decltype(d4)> d32;
+    const auto mul_v = hn::Set(d32, mul_sum);
+    const auto r1_v = hn::Set(d32, static_cast<uint32_t>(radius_plus_1));
+    const auto sf_v = hn::Set(d32, sum_factor);
+
+    // Remaining 0..3 rows: single-row 4-channel SIMD.
+    alignas(16) uint8_t stack1[509 * 4];
+    for (int32_t y = aligned_end; y < y_end; y++) {
+      const uint8_t* s_row = src + static_cast<size_t>(y) * src_row_bytes;
+      uint8_t* d_row = dst + static_cast<size_t>(y) * dst_row_bytes;
+      const auto p_8 = hn::LoadU(d4, s_row);
+      for (int32_t i = 0; i < radius_plus_1; i++) {
+        hn::StoreU(p_8, d4, stack1 + static_cast<size_t>(i) * 4);
+      }
+      const auto p = hn::PromoteTo(d32, p_8);
+      auto out_sum = hn::Mul(p, r1_v);
+      auto sum = hn::Mul(p, sf_v);
+      auto in_sum = hn::Zero(d32);
+      for (int32_t i = 1; i <= radius; i++) {
+        const size_t px_off =
+            static_cast<size_t>(i < width_minus_1 ? i : width_minus_1) * 4;
+        const auto c_8 = hn::LoadU(d4, s_row + px_off);
+        hn::StoreU(c_8, d4,
+                   stack1 + static_cast<size_t>(radius_plus_1 + i - 1) * 4);
+        const auto c = hn::PromoteTo(d32, c_8);
+        const auto rbs = hn::Set(d32, static_cast<uint32_t>(radius_plus_1 - i));
+        sum = hn::Add(sum, hn::Mul(c, rbs));
+        in_sum = hn::Add(in_sum, c);
+      }
+      int32_t stack_in = 0;
+      int32_t stack_out = radius_plus_1;
+      for (int32_t x = 0; x < width; x++) {
+        hn::StoreU(
+            hn::TruncateTo(
+                d4, hn::TruncateTo(
+                        d16, hn::ShiftRightSame(hn::Mul(sum, mul_v), shr_sum))),
+            d4, d_row + static_cast<size_t>(x) * 4);
+        sum = hn::Sub(sum, out_sum);
+        uint8_t* in_slot = stack1 + static_cast<size_t>(stack_in) * 4;
+        out_sum = hn::Sub(out_sum, hn::PromoteTo(d32, hn::LoadU(d4, in_slot)));
+        const int32_t next_x = x + radius_plus_1;
+        const size_t in_off =
+            static_cast<size_t>(next_x < width_minus_1 ? next_x
+                                                       : width_minus_1) *
+            4;
+        const auto n_8 = hn::LoadU(d4, s_row + in_off);
+        hn::StoreU(n_8, d4, in_slot);
+        in_sum = hn::Add(in_sum, hn::PromoteTo(d32, n_8));
+        sum = hn::Add(sum, in_sum);
+        if (++stack_in >= div) {
+          stack_in = 0;
+        }
+        const auto mid = hn::PromoteTo(
+            d32, hn::LoadU(d4, stack1 + static_cast<size_t>(stack_out) * 4));
+        out_sum = hn::Add(out_sum, mid);
+        in_sum = hn::Sub(in_sum, mid);
+        if (++stack_out >= div) {
+          stack_out = 0;
+        }
+      }
+    }
+    return;
+  }
+
+  // Scalar fallback for HWY_SCALAR targets.
+  uint8_t stack[509 * 4];
+  for (int32_t y = y_begin; y < y_end; y++) {
+    const uint8_t* s_row = src + static_cast<size_t>(y) * src_row_bytes;
+    uint8_t* d_row = dst + static_cast<size_t>(y) * dst_row_bytes;
+    uint32_t in_sum[4] = {0, 0, 0, 0};
+    uint32_t out_sum[4];
+    uint32_t sum[4];
+    for (int c = 0; c < 4; c++) {
+      out_sum[c] = s_row[c] * static_cast<uint32_t>(radius_plus_1);
+      sum[c] = s_row[c] * sum_factor;
+    }
+    for (int32_t i = 0; i < radius_plus_1; i++) {
+      memcpy(stack + static_cast<size_t>(i) * 4, s_row, 4);
+    }
+    for (int32_t i = 1; i <= radius; i++) {
+      const uint8_t* p =
+          s_row +
+          static_cast<size_t>(i < width_minus_1 ? i : width_minus_1) * 4;
+      memcpy(stack + static_cast<size_t>(radius_plus_1 + i - 1) * 4, p, 4);
+      const uint32_t rbs = static_cast<uint32_t>(radius_plus_1 - i);
+      for (int c = 0; c < 4; c++) {
+        sum[c] += p[c] * rbs;
+        in_sum[c] += p[c];
+      }
+    }
+    int32_t stack_in = 0;
+    int32_t stack_out = radius_plus_1;
+    for (int32_t x = 0; x < width; x++) {
+      uint8_t* out_px = d_row + static_cast<size_t>(x) * 4;
+      for (int c = 0; c < 4; c++) {
+        out_px[c] = static_cast<uint8_t>((sum[c] * mul_sum) >> shr_sum);
+        sum[c] -= out_sum[c];
+        out_sum[c] -= stack[stack_in * 4 + c];
+      }
+      const int32_t next_x = x + radius_plus_1;
+      const uint8_t* in_px =
+          s_row +
+          static_cast<size_t>(next_x < width_minus_1 ? next_x : width_minus_1) *
+              4;
+      for (int c = 0; c < 4; c++) {
+        stack[stack_in * 4 + c] = in_px[c];
+        in_sum[c] += in_px[c];
+        sum[c] += in_sum[c];
+      }
+      if (++stack_in >= div) {
+        stack_in = 0;
+      }
+      for (int c = 0; c < 4; c++) {
+        const uint32_t m = stack[stack_out * 4 + c];
+        out_sum[c] += m;
+        in_sum[c] -= m;
+      }
+      if (++stack_out >= div) {
+        stack_out = 0;
+      }
+    }
+  }
+}
+
+void StackBlurVerticalKernel(uint8_t* dst, size_t row_bytes, int32_t height,
+                             int32_t radius, uint32_t mul_sum, int32_t shr_sum,
+                             int32_t x_begin, int32_t x_end) {
+  const int32_t div = 2 * radius + 1;
+  const int32_t height_minus_1 = height - 1;
+  const int32_t radius_plus_1 = radius + 1;
+  const uint32_t sum_factor =
+      static_cast<uint32_t>(radius_plus_1 * (radius_plus_1 + 1) / 2);
+
+  int32_t x = x_begin;
+  if constexpr (HWY_MAX_BYTES >= 16) {
+    // Process vl / 4 columns in parallel (4 on 128-bit NEON/SSE, 8 on AVX2,
+    // 16 on AVX-512) with contiguous loads/stores along each row. in_sum and
+    // out_sum stay in u16 (<= 65025), sum and sum * mul_sum in u32.
+    const hn::CappedTag<uint8_t, 64> d8;
+    const hn::Half<decltype(d8)> d8h;
+    const hn::Half<decltype(d8h)> d8q;
+    const hn::Rebind<uint16_t, decltype(d8h)> d16;
+    const hn::Rebind<uint16_t, decltype(d8q)> d16q;
+    const hn::Rebind<uint32_t, decltype(d8q)> d32;
+    const size_t vl = hn::Lanes(d8);
+    const int32_t group = static_cast<int32_t>(vl / 4);
+    const auto r1_16 = hn::Set(d16, static_cast<uint16_t>(radius_plus_1));
+    const auto sf_32 = hn::Set(d32, sum_factor);
+    const auto mul_32 = hn::Set(d32, mul_sum);
+
+    alignas(64) uint8_t stack[509 * 64];
+    for (; x + group <= x_end; x += group) {
+      const size_t x_off = static_cast<size_t>(x) * 4;
+      const auto p0_8 = hn::LoadU(d8, dst + x_off);
+      for (int32_t i = 0; i < radius_plus_1; i++) {
+        hn::StoreU(p0_8, d8, stack + static_cast<size_t>(i) * vl);
+      }
+      const auto p0_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, p0_8));
+      const auto p0_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, p0_8));
+      auto out_lo = hn::Mul(p0_lo, r1_16);
+      auto out_hi = hn::Mul(p0_hi, r1_16);
+      auto in_lo = hn::Zero(d16);
+      auto in_hi = hn::Zero(d16);
+      auto sum0 = hn::Mul(hn::PromoteLowerTo(d32, p0_lo), sf_32);
+      auto sum1 = hn::Mul(hn::PromoteUpperTo(d32, p0_lo), sf_32);
+      auto sum2 = hn::Mul(hn::PromoteLowerTo(d32, p0_hi), sf_32);
+      auto sum3 = hn::Mul(hn::PromoteUpperTo(d32, p0_hi), sf_32);
+
+      for (int32_t i = 1; i <= radius; i++) {
+        const int32_t row = i < height_minus_1 ? i : height_minus_1;
+        const auto c8 =
+            hn::LoadU(d8, dst + static_cast<size_t>(row) * row_bytes + x_off);
+        hn::StoreU(c8, d8,
+                   stack + static_cast<size_t>(radius_plus_1 + i - 1) * vl);
+        const auto c_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, c8));
+        const auto c_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, c8));
+        in_lo = hn::Add(in_lo, c_lo);
+        in_hi = hn::Add(in_hi, c_hi);
+        const auto rbs = hn::Set(d32, static_cast<uint32_t>(radius_plus_1 - i));
+        sum0 = hn::Add(sum0, hn::Mul(hn::PromoteLowerTo(d32, c_lo), rbs));
+        sum1 = hn::Add(sum1, hn::Mul(hn::PromoteUpperTo(d32, c_lo), rbs));
+        sum2 = hn::Add(sum2, hn::Mul(hn::PromoteLowerTo(d32, c_hi), rbs));
+        sum3 = hn::Add(sum3, hn::Mul(hn::PromoteUpperTo(d32, c_hi), rbs));
+      }
+
+      int32_t stack_in = 0;
+      int32_t stack_out = radius_plus_1;
+      for (int32_t y = 0; y < height; y++) {
+        const auto b0 = hn::TruncateTo(
+            d8q, hn::TruncateTo(
+                     d16q, hn::ShiftRightSame(hn::Mul(sum0, mul_32), shr_sum)));
+        const auto b1 = hn::TruncateTo(
+            d8q, hn::TruncateTo(
+                     d16q, hn::ShiftRightSame(hn::Mul(sum1, mul_32), shr_sum)));
+        const auto b2 = hn::TruncateTo(
+            d8q, hn::TruncateTo(
+                     d16q, hn::ShiftRightSame(hn::Mul(sum2, mul_32), shr_sum)));
+        const auto b3 = hn::TruncateTo(
+            d8q, hn::TruncateTo(
+                     d16q, hn::ShiftRightSame(hn::Mul(sum3, mul_32), shr_sum)));
+        const auto res8 =
+            hn::Combine(d8, hn::Combine(d8h, b3, b2), hn::Combine(d8h, b1, b0));
+        hn::StoreU(res8, d8, dst + static_cast<size_t>(y) * row_bytes + x_off);
+
+        sum0 = hn::Sub(sum0, hn::PromoteLowerTo(d32, out_lo));
+        sum1 = hn::Sub(sum1, hn::PromoteUpperTo(d32, out_lo));
+        sum2 = hn::Sub(sum2, hn::PromoteLowerTo(d32, out_hi));
+        sum3 = hn::Sub(sum3, hn::PromoteUpperTo(d32, out_hi));
+
+        uint8_t* in_slot = stack + static_cast<size_t>(stack_in) * vl;
+        const auto old8 = hn::LoadU(d8, in_slot);
+        out_lo = hn::Sub(out_lo, hn::PromoteTo(d16, hn::LowerHalf(d8h, old8)));
+        out_hi = hn::Sub(out_hi, hn::PromoteTo(d16, hn::UpperHalf(d8h, old8)));
+
+        const int32_t next_y = y + radius_plus_1;
+        const int32_t in_row =
+            next_y < height_minus_1 ? next_y : height_minus_1;
+        const auto new8 = hn::LoadU(
+            d8, dst + static_cast<size_t>(in_row) * row_bytes + x_off);
+        hn::StoreU(new8, d8, in_slot);
+        in_lo = hn::Add(in_lo, hn::PromoteTo(d16, hn::LowerHalf(d8h, new8)));
+        in_hi = hn::Add(in_hi, hn::PromoteTo(d16, hn::UpperHalf(d8h, new8)));
+
+        sum0 = hn::Add(sum0, hn::PromoteLowerTo(d32, in_lo));
+        sum1 = hn::Add(sum1, hn::PromoteUpperTo(d32, in_lo));
+        sum2 = hn::Add(sum2, hn::PromoteLowerTo(d32, in_hi));
+        sum3 = hn::Add(sum3, hn::PromoteUpperTo(d32, in_hi));
+
+        if (++stack_in >= div) {
+          stack_in = 0;
+        }
+
+        const auto mid8 =
+            hn::LoadU(d8, stack + static_cast<size_t>(stack_out) * vl);
+        const auto mid_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, mid8));
+        const auto mid_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, mid8));
+        out_lo = hn::Add(out_lo, mid_lo);
+        out_hi = hn::Add(out_hi, mid_hi);
+        in_lo = hn::Sub(in_lo, mid_lo);
+        in_hi = hn::Sub(in_hi, mid_hi);
+
+        if (++stack_out >= div) {
+          stack_out = 0;
+        }
+      }
+    }
+
+    // Tail columns: 1 column at a time in 4-channel u32x4 SIMD.
+    const hn::CappedTag<uint8_t, 4> d4;
+    const hn::Rebind<uint16_t, decltype(d4)> d16_4;
+    const hn::Rebind<uint32_t, decltype(d4)> d32_4;
+    const auto r1_4 = hn::Set(d32_4, static_cast<uint32_t>(radius_plus_1));
+    const auto sf_4 = hn::Set(d32_4, sum_factor);
+    const auto mul_4 = hn::Set(d32_4, mul_sum);
+    alignas(16) uint8_t stack1[509 * 4];
+    for (; x < x_end; x++) {
+      const size_t x_off = static_cast<size_t>(x) * 4;
+      const auto p_8 = hn::LoadU(d4, dst + x_off);
+      for (int32_t i = 0; i < radius_plus_1; i++) {
+        hn::StoreU(p_8, d4, stack1 + static_cast<size_t>(i) * 4);
+      }
+      const auto p = hn::PromoteTo(d32_4, p_8);
+      auto out_sum = hn::Mul(p, r1_4);
+      auto sum = hn::Mul(p, sf_4);
+      auto in_sum = hn::Zero(d32_4);
+      for (int32_t i = 1; i <= radius; i++) {
+        const int32_t row = i < height_minus_1 ? i : height_minus_1;
+        const auto c_8 =
+            hn::LoadU(d4, dst + static_cast<size_t>(row) * row_bytes + x_off);
+        hn::StoreU(c_8, d4,
+                   stack1 + static_cast<size_t>(radius_plus_1 + i - 1) * 4);
+        const auto c = hn::PromoteTo(d32_4, c_8);
+        const auto rbs =
+            hn::Set(d32_4, static_cast<uint32_t>(radius_plus_1 - i));
+        sum = hn::Add(sum, hn::Mul(c, rbs));
+        in_sum = hn::Add(in_sum, c);
+      }
+      int32_t stack_in = 0;
+      int32_t stack_out = radius_plus_1;
+      for (int32_t y = 0; y < height; y++) {
+        hn::StoreU(
+            hn::TruncateTo(
+                d4, hn::TruncateTo(d16_4, hn::ShiftRightSame(
+                                              hn::Mul(sum, mul_4), shr_sum))),
+            d4, dst + static_cast<size_t>(y) * row_bytes + x_off);
+        sum = hn::Sub(sum, out_sum);
+        uint8_t* in_slot = stack1 + static_cast<size_t>(stack_in) * 4;
+        out_sum =
+            hn::Sub(out_sum, hn::PromoteTo(d32_4, hn::LoadU(d4, in_slot)));
+        const int32_t next_y = y + radius_plus_1;
+        const int32_t in_row =
+            next_y < height_minus_1 ? next_y : height_minus_1;
+        const auto n_8 = hn::LoadU(
+            d4, dst + static_cast<size_t>(in_row) * row_bytes + x_off);
+        hn::StoreU(n_8, d4, in_slot);
+        in_sum = hn::Add(in_sum, hn::PromoteTo(d32_4, n_8));
+        sum = hn::Add(sum, in_sum);
+        if (++stack_in >= div) {
+          stack_in = 0;
+        }
+        const auto mid = hn::PromoteTo(
+            d32_4, hn::LoadU(d4, stack1 + static_cast<size_t>(stack_out) * 4));
+        out_sum = hn::Add(out_sum, mid);
+        in_sum = hn::Sub(in_sum, mid);
+        if (++stack_out >= div) {
+          stack_out = 0;
+        }
+      }
+    }
+    return;
+  }
+
+  // Scalar fallback for HWY_SCALAR targets.
+  uint8_t stack[509 * 4];
+  for (; x < x_end; x++) {
+    const size_t x_off = static_cast<size_t>(x) * 4;
+    uint32_t in_sum[4] = {0, 0, 0, 0};
+    uint32_t out_sum[4];
+    uint32_t sum[4];
+    for (int c = 0; c < 4; c++) {
+      out_sum[c] = dst[x_off + c] * static_cast<uint32_t>(radius_plus_1);
+      sum[c] = dst[x_off + c] * sum_factor;
+    }
+    for (int32_t i = 0; i < radius_plus_1; i++) {
+      memcpy(stack + static_cast<size_t>(i) * 4, dst + x_off, 4);
+    }
+    for (int32_t i = 1; i <= radius; i++) {
+      const int32_t row = i < height_minus_1 ? i : height_minus_1;
+      const uint8_t* p = dst + static_cast<size_t>(row) * row_bytes + x_off;
+      memcpy(stack + static_cast<size_t>(radius_plus_1 + i - 1) * 4, p, 4);
+      const uint32_t rbs = static_cast<uint32_t>(radius_plus_1 - i);
+      for (int c = 0; c < 4; c++) {
+        sum[c] += p[c] * rbs;
+        in_sum[c] += p[c];
+      }
+    }
+    int32_t stack_in = 0;
+    int32_t stack_out = radius_plus_1;
+    for (int32_t y = 0; y < height; y++) {
+      uint8_t* out_px = dst + static_cast<size_t>(y) * row_bytes + x_off;
+      for (int c = 0; c < 4; c++) {
+        out_px[c] = static_cast<uint8_t>((sum[c] * mul_sum) >> shr_sum);
+        sum[c] -= out_sum[c];
+        out_sum[c] -= stack[stack_in * 4 + c];
+      }
+      const int32_t next_y = y + radius_plus_1;
+      const int32_t in_row = next_y < height_minus_1 ? next_y : height_minus_1;
+      const uint8_t* in_px =
+          dst + static_cast<size_t>(in_row) * row_bytes + x_off;
+      for (int c = 0; c < 4; c++) {
+        stack[stack_in * 4 + c] = in_px[c];
+        in_sum[c] += in_px[c];
+        sum[c] += in_sum[c];
+      }
+      if (++stack_in >= div) {
+        stack_in = 0;
+      }
+      for (int c = 0; c < 4; c++) {
+        const uint32_t m = stack[stack_out * 4 + c];
+        out_sum[c] += m;
+        in_sum[c] -= m;
+      }
+      if (++stack_out >= div) {
+        stack_out = 0;
+      }
+    }
+  }
+}
+
 }  // namespace HWY_NAMESPACE
 }  // namespace sw_accel
 }  // namespace skity

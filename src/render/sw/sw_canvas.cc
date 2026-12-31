@@ -1217,7 +1217,13 @@ void SWCanvas::DrawFiltered(const Rect& bounds, const Paint& paint, Draw draw) {
   if (!ImageFilterBase::InheritColorSpace(bitmap, *bitmap_)) {
     return;
   }
-  SWCanvas surface(&bitmap);
+  // Layer canvases share their parent's transform and settings: the layer
+  // is drawn, and then filtered, with the settings of the canvas the result
+  // goes to.
+  auto* target = parent_canvas_ ? parent_canvas_ : this;
+  const SoftwareCanvasOptions options{target->AccelEnabled(),
+                                      target->ThreadCount()};
+  SWCanvas surface(&bitmap, options);
   // A layer composite arrives through the drawing-layer path, whose shader
   // maps the layer bitmap (device space) over the device bounds of its
   // rect. The filter surface has to read that shader the same way.
@@ -1236,14 +1242,13 @@ void SWCanvas::DrawFiltered(const Rect& bounds, const Paint& paint, Draw draw) {
   result.SetAntiAlias(paint.IsAntiAlias());
   result.SetColorFilter(paint.GetColorFilter());
   result.SetBlendMode(paint.GetBlendMode());
-  // Layer canvases share their parent's transform.
-  auto* target = parent_canvas_ ? parent_canvas_ : this;
+  const SWFilterContext ctx{target->AccelEnabled(), target->ThreadCount()};
   if (mask_filter) {
     result.SetImageFilter(paint.GetImageFilter());
-    MaskFilterOnFilter(target, bitmap, filter_bounds, result,
-                       mask_filter.get());
+    MaskFilterOnFilter(target, bitmap, filter_bounds, result, mask_filter.get(),
+                       ctx);
   } else {
-    image_filter->OnFilter(target, bitmap, filter_bounds, result);
+    image_filter->OnFilter(target, bitmap, filter_bounds, result, ctx);
   }
 }
 

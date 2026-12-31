@@ -50,16 +50,16 @@ std::shared_ptr<MaskFilter> MaskFilter::MakeBlur(BlurStyle style,
 #if defined(SKITY_CPU)
 void MaskFilterOnFilter(Canvas* canvas, Bitmap& bitmap,
                         const Rect& filter_bounds, const Paint& paint,
-                        MaskFilter* mask_filter) {
+                        MaskFilter* mask_filter, const SWFilterContext& ctx) {
   float radius = mask_filter->GetBlurRadius();
   if (mask_filter->GetBlurStyle() == BlurStyle::kNormal) {
     ImageFilterBase::BlurBitmapToCanvas(canvas, bitmap, filter_bounds, paint,
-                                        radius, radius);
+                                        radius, radius, ctx);
     return;
   }
 
   Bitmap filtered_bitmap(bitmap.Width(), bitmap.Height(), kPremul_AlphaType);
-  SWStackBlur(&bitmap, &filtered_bitmap, std::round(radius)).Blur();
+  SWStackBlur(&bitmap, &filtered_bitmap, std::round(radius)).Blur(ctx);
 
   if (mask_filter->GetBlurStyle() == BlurStyle::kSolid) {
     for (size_t y = 0; y < bitmap.Height(); ++y) {

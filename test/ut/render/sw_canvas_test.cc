@@ -28,9 +28,11 @@
 #include <skity/text/font_manager.hpp>
 #include <skity/text/text_blob.hpp>
 #include <skity/text/typeface.hpp>
+#include <string_view>
 #include <thread>
 #include <vector>
 
+#include "src/effect/image_filter_base.hpp"
 #include "src/graphic/color_priv.hpp"
 #include "src/graphic/path_priv.hpp"
 #include "src/render/sw/sw_edge.hpp"
@@ -3208,6 +3210,128 @@ TEST(SWCanvas, ThreadCountAndAcceleratorOptionsAreFixedAtCreation) {
   skity::SWCanvas custom(&bitmap, options);
   EXPECT_EQ(4u, custom.ThreadCount());
   EXPECT_FALSE(custom.AccelEnabled());
+}
+
+namespace {
+
+// The settings a filter was handed by the canvas it ran for.
+struct FilterSettings {
+  bool accel_enabled;
+  uint32_t thread_count;
+};
+
+// An image filter that draws nothing and only writes down the settings it
+// was handed.
+class RecordingFilter final : public skity::ImageFilterBase {
+ public:
+  explicit RecordingFilter(std::vector<FilterSettings>* log)
+      : ImageFilterBase({nullptr}), log_(log) {}
+
+  void OnFilter(skity::Canvas*, skity::Bitmap&, const skity::Rect&,
+                const skity::Paint&,
+                const skity::SWFilterContext& ctx) const override {
+    log_->push_back({ctx.accel_enabled, ctx.thread_count});
+  }
+
+  skity::ImageFilterType GetType() const override {
+    return skity::ImageFilterType::kIdentity;
+  }
+
+  std::string_view ProcName() const override { return "RecordingFilter"; }
+
+ private:
+  std::vector<FilterSettings>* log_;
+};
+
+// The canvas a filter runs for, created with the given settings.
+skity::SoftwareCanvasOptions CanvasSettings(bool accel_enabled,
+                                            uint32_t thread_count) {
+  skity::SoftwareCanvasOptions options;
+  options.enable_accelerator = accel_enabled;
+  options.thread_count = thread_count;
+  return options;
+}
+
+}  // namespace
+
+// Every filter a draw goes through is handed the settings of the canvas it
+// runs for: the accelerator setting and the thread count, as the canvas was
+// created with them.
+TEST(SWCanvas, FiltersAreHandedTheCanvasSettings) {
+  const skity::SoftwareCanvasOptions kSettings[] = {
+      CanvasSettings(true, 1),
+      CanvasSettings(false, 1),
+      CanvasSettings(true, 3),
+      CanvasSettings(false, 3),
+  };
+  for (const auto& settings : kSettings) {
+    SCOPED_TRACE(testing::Message() << "accel " << settings.enable_accelerator
+                                    << " threads " << settings.thread_count);
+    std::vector<FilterSettings> log;
+    auto filter = std::make_shared<RecordingFilter>(&log);
+
+    // A paint image filter.
+    skity::Bitmap bitmap(32, 32, skity::kPremul_AlphaType);
+    auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap, settings);
+    skity::Paint paint;
+    paint.SetColor(skity::Color_BLACK);
+    paint.SetImageFilter(filter);
+    canvas->DrawRect(skity::Rect::MakeXYWH(4.f, 4.f, 16.f, 16.f), paint);
+    ASSERT_EQ(log.size(), 1u);
+    EXPECT_EQ(log[0].accel_enabled, settings.enable_accelerator);
+    EXPECT_EQ(log[0].thread_count, settings.thread_count);
+
+    // The same filter on a layer.
+    log.clear();
+    skity::Paint layer_paint = paint;
+    canvas->SaveLayer(skity::Rect::MakeXYWH(2.f, 2.f, 20.f, 20.f), layer_paint);
+    canvas->Restore();
+    ASSERT_EQ(log.size(), 1u);
+    EXPECT_EQ(log[0].accel_enabled, settings.enable_accelerator);
+    EXPECT_EQ(log[0].thread_count, settings.thread_count);
+
+    // Behind a mask filter: the blurred layer is drawn into the same canvas
+    // with this filter on the paint.
+    log.clear();
+    skity::Paint masked = paint;
+    masked.SetMaskFilter(
+        skity::MaskFilter::MakeBlur(skity::BlurStyle::kSolid, 3.f));
+    canvas->DrawRect(skity::Rect::MakeXYWH(4.f, 4.f, 16.f, 16.f), masked);
+    ASSERT_EQ(log.size(), 1u);
+    EXPECT_EQ(log[0].accel_enabled, settings.enable_accelerator);
+    EXPECT_EQ(log[0].thread_count, settings.thread_count);
+  }
+}
+
+// A composed filter opens a canvas of its own for its inner filter, which
+// is handed the settings of the canvas the draw goes to through it.
+TEST(SWCanvas, ComposedFiltersAreHandedTheCanvasSettings) {
+  const skity::SoftwareCanvasOptions kSettings[] = {
+      CanvasSettings(true, 1),
+      CanvasSettings(false, 1),
+      CanvasSettings(true, 3),
+  };
+  for (const auto& settings : kSettings) {
+    SCOPED_TRACE(testing::Message() << "accel " << settings.enable_accelerator
+                                    << " threads " << settings.thread_count);
+    std::vector<FilterSettings> inner_log;
+    std::vector<FilterSettings> outer_log;
+    auto inner = std::make_shared<RecordingFilter>(&inner_log);
+    auto outer = std::make_shared<RecordingFilter>(&outer_log);
+
+    skity::Bitmap bitmap(32, 32, skity::kPremul_AlphaType);
+    auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap, settings);
+    skity::Paint paint;
+    paint.SetColor(skity::Color_BLACK);
+    paint.SetImageFilter(skity::ImageFilters::Compose(outer, inner));
+    canvas->DrawRect(skity::Rect::MakeXYWH(4.f, 4.f, 16.f, 16.f), paint);
+
+    for (const auto* log : {&inner_log, &outer_log}) {
+      ASSERT_EQ(log->size(), 1u);
+      EXPECT_EQ((*log)[0].accel_enabled, settings.enable_accelerator);
+      EXPECT_EQ((*log)[0].thread_count, settings.thread_count);
+    }
+  }
 }
 
 #ifdef SKITY_SW_ACCEL

@@ -10,7 +10,19 @@
 #include <skity/graphic/bitmap.hpp>
 #include <vector>
 
+#ifdef SKITY_SW_ACCEL
+#include "src/render/sw/accel/sw_accel.hpp"
+#endif
+
 namespace skity {
+
+#ifdef SKITY_SW_ACCEL
+// RGBA and BGRA are the 4-byte pixel types; the kernels work on bytes.
+static bool HasFourBytePixels(const Bitmap* bitmap) {
+  return bitmap->GetColorType() == ColorType::kRGBA ||
+         bitmap->GetColorType() == ColorType::kBGRA;
+}
+#endif
 
 SWStackBlur::SWStackBlur(Bitmap* src, Bitmap* dst, int32_t blur_radius)
     : SWStackBlur(src, dst, blur_radius, blur_radius) {}
@@ -22,19 +34,49 @@ SWStackBlur::SWStackBlur(Bitmap* src, Bitmap* dst, int32_t blur_radius_x,
       blur_radius_x_(std::min(blur_radius_x, 254)),
       blur_radius_y_(std::min(blur_radius_y, 254)) {}
 
-void SWStackBlur::Blur() {
-  // A pass with radius <= 1 is the identity, but the horizontal pass must
-  // still copy the source into dst so the vertical pass (and the caller)
-  // sees the unmodified rows.
-  if (blur_radius_x_ <= 1) {
-    auto bytes = std::min(src_->GetPixmap()->RowBytes() * src_->Height(),
-                          dst_->GetPixmap()->RowBytes() * dst_->Height());
-    std::memcpy(dst_->GetPixelAddr(), src_->GetPixelAddr(), bytes);
-  } else {
+void SWStackBlur::Blur(const SWFilterContext& ctx) {
+#ifdef SKITY_SW_ACCEL
+  // Both passes in SIMD on 4-byte pixels, into a destination that holds the
+  // source. Every byte channel runs the same arithmetic, so the bytes come
+  // out as the scalar passes give them.
+  if (ctx.accel_enabled && HasFourBytePixels(src_) && HasFourBytePixels(dst_) &&
+      dst_->Width() >= src_->Width() && dst_->Height() >= src_->Height() &&
+      sw_accel::Available()) {
+    const int32_t width = static_cast<int32_t>(src_->Width());
+    const int32_t height = static_cast<int32_t>(src_->Height());
+    uint8_t* dst_addr = dst_->GetPixelAddr();
+    if (blur_radius_x_ > 1) {
+      sw_accel::StackBlurHorizontal(src_->GetPixelAddr(), src_->RowBytes(),
+                                    dst_addr, dst_->RowBytes(), width, height,
+                                    blur_radius_x_, 0, height);
+    } else {
+      CopySourceToDst();
+    }
+    if (blur_radius_y_ > 1) {
+      sw_accel::StackBlurVertical(dst_addr, dst_->RowBytes(), width, height,
+                                  blur_radius_y_, 0, width);
+    }
+    return;
+  }
+#endif
+  if (blur_radius_x_ > 1) {
     BlurHorizontal(blur_radius_x_);
+  } else {
+    CopySourceToDst();
   }
   if (blur_radius_y_ > 1) {
     BlurVertical(blur_radius_y_);
+  }
+}
+
+void SWStackBlur::CopySourceToDst() {
+  const size_t bytes = std::min(src_->RowBytes(), dst_->RowBytes());
+  const uint32_t rows = std::min(src_->Height(), dst_->Height());
+  for (uint32_t y = 0; y < rows; y++) {
+    std::memcpy(
+        dst_->GetPixelAddr() + static_cast<size_t>(y) * dst_->RowBytes(),
+        src_->GetPixelAddr() + static_cast<size_t>(y) * src_->RowBytes(),
+        bytes);
   }
 }
 
@@ -60,8 +102,8 @@ void SWStackBlur::BlurHorizontal(int32_t radius) {
   int32_t yw = 0;
   int32_t yi = 0;
 
-  int32_t mul_sum = GetMulSum(radius);
-  int32_t shr_sum = GetShrSum(radius);
+  int32_t mul_sum = StackBlurMulSum(radius);
+  int32_t shr_sum = StackBlurShrSum(radius);
 
   for (int32_t y = 0; y < height; y++) {
     int32_t p_stack = stack_start;
@@ -195,8 +237,8 @@ void SWStackBlur::BlurVertical(int32_t radius) {
   int32_t stack_out = 0;
   int32_t yi = 0;
 
-  int32_t mul_sum = GetMulSum(radius);
-  int32_t shr_sum = GetShrSum(radius);
+  int32_t mul_sum = StackBlurMulSum(radius);
+  int32_t shr_sum = StackBlurShrSum(radius);
 
   for (int32_t x = 0; x < width; x++) {
     yi = x << 2;
@@ -317,7 +359,7 @@ void SWStackBlur::BlurVertical(int32_t radius) {
   }
 }
 
-int32_t SWStackBlur::GetMulSum(int32_t radius) {
+int32_t StackBlurMulSum(int32_t radius) {
   static std::array<int32_t, 255> stack_blur_mul = {
       512, 512, 456, 512, 328, 456, 335, 512, 405, 328, 271, 456, 388, 335, 292,
       512, 454, 405, 364, 328, 298, 271, 496, 456, 420, 388, 360, 335, 312, 292,
@@ -345,7 +387,7 @@ int32_t SWStackBlur::GetMulSum(int32_t radius) {
   }
 }
 
-int32_t SWStackBlur::GetShrSum(int32_t radius) {
+int32_t StackBlurShrSum(int32_t radius) {
   static std::array<int32_t, 255> stack_blur_shr = {
       9,  11, 12, 13, 13, 14, 14, 15, 15, 15, 15, 16, 16, 16, 16, 17, 17,
       17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 18, 18, 18, 19, 19, 19,
