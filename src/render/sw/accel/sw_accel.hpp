@@ -309,6 +309,32 @@ SW_ACCEL_ENTRY_API bool BlendMaskRect(BlendMode mode, uint32_t src_pm,
                                       size_t mask_stride, int32_t width,
                                       int32_t height);
 
+// One pass of StackBlur over a 4-byte-per-pixel image (RGBA or BGRA, premul
+// or not: every byte channel runs the same arithmetic), bit-exact with the
+// scalar SWStackBlur passes. The horizontal pass blurs rows [y_begin, y_end)
+// of the height rows, reading rows src_row_bytes apart from src and writing
+// them dst_row_bytes apart to dst; the vertical pass blurs columns
+// [x_begin, x_end) of the width rows of dst in place, row_bytes apart. The
+// radius is the window's, 2..254. Rows are independent in the horizontal
+// pass and columns in the vertical one, so the strips may run in parallel
+// on distinct ranges.
+//
+// Like FillSolidSpans, the caller must have the accelerator enabled on its
+// canvas. Returns false (without touching pixels) when the arguments are
+// invalid or the accelerator is unavailable (Validate fuse), in which case
+// the caller must use the scalar pass. An empty range returns true and
+// writes nothing.
+SW_ACCEL_ENTRY_API bool StackBlurHorizontal(const uint8_t* src,
+                                            size_t src_row_bytes, uint8_t* dst,
+                                            size_t dst_row_bytes, int32_t width,
+                                            int32_t height, int32_t radius,
+                                            int32_t y_begin, int32_t y_end);
+
+SW_ACCEL_ENTRY_API bool StackBlurVertical(uint8_t* dst, size_t row_bytes,
+                                          int32_t width, int32_t height,
+                                          int32_t radius, int32_t x_begin,
+                                          int32_t x_end);
+
 }  // namespace sw_accel
 }  // namespace skity
 

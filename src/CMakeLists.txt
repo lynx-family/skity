@@ -625,6 +625,7 @@ if(${SKITY_SW_RENDERER})
       ${CMAKE_CURRENT_LIST_DIR}/render/sw/sw_coverage_row_buffer.hpp
       ${CMAKE_CURRENT_LIST_DIR}/render/sw/sw_edge.cc
     ${CMAKE_CURRENT_LIST_DIR}/render/sw/sw_edge.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/render/sw/sw_filter_context.hpp
     ${CMAKE_CURRENT_LIST_DIR}/render/sw/sw_glyph_atlas.cc
     ${CMAKE_CURRENT_LIST_DIR}/render/sw/sw_glyph_atlas.hpp
     ${CMAKE_CURRENT_LIST_DIR}/render/sw/sw_raster.cc

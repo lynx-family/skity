@@ -5,6 +5,8 @@
 #ifndef SRC_EFFECT_MASK_FILTER_PRIV_HPP
 #define SRC_EFFECT_MASK_FILTER_PRIV_HPP
 
+#include "src/render/sw/sw_filter_context.hpp"
+
 namespace skity {
 
 class Bitmap;
@@ -16,7 +18,7 @@ class Rect;
 #if defined(SKITY_CPU)
 void MaskFilterOnFilter(Canvas* canvas, Bitmap& bitmap,
                         const Rect& filter_bounds, const Paint& paint,
-                        MaskFilter* mask_filter);
+                        MaskFilter* mask_filter, const SWFilterContext& ctx);
 #endif
 
 }  // namespace skity

@@ -226,14 +226,15 @@ bool ImageFilterBase::InheritColorSpace(Bitmap& bitmap, const Bitmap& source) {
 void ImageFilterBase::BlurBitmapToCanvas(Canvas* canvas, Bitmap& bitmap,
                                          const Rect& filter_bounds,
                                          const Paint& paint, float radius_x,
-                                         float radius_y) {
+                                         float radius_y,
+                                         const SWFilterContext& ctx) {
   Bitmap filtered_bitmap(bitmap.Width(), bitmap.Height(), kPremul_AlphaType);
   if (!InheritColorSpace(filtered_bitmap, bitmap)) {
     return;
   }
   SWStackBlur(&bitmap, &filtered_bitmap, std::round(radius_x),
               std::round(radius_y))
-      .Blur();
+      .Blur(ctx);
   canvas->DrawImage(Image::MakeImage(filtered_bitmap.GetPixmap()),
                     filter_bounds, &paint);
 }
@@ -252,7 +253,8 @@ void ImageFilterBase::FlattenToBuffer(WriteBuffer& buffer) const {
 }
 
 void MatrixImageFilter::OnFilter(Canvas* canvas, Bitmap& bitmap,
-                                 const Rect& bounds, const Paint& paint) const {
+                                 const Rect& bounds, const Paint& paint,
+                                 const SWFilterContext&) const {
   const auto previous_matrix = canvas->GetTotalMatrix();
   canvas->Concat(matrix_);
   canvas->DrawImage(Image::MakeImage(bitmap.GetPixmap()), bounds, &paint);
@@ -260,8 +262,8 @@ void MatrixImageFilter::OnFilter(Canvas* canvas, Bitmap& bitmap,
 }
 
 void ColorFilterImageFilter::OnFilter(Canvas* canvas, Bitmap& bitmap,
-                                      const Rect& bounds,
-                                      const Paint& paint) const {
+                                      const Rect& bounds, const Paint& paint,
+                                      const SWFilterContext&) const {
   Paint result = paint;
   result.SetColorFilter(
       ColorFilters::Compose(paint.GetColorFilter(), color_filter_));
@@ -269,8 +271,8 @@ void ColorFilterImageFilter::OnFilter(Canvas* canvas, Bitmap& bitmap,
 }
 
 void ComposeImageFilter::OnFilter(Canvas* canvas, Bitmap& bitmap,
-                                  const Rect& bounds,
-                                  const Paint& paint) const {
+                                  const Rect& bounds, const Paint& paint,
+                                  const SWFilterContext& ctx) const {
   auto image = Image::MakeImage(bitmap.GetPixmap());
   Paint result = paint;
   if (!inner_ || !outer_) {
@@ -287,7 +289,10 @@ void ComposeImageFilter::OnFilter(Canvas* canvas, Bitmap& bitmap,
   if (!InheritColorSpace(intermediate, bitmap)) {
     return;
   }
-  auto surface = Canvas::MakeSoftwareCanvas(&intermediate);
+  // The inner filter runs on this canvas: it hands the settings on.
+  auto surface = Canvas::MakeSoftwareCanvas(
+      &intermediate,
+      SoftwareCanvasOptions{ctx.accel_enabled, ctx.thread_count});
   surface->Translate(-intermediate_bounds.Left(), -intermediate_bounds.Top());
   Paint input;
   input.SetImageFilter(inner_);
@@ -299,11 +304,11 @@ void ComposeImageFilter::OnFilter(Canvas* canvas, Bitmap& bitmap,
 }
 
 void BlurImageFilter::OnFilter(Canvas* canvas, Bitmap& bitmap,
-                               const Rect& filter_bounds,
-                               const Paint& paint) const {
+                               const Rect& filter_bounds, const Paint& paint,
+                               const SWFilterContext& ctx) const {
   BlurBitmapToCanvas(canvas, bitmap, filter_bounds, paint,
                      ConvertSigmaToStackBlurRadius(sigma_x_),
-                     ConvertSigmaToStackBlurRadius(sigma_y_));
+                     ConvertSigmaToStackBlurRadius(sigma_y_), ctx);
 }
 
 std::string_view BlurImageFilter::ProcName() const {
@@ -322,12 +327,13 @@ void BlurImageFilter::FlattenToBuffer(WriteBuffer& buffer) const {
 
 void DropShadowImageFilter::OnFilter(Canvas* canvas, Bitmap& bitmap,
                                      const Rect& filter_bounds,
-                                     const Paint& paint) const {
+                                     const Paint& paint,
+                                     const SWFilterContext& ctx) const {
   Bitmap filtered_bitmap(bitmap.Width(), bitmap.Height());
   SWStackBlur(&bitmap, &filtered_bitmap,
               std::round(ConvertSigmaToStackBlurRadius(sigma_x_)),
               std::round(ConvertSigmaToStackBlurRadius(sigma_y_)))
-      .Blur();
+      .Blur(ctx);
 
   const auto& target = bitmap.GetPixmap()->GetColorSpace();
   filtered_bitmap.GetPixmap()->SetColorInfo(kUnpremul_AlphaType,
@@ -443,7 +449,8 @@ static void morph(const PMColor* src, PMColor* dst, int radius, int width,
 
 void MorphologyImageFilter::OnFilter(Canvas* canvas, Bitmap& bitmap,
                                      const Rect& filter_bounds,
-                                     const Paint& paint) const {
+                                     const Paint& paint,
+                                     const SWFilterContext&) const {
   Bitmap filtered_bitmap(filter_bounds.Width(), filter_bounds.Height());
 
   Proc procX, procY;

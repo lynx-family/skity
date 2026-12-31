@@ -10,6 +10,7 @@
 #include "src/render/sw/sw_raster.hpp"
 #include "src/render/sw/sw_raster_clip.hpp"
 #include "src/render/sw/sw_span_brush.hpp"
+#include "src/render/sw/sw_stack_blur.hpp"
 
 #ifdef SKITY_SW_ACCEL
 #include "src/graphic/blend_mode_priv.hpp"
@@ -20,6 +21,9 @@
 // paths of the same binary, on a single thread. The accelerated arm uses the
 // defaults.
 constexpr skity::SoftwareCanvasOptions kLegacyCanvas{false, 1};
+
+// The same for a blur running outside any canvas: the scalar passes.
+constexpr skity::SWFilterContext kLegacyFilter{false, 1};
 #endif
 
 static void RunExamplePremulScene(
@@ -394,7 +398,9 @@ static void BM_SWDrawBigImageLinear(benchmark::State& state) {
 }
 BENCHMARK(BM_SWDrawBigImageLinear)->Unit(benchmark::kMicrosecond);
 
-static void BM_SWDrawBigImageWithBlur(benchmark::State& state) {
+static void DrawBigImageWithBlur(
+    benchmark::State& state,
+    const skity::SoftwareCanvasOptions& canvas_options = {}) {
   skity::Bitmap bitmap1(1000, 800, skity::AlphaType::kPremul_AlphaType);
   auto canvas1 = skity::Canvas::MakeSoftwareCanvas(&bitmap1);
 
@@ -404,7 +410,7 @@ static void BM_SWDrawBigImageWithBlur(benchmark::State& state) {
   skity::example::basic::draw_canvas(canvas1.get());
 
   skity::Bitmap bitmap2(1000, 800, skity::AlphaType::kPremul_AlphaType);
-  auto canvas2 = skity::Canvas::MakeSoftwareCanvas(&bitmap2);
+  auto canvas2 = skity::Canvas::MakeSoftwareCanvas(&bitmap2, canvas_options);
   std::shared_ptr<skity::Image> image =
       skity::Image::MakeImage(bitmap1.GetPixmap());
   auto mask_filter = skity::MaskFilter::MakeBlur(skity::BlurStyle::kNormal, 20);
@@ -414,7 +420,46 @@ static void BM_SWDrawBigImageWithBlur(benchmark::State& state) {
         image, skity::Rect::MakeWH(image->Width(), image->Height()), &paint);
   }
 }
+static void BM_SWDrawBigImageWithBlur(benchmark::State& state) {
+  DrawBigImageWithBlur(state);
+}
 BENCHMARK(BM_SWDrawBigImageWithBlur)->Unit(benchmark::kMicrosecond);
+
+#ifdef SKITY_SW_ACCEL
+// The blur of a masked image draw is a filter: the scalar arm reaches it
+// through the canvas settings the filter is handed.
+static void BM_SWDrawBigImageWithBlurLegacy(benchmark::State& state) {
+  DrawBigImageWithBlur(state, kLegacyCanvas);
+}
+BENCHMARK(BM_SWDrawBigImageWithBlurLegacy)->Unit(benchmark::kMicrosecond);
+
+// The two blur passes on their own: 512x512, radius 20, through the
+// accelerator and through the scalar passes of the same binary.
+static void RunStackBlur(benchmark::State& state,
+                         const skity::SWFilterContext& ctx) {
+  skity::Bitmap src(512, 512, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&src);
+  skity::Paint bg;
+  bg.SetColor(skity::Color_WHITE);
+  canvas->DrawPaint(bg);
+  skity::example::basic::draw_canvas(canvas.get());
+
+  skity::Bitmap dst(512, 512, skity::AlphaType::kPremul_AlphaType);
+  for (auto _ : state) {
+    skity::SWStackBlur(&src, &dst, 20).Blur(ctx);
+  }
+}
+
+static void BM_SWStackBlur(benchmark::State& state) {
+  RunStackBlur(state, skity::SWFilterContext{true, 1});
+}
+BENCHMARK(BM_SWStackBlur)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWStackBlurLegacy(benchmark::State& state) {
+  RunStackBlur(state, kLegacyFilter);
+}
+BENCHMARK(BM_SWStackBlurLegacy)->Unit(benchmark::kMicrosecond);
+#endif
 
 // Down-scaled linear sampling: the fetch costs per pixel, not per source
 // image, so a half-size destination isolates the scaled-sampling path from

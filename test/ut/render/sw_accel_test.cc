@@ -14,6 +14,8 @@
 #include <cmath>
 #include <limits>
 #include <skity/effect/color_filter.hpp>
+#include <skity/effect/image_filter.hpp>
+#include <skity/effect/mask_filter.hpp>
 #include <skity/effect/shader.hpp>
 #include <skity/graphic/bitmap.hpp>
 #include <skity/graphic/paint.hpp>
@@ -29,6 +31,7 @@
 #include "src/render/sw/accel/sw_accel_blend.hpp"
 #include "src/render/sw/sw_glyph_atlas.hpp"
 #include "src/render/sw/sw_render_target.hpp"
+#include "src/render/sw/sw_stack_blur.hpp"
 #include "src/text/scaler_context_desc.hpp"
 
 namespace {
@@ -2625,6 +2628,253 @@ TEST(SWAccel, TextCanvasAccelMatchesLegacyInEveryMode) {
   // A staged mode takes the kernels; the HSL ones stay on the scalar chain.
   EXPECT_TRUE(skity::sw_accel::SupportsMaskMode(skity::BlendMode::kPlus));
   EXPECT_FALSE(skity::sw_accel::SupportsMaskMode(skity::BlendMode::kColor));
+}
+
+// ---------------------------------------------------------------------------
+// StackBlur kernels
+// ---------------------------------------------------------------------------
+
+// One blurred byte in the direct form of a StackBlur pass along the row
+// (horizontal) or the column: the triangular weight sum over the window
+// clamped to the plane, whose rows are row_bytes apart.
+uint8_t StackBlurByteRef(const uint8_t* plane, size_t row_bytes, int32_t width,
+                         int32_t height, int32_t radius, int32_t x, int32_t y,
+                         int32_t c, bool horizontal) {
+  const int32_t length = horizontal ? width : height;
+  uint64_t acc = 0;
+  for (int32_t k = -radius; k <= radius; k++) {
+    const int64_t at = static_cast<int64_t>(horizontal ? x : y) + k;
+    const int64_t clamped =
+        std::min<int64_t>(std::max<int64_t>(at, 0), length - 1);
+    const size_t px = static_cast<size_t>(horizontal ? clamped : x);
+    const size_t py = static_cast<size_t>(horizontal ? y : clamped);
+    acc += static_cast<uint64_t>(radius + 1 - std::abs(k)) *
+           plane[py * row_bytes + px * 4 + static_cast<size_t>(c)];
+  }
+  return static_cast<uint8_t>(
+      (acc * static_cast<uint64_t>(skity::StackBlurMulSum(radius))) >>
+      skity::StackBlurShrSum(radius));
+}
+
+// True when dst holds the pass of src over the strip [begin, end) of its
+// rows (horizontal) or its columns, and keeps `untouched` everywhere else.
+// A mismatch is reported through `at`.
+bool StackBlurStripMatches(const uint8_t* src, const uint8_t* dst,
+                           int32_t width, int32_t height, int32_t radius,
+                           bool horizontal, int32_t begin, int32_t end,
+                           uint8_t untouched, size_t* at) {
+  const size_t row_bytes = static_cast<size_t>(width) * 4;
+  for (int32_t y = 0; y < height; y++) {
+    for (int32_t x = 0; x < width; x++) {
+      const bool inside =
+          horizontal ? y >= begin && y < end : x >= begin && x < end;
+      for (int32_t c = 0; c < 4; c++) {
+        const uint8_t expect =
+            inside ? StackBlurByteRef(src, row_bytes, width, height, radius, x,
+                                      y, c, horizontal)
+                   : untouched;
+        const size_t i = static_cast<size_t>(y) * row_bytes +
+                         static_cast<size_t>(x) * 4 + static_cast<size_t>(c);
+        if (dst[i] != expect) {
+          *at = i;
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+// Both kernels against the direct form of the pass, on planes from one
+// pixel to more than a vector group per axis and with radii from the
+// smallest to the clamp, over the whole plane and over a strip of it.
+TEST(SWAccel, StackBlurKernelsMatchTheDirectSum) {
+  ASSERT_TRUE(skity::sw_accel::Available());
+  const struct {
+    int32_t w;
+    int32_t h;
+  } kSizes[] = {{1, 1},   {1, 17},  {19, 1},  {7, 5}, {37, 23},
+                {96, 80}, {140, 3}, {3, 140}, {38, 9}};
+  const int32_t kRadii[] = {2, 3, 7, 19, 100, 254};
+  constexpr uint8_t kUntouched = 0xa5;
+
+  for (const auto& size : kSizes) {
+    const size_t row_bytes = static_cast<size_t>(size.w) * 4;
+    std::vector<uint8_t> src(row_bytes * size.h);
+    for (size_t i = 0; i < src.size(); i++) {
+      src[i] = static_cast<uint8_t>((i * 73 + 19) & 0xff);
+    }
+    std::vector<uint8_t> dst(src.size());
+    size_t at = 0;
+
+    for (int32_t radius : kRadii) {
+      SCOPED_TRACE(testing::Message()
+                   << size.w << "x" << size.h << " radius " << radius);
+      // Rows [1, h - 1): the first and the last row stay untouched (every
+      // row does on a plane too flat for a strip).
+      std::fill(dst.begin(), dst.end(), kUntouched);
+      ASSERT_TRUE(skity::sw_accel::StackBlurHorizontal(
+          src.data(), row_bytes, dst.data(), row_bytes, size.w, size.h, radius,
+          1, size.h - 1));
+      EXPECT_TRUE(StackBlurStripMatches(src.data(), dst.data(), size.w, size.h,
+                                        radius, true, 1, size.h - 1, kUntouched,
+                                        &at))
+          << "horizontal strip at byte " << at;
+
+      // All the rows.
+      std::fill(dst.begin(), dst.end(), kUntouched);
+      ASSERT_TRUE(skity::sw_accel::StackBlurHorizontal(
+          src.data(), row_bytes, dst.data(), row_bytes, size.w, size.h, radius,
+          0, size.h));
+      EXPECT_TRUE(StackBlurStripMatches(src.data(), dst.data(), size.w, size.h,
+                                        radius, true, 0, size.h, kUntouched,
+                                        &at))
+          << "horizontal pass at byte " << at;
+
+      // Columns [2, w - 1) in place: the vertical pass reads the plane it
+      // writes, so the strip is the pass of the plane the entry started
+      // from, and the columns outside it keep their bytes.
+      std::copy(src.begin(), src.end(), dst.begin());
+      ASSERT_TRUE(skity::sw_accel::StackBlurVertical(
+          dst.data(), row_bytes, size.w, size.h, radius, 2, size.w - 1));
+      std::vector<uint8_t> expected(src);
+      for (int32_t y = 0; y < size.h; y++) {
+        for (int32_t x = 2; x < size.w - 1; x++) {
+          for (int32_t c = 0; c < 4; c++) {
+            expected[static_cast<size_t>(y) * row_bytes + x * 4 + c] =
+                StackBlurByteRef(src.data(), row_bytes, size.w, size.h, radius,
+                                 x, y, c, false);
+          }
+        }
+      }
+      EXPECT_TRUE(dst == expected) << "vertical strip";
+
+      // All the columns.
+      std::copy(src.begin(), src.end(), dst.begin());
+
+      std::copy(src.begin(), src.end(), dst.begin());
+      ASSERT_TRUE(skity::sw_accel::StackBlurVertical(
+          dst.data(), row_bytes, size.w, size.h, radius, 0, size.w));
+      EXPECT_TRUE(StackBlurStripMatches(src.data(), dst.data(), size.w, size.h,
+                                        radius, false, 0, size.w, kUntouched,
+                                        &at))
+          << "vertical pass at byte " << at;
+    }
+  }
+}
+
+// What the entries refuse: nothing is written, and false comes back. An
+// empty strip is nothing to do, and true comes back.
+TEST(SWAccel, StackBlurEntriesRefuseWhatTheyCannotRun) {
+  ASSERT_TRUE(skity::sw_accel::Available());
+  constexpr int32_t kW = 16;
+  constexpr int32_t kH = 1;
+  constexpr size_t kRowBytes = kW * 4;
+  uint8_t src[kRowBytes] = {};
+  uint8_t dst[kRowBytes];
+  const uint8_t kFill = 0x5a;
+  std::fill(dst, dst + kRowBytes, kFill);
+
+  EXPECT_FALSE(skity::sw_accel::StackBlurHorizontal(
+      nullptr, kRowBytes, dst, kRowBytes, kW, kH, 4, 0, kH));
+  EXPECT_FALSE(skity::sw_accel::StackBlurHorizontal(
+      src, kRowBytes, nullptr, kRowBytes, kW, kH, 4, 0, kH));
+  EXPECT_FALSE(skity::sw_accel::StackBlurHorizontal(
+      src, kRowBytes, dst, kRowBytes, 0, kH, 4, 0, kH));
+  EXPECT_FALSE(skity::sw_accel::StackBlurHorizontal(
+      src, kRowBytes, dst, kRowBytes, kW, 0, 4, 0, kH));
+  EXPECT_FALSE(skity::sw_accel::StackBlurHorizontal(
+      src, kRowBytes, dst, kRowBytes, kW, kH, 1, 0, kH));
+  EXPECT_FALSE(skity::sw_accel::StackBlurHorizontal(
+      src, kRowBytes, dst, kRowBytes, kW, kH, 255, 0, kH));
+  EXPECT_FALSE(skity::sw_accel::StackBlurHorizontal(
+      src, kRowBytes - 4, dst, kRowBytes, kW, kH, 4, 0, kH));
+  EXPECT_FALSE(skity::sw_accel::StackBlurHorizontal(
+      src, kRowBytes, dst, kRowBytes - 4, kW, kH, 4, 0, kH));
+
+  EXPECT_FALSE(
+      skity::sw_accel::StackBlurVertical(nullptr, kRowBytes, kW, kH, 4, 0, kW));
+  EXPECT_FALSE(
+      skity::sw_accel::StackBlurVertical(dst, kRowBytes, 0, kH, 4, 0, kW));
+  EXPECT_FALSE(
+      skity::sw_accel::StackBlurVertical(dst, kRowBytes, kW, 0, 4, 0, kW));
+  EXPECT_FALSE(
+      skity::sw_accel::StackBlurVertical(dst, kRowBytes, kW, kH, 1, 0, kW));
+  EXPECT_FALSE(
+      skity::sw_accel::StackBlurVertical(dst, kRowBytes, kW, kH, 255, 0, kW));
+  EXPECT_FALSE(
+      skity::sw_accel::StackBlurVertical(dst, kRowBytes - 4, kW, kH, 4, 0, kW));
+
+  for (size_t i = 0; i < kRowBytes; i++) {
+    ASSERT_EQ(dst[i], kFill) << "byte " << i;
+  }
+
+  EXPECT_TRUE(skity::sw_accel::StackBlurHorizontal(src, kRowBytes, dst,
+                                                   kRowBytes, kW, kH, 4, 0, 0));
+  EXPECT_TRUE(skity::sw_accel::StackBlurHorizontal(
+      src, kRowBytes, dst, kRowBytes, kW, kH, 4, -3, 0));
+  EXPECT_TRUE(
+      skity::sw_accel::StackBlurVertical(dst, kRowBytes, kW, kH, 4, 5, 5));
+  EXPECT_TRUE(skity::sw_accel::StackBlurVertical(dst, kRowBytes, kW, kH, 4, kW,
+                                                 kW + 2));
+  for (size_t i = 0; i < kRowBytes; i++) {
+    ASSERT_EQ(dst[i], kFill) << "byte " << i << " after an empty strip";
+  }
+}
+
+void DrawBlurScene(skity::Canvas* canvas) {
+  skity::Paint paint;
+  paint.SetAntiAlias(true);
+  paint.SetColor(skity::ColorSetARGB(255, 30, 90, 200));
+
+  // A blurred circle through each mask filter style.
+  const skity::BlurStyle styles[] = {
+      skity::BlurStyle::kNormal, skity::BlurStyle::kSolid,
+      skity::BlurStyle::kOuter, skity::BlurStyle::kInner};
+  for (size_t i = 0; i < 4; i++) {
+    paint.SetMaskFilter(skity::MaskFilter::MakeBlur(styles[i], 4.f + i));
+    canvas->DrawCircle(24.f + 48.f * i, 28.f, 14.f, paint);
+  }
+
+  // Image filters: a blur with a sigma per axis, a drop shadow, and two
+  // blurs composed.
+  paint.SetMaskFilter(nullptr);
+  paint.SetImageFilter(skity::ImageFilters::Blur(4.f, 1.5f));
+  canvas->DrawRect(skity::Rect::MakeXYWH(8.f, 48.f, 40.f, 24.f), paint);
+  paint.SetImageFilter(skity::ImageFilters::DropShadow(
+      4.f, 6.f, 3.f, 3.f, skity::ColorSetARGB(160, 200, 40, 20), nullptr));
+  canvas->DrawRect(skity::Rect::MakeXYWH(72.f, 48.f, 40.f, 24.f), paint);
+  paint.SetImageFilter(
+      skity::ImageFilters::Compose(skity::ImageFilters::Blur(2.f, 2.f),
+                                   skity::ImageFilters::Blur(3.f, 0.f)));
+  canvas->DrawRect(skity::Rect::MakeXYWH(8.f, 84.f, 100.f, 20.f), paint);
+}
+
+// Canvas-level A/B: the same blurred scene with the accelerator on and off
+// must be pixel-identical. The off arm now reaches the blur: the filter
+// gets the canvas' settings.
+TEST(SWAccel, BlurCanvasAccelMatchesLegacy) {
+  constexpr int32_t kW = 160;
+  constexpr int32_t kH = 112;
+
+  skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto legacy_canvas =
+      skity::Canvas::MakeSoftwareCanvas(&legacy, kScalarCanvas);
+  legacy_canvas->DrawColor(skity::ColorSetARGB(255, 240, 240, 240));
+  DrawBlurScene(legacy_canvas.get());
+
+  skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
+  accel_canvas->DrawColor(skity::ColorSetARGB(255, 240, 240, 240));
+  DrawBlurScene(accel_canvas.get());
+
+  const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
+  const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
+  for (size_t i = 0; i < static_cast<size_t>(kW) * kH; i++) {
+    ASSERT_EQ(lp[i], ap[i])
+        << "pixel " << i << " (x " << (i % kW) << ", y " << (i / kW) << ")"
+        << std::hex << ": legacy " << lp[i] << " accel " << ap[i];
+  }
 }
 
 #endif  // SKITY_SW_ACCEL
