@@ -243,6 +243,10 @@ class SWCanvas : public Canvas {
   // Draws an integer-aligned rectangle of a solid fill straight from its
   // rows when nothing needs the path. False leaves the draw to the caller.
   bool TryAccelerateSolidRect(const Rect& rect, const Paint& paint);
+
+  // The same for a rectangle already in device pixels: the caller mapped it.
+  // True when the rectangle is drawn, or the clip leaves nothing to draw.
+  bool FillSolidDeviceRect(Rect region, const Paint& paint);
 #endif
 
   Bitmap* bitmap_;

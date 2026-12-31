@@ -150,45 +150,22 @@ static bool TryAccelerateSolidFill(std::vector<Span> const& spans,
 #endif
 
 #ifdef SKITY_SW_ACCEL
-// An integer-aligned rectangle in a solid fill needs no path: its scan is
-// one full-coverage span per row, which the solid kernels take as they are.
-// A bounds clip narrows the rows; everything else - strokes, shaders,
-// filters, fractional or tilted edges, clips with coverage - takes the path.
-bool SWCanvas::TryAccelerateSolidRect(const Rect& rect, const Paint& paint) {
-  // The geometry first: it settles most draws either way. A rectangle stays
-  // one with straight edges under a scale and translate.
-  const Matrix ctm = GetTotalMatrix();
-  if (!ctm.OnlyScaleAndTranslate()) {
-    return false;
-  }
-  // The rectangle under the transform the path pipeline rasterizes with:
-  // the total matrix moved by the layer offset (its w row is the identity's,
-  // so CurrentTransform() folds nothing in), mapped as Matrix::MapRect maps
-  // a scale and translate, so the edges come out at the same values.
-  const Vec2 scale{ctm[0][0], ctm[1][1]};
-  const Vec2 translate{ctm[3][0] - global_offset_.x,
-                       ctm[3][1] - global_offset_.y};
-  Vec2 p0 = scale * Vec2{rect.Left(), rect.Top()};
-  Vec2 p1 = scale * Vec2{rect.Right(), rect.Bottom()};
-  p0 += translate;
-  p1 += translate;
-  const Vec2 lo = Vec2::Min(p0, p1);
-  const Vec2 hi = Vec2::Max(p0, p1);
-  Rect region = Rect::MakeLTRB(lo.x, lo.y, hi.x, hi.y);
-  // Antialiasing changes nothing at whole pixels: the spans are the same
-  // with it on or off. Anything else takes the path before anything else
-  // is looked at.
-  const auto at_whole_pixels = [](const Rect& r) {
-    return std::floor(r.Left()) == r.Left() && std::floor(r.Top()) == r.Top() &&
-           std::floor(r.Right()) == r.Right() &&
-           std::floor(r.Bottom()) == r.Bottom();
-  };
-  if (!rect.IsFinite() || !at_whole_pixels(region)) {
-    return false;
-  }
+// Antialiasing changes nothing at whole pixels: the spans are the same with
+// it on or off.
+static bool AtWholePixels(const Rect& r) {
+  return std::floor(r.Left()) == r.Left() && std::floor(r.Top()) == r.Top() &&
+         std::floor(r.Right()) == r.Right() &&
+         std::floor(r.Bottom()) == r.Bottom();
+}
+
+// A rectangle already in device pixels, with whole-pixel edges, in a solid
+// fill: its scan is one full-coverage span per row, which the solid kernels
+// take as they are. A bounds clip narrows the rows; shaders, filters and
+// clips with coverage leave the draw to the caller. True once the rectangle
+// is drawn, and when the clip leaves nothing to draw.
+bool SWCanvas::FillSolidDeviceRect(Rect region, const Paint& paint) {
   if (!AccelEnabled() || paint.GetShader() || paint.GetMaskFilter() ||
       paint.GetImageFilter() || paint.GetPathEffect() ||
-      paint.GetStyle() != Paint::kFill_Style ||
       bitmap_->GetAlphaType() != AlphaType::kPremul_AlphaType ||
       bitmap_->GetColorType() != ColorType::kRGBA) {
     return false;
@@ -200,7 +177,7 @@ bool SWCanvas::TryAccelerateSolidRect(const Rect& rect, const Paint& paint) {
     // Outside the clip: the path would draw nothing either.
     return true;
   }
-  if (!at_whole_pixels(region)) {
+  if (!AtWholePixels(region)) {
     return false;
   }
   if (!sw_accel::SupportsSolidMode(paint.GetBlendMode())) {
@@ -239,6 +216,41 @@ bool SWCanvas::TryAccelerateSolidRect(const Rect& rect, const Paint& paint) {
     }
   }
   return true;
+}
+
+// An integer-aligned rectangle in a solid fill needs no path: its scan is
+// one full-coverage span per row, which the solid kernels take as they are.
+// A bounds clip narrows the rows; everything else - strokes, shaders,
+// filters, fractional or tilted edges, clips with coverage - takes the path.
+bool SWCanvas::TryAccelerateSolidRect(const Rect& rect, const Paint& paint) {
+  // The geometry first: it settles most draws either way. A rectangle stays
+  // one with straight edges under a scale and translate.
+  const Matrix ctm = GetTotalMatrix();
+  if (!ctm.OnlyScaleAndTranslate()) {
+    return false;
+  }
+  // The rectangle under the transform the path pipeline rasterizes with:
+  // the total matrix moved by the layer offset (its w row is the identity's,
+  // so CurrentTransform() folds nothing in), mapped as Matrix::MapRect maps
+  // a scale and translate, so the edges come out at the same values.
+  const Vec2 scale{ctm[0][0], ctm[1][1]};
+  const Vec2 translate{ctm[3][0] - global_offset_.x,
+                       ctm[3][1] - global_offset_.y};
+  Vec2 p0 = scale * Vec2{rect.Left(), rect.Top()};
+  Vec2 p1 = scale * Vec2{rect.Right(), rect.Bottom()};
+  p0 += translate;
+  p1 += translate;
+  const Vec2 lo = Vec2::Min(p0, p1);
+  const Vec2 hi = Vec2::Max(p0, p1);
+  Rect region = Rect::MakeLTRB(lo.x, lo.y, hi.x, hi.y);
+  // Antialiasing changes nothing at whole pixels. A stroke is not a fill of
+  // the rectangle. Anything else takes the path before anything else is
+  // looked at.
+  if (!rect.IsFinite() || !AtWholePixels(region) ||
+      paint.GetStyle() != Paint::kFill_Style) {
+    return false;
+  }
+  return FillSolidDeviceRect(region, paint);
 }
 #endif
 
@@ -486,6 +498,14 @@ void SWCanvas::OnDrawPaint(const Paint& paint) {
     PeekLayerStack()->canvas->DrawPaint(paint);
     return;
   }
+
+#ifdef SKITY_SW_ACCEL
+  // The surface itself is an integer rectangle: a solid fill of it needs no
+  // path, whatever the transform.
+  if (FillSolidDeviceRect(Rect::MakeWH(Width(), Height()), paint)) {
+    return;
+  }
+#endif
 
   skity::Rect bounds = skity::Rect::MakeWH(Width(), Height());
 

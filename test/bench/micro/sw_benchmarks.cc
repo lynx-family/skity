@@ -639,6 +639,48 @@ static void BM_SWDrawLargeAARects(benchmark::State& state) {
 }
 BENCHMARK(BM_SWDrawLargeAARects)->Unit(benchmark::kMicrosecond);
 
+// A solid fill of the whole surface, on its own: every frame starts with one,
+// so its fixed cost is not amortized over other draws. `small` is a surface
+// where the walk of the surface rectangle costs more than its pixels,
+// `translucent` blends instead of overwriting, and `clipped` narrows the fill
+// with an integer clip.
+static void DrawSolidPaint(benchmark::State& state, int width, int height,
+                           uint8_t alpha, bool clipped) {
+  skity::Bitmap bitmap(width, height, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  skity::Paint paint;
+  paint.SetColor(skity::ColorSetARGB(alpha, 230, 20, 60));
+  if (clipped) {
+    const float inset = 20.f;
+    canvas->ClipRect(skity::Rect::MakeXYWH(inset, inset, width - 2 * inset,
+                                           height - 2 * inset));
+  }
+  for (auto _ : state) {
+    canvas->DrawPaint(paint);
+    benchmark::ClobberMemory();
+  }
+}
+
+static void BM_SWDrawPaintSolid(benchmark::State& state) {
+  DrawSolidPaint(state, 1000, 800, 255, false);
+}
+BENCHMARK(BM_SWDrawPaintSolid)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawPaintSolidSmall(benchmark::State& state) {
+  DrawSolidPaint(state, 300, 200, 255, false);
+}
+BENCHMARK(BM_SWDrawPaintSolidSmall)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawPaintSolidSmallTranslucent(benchmark::State& state) {
+  DrawSolidPaint(state, 300, 200, 140, false);
+}
+BENCHMARK(BM_SWDrawPaintSolidSmallTranslucent)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawPaintSolidSmallClipped(benchmark::State& state) {
+  DrawSolidPaint(state, 300, 200, 255, true);
+}
+BENCHMARK(BM_SWDrawPaintSolidSmallClipped)->Unit(benchmark::kMicrosecond);
+
 #ifdef SKITY_SW_ACCEL
 static void BM_SWDrawManySmallAARects_Legacy(benchmark::State& state) {
   DrawAARects(state, 100, 100, 6.5f, 5.2f, kLegacyCanvas);
