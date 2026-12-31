@@ -35,6 +35,10 @@ struct GLDriverWorkarounds {
   bool retain_last_index_buffer = false;
   // Maximum framebuffer-fetch draws per batch within a pass. Zero disables it.
   uint32_t max_fetch_draws_per_flush = 0;
+  // Legacy Intel D3D11 drivers (ANGLE) read an all-zero uniform block when the
+  // same buffer object is bound to GL_UNIFORM_BUFFER and used as a vertex
+  // attribute source. Keep uniform data in its own buffer on those drivers.
+  bool separate_uniform_buffer = false;
 };
 
 GLDriverWorkarounds ResolveGLDriverWorkarounds(const GLDriverInfo& driver_info);

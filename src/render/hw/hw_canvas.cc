@@ -1098,8 +1098,10 @@ void HWCanvas::OnFlush() {
 
       cmd->HoldResource(gpu_buffer_->GetGPUBufferOwner());
       cmd->HoldResource(gpu_buffer_->GetGPUIndexBufferOwner());
+      cmd->HoldResource(gpu_buffer_->GetGPUUniformBufferOwner());
       cmd->HoldResource(static_buffer_->GetGPUBufferOwner());
       cmd->HoldResource(static_buffer_->GetGPUIndexBufferOwner());
+      cmd->HoldResource(static_buffer_->GetGPUUniformBufferOwner());
 
       root_layer_->Draw(nullptr, cmd.get());
 

@@ -38,6 +38,11 @@ class HWStageBuffer final {
 
   HWBufferAllocation Allocate(uint32_t size, bool align_offset = false);
 
+  // Allocates a uniform block aligned to the device's UBO alignment. The block
+  // goes to the shared stage buffer unless the device caps ask for a separate
+  // uniform buffer.
+  HWBufferAllocation AllocateUniform(uint32_t size);
+
   GPUBufferView PushIndex(void* data, uint32_t size);
 
   void BeginWritingInstance(uint32_t estimate_size, uint32_t align);
@@ -81,6 +86,16 @@ class HWStageBuffer final {
     return gpu_index_buffer_;
   }
 
+  // Buffer that uniform blocks allocated by AllocateUniform() live in.
+  GPUBuffer* GetGPUUniformBuffer() const {
+    return separate_uniform_buffer_ ? gpu_uniform_buffer_.get()
+                                    : gpu_buffer_.get();
+  }
+
+  const std::shared_ptr<GPUBuffer>& GetGPUUniformBufferOwner() const {
+    return separate_uniform_buffer_ ? gpu_uniform_buffer_ : gpu_buffer_;
+  }
+
  private:
   static void ResizeIfNeed(std::vector<uint8_t>& buffer, uint32_t curr_pos,
                            uint32_t size);
@@ -99,10 +114,16 @@ class HWStageBuffer final {
   uint32_t stage_pos_ = 0;
   std::vector<uint8_t> stage_index_buffer_;
   uint32_t stage_index_pos_ = 0;
+  std::vector<uint8_t> stage_uniform_buffer_;
+  uint32_t stage_uniform_pos_ = 0;
   std::shared_ptr<GPUBuffer> gpu_buffer_;
   std::shared_ptr<GPUBuffer> gpu_index_buffer_;
+  // Only allocated when separate_uniform_buffer_ is set; otherwise uniform
+  // blocks are staged in gpu_buffer_ like the vertex and instance data.
+  std::shared_ptr<GPUBuffer> gpu_uniform_buffer_;
   uint32_t ubo_alignment_;
   bool use_map_upload_ = false;
+  bool separate_uniform_buffer_ = false;
   std::optional<uint32_t> writing_offset_ = std::nullopt;
 };
 

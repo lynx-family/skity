@@ -48,6 +48,10 @@ class HWStaticBuffer final {
     return stage_buffer_->GetGPUIndexBufferOwner();
   }
 
+  const std::shared_ptr<GPUBuffer>& GetGPUUniformBufferOwner() const {
+    return stage_buffer_->GetGPUUniformBufferOwner();
+  }
+
  private:
   void Initialize();
 

@@ -31,7 +31,7 @@ void UploadBindGroup(uint32_t group, const wgx::BindGroupEntry* entry,
   }
 
   auto allocation =
-      ctx->stageBuffer->Allocate(entry->type_definition->size, true);
+      ctx->stageBuffer->AllocateUniform(entry->type_definition->size);
   entry->type_definition->WriteToBuffer(allocation.addr, 0);
   cmd->uniform_bindings.emplace_back(UniformBinding{
       ToShaderStage(entry->stage),
@@ -40,7 +40,7 @@ void UploadBindGroup(uint32_t group, const wgx::BindGroupEntry* entry,
       entry->binding,
       entry->name,
       GPUBufferView{
-          ctx->stageBuffer->GetGPUBuffer(),
+          ctx->stageBuffer->GetGPUUniformBuffer(),
           allocation.offset,
           allocation.size,
       },

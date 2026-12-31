@@ -42,6 +42,17 @@ HWStageBuffer::HWStageBuffer(GPUDevice* device)
   gpu_buffer_ = device->CreateBuffer(buffer_desc);
   gpu_index_buffer_ = device->CreateBuffer(index_buffer_desc);
 
+  separate_uniform_buffer_ = device->GetCaps().separate_uniform_buffer;
+  if (separate_uniform_buffer_) {
+    GPUBufferDescriptor uniform_buffer_desc = {};
+    uniform_buffer_desc.usage = GPUBufferUsage::kUniformBuffer;
+    uniform_buffer_desc.storage_mode = storage_mode;
+    if (storage_mode == GPUBufferStorageMode::kPrivate) {
+      uniform_buffer_desc.usage |= GPUBufferUsage::kCopyDst;
+    }
+    gpu_uniform_buffer_ = device->CreateBuffer(uniform_buffer_desc);
+  }
+
   use_map_upload_ =
       gpu_buffer_ != nullptr &&
       gpu_buffer_->GetStorageMode() == GPUBufferStorageMode::kHostVisible;
@@ -124,6 +135,27 @@ GPUBufferView HWStageBuffer::Push(void* data, uint32_t size,
   };
 }
 
+HWBufferAllocation HWStageBuffer::AllocateUniform(uint32_t size) {
+  if (!separate_uniform_buffer_) {
+    return Allocate(size, true);
+  }
+
+  uint32_t offset = stage_uniform_pos_;
+  if (offset % ubo_alignment_ != 0) {
+    offset += ubo_alignment_ - offset % ubo_alignment_;
+  }
+  // The aligned offset can jump past the current buffer, so reserve the whole
+  // range from zero instead of assuming the offset is already inside it.
+  ResizeIfNeed(stage_uniform_buffer_, 0, offset + size);
+  stage_uniform_pos_ = offset + size;
+
+  return HWBufferAllocation{
+      stage_uniform_buffer_.data() + offset,
+      offset,
+      size,
+  };
+}
+
 GPUBufferView HWStageBuffer::PushIndex(void* data, uint32_t size) {
   ResizeIfNeed(stage_index_buffer_, stage_index_pos_, size);
 
@@ -149,6 +181,7 @@ void HWStageBuffer::Flush(GPUCommandBuffer* command_buffer) {
 
   stage_pos_ = 0;
   stage_index_pos_ = 0;
+  stage_uniform_pos_ = 0;
 }
 
 void HWStageBuffer::UploadByMap() {
@@ -157,6 +190,11 @@ void HWStageBuffer::UploadByMap() {
   if (stage_index_pos_ > 0) {
     UploadBufferByMap(gpu_index_buffer_.get(), stage_index_buffer_.data(),
                       stage_index_pos_);
+  }
+
+  if (separate_uniform_buffer_ && stage_uniform_pos_ > 0) {
+    UploadBufferByMap(gpu_uniform_buffer_.get(), stage_uniform_buffer_.data(),
+                      stage_uniform_pos_);
   }
 }
 
@@ -182,7 +220,7 @@ void HWStageBuffer::UploadBufferByMap(GPUBuffer* buffer, void* data,
 }
 
 void HWStageBuffer::UploadByBlit(GPUCommandBuffer* command_buffer) {
-  if (stage_pos_ == 0 && stage_index_pos_ == 0) {
+  if (stage_pos_ == 0 && stage_index_pos_ == 0 && stage_uniform_pos_ == 0) {
     return;
   }
 
@@ -197,6 +235,14 @@ void HWStageBuffer::UploadByBlit(GPUCommandBuffer* command_buffer) {
   if (stage_index_pos_ > 0) {
     blit_pass->UploadBufferData(gpu_index_buffer_.get(),
                                 stage_index_buffer_.data(), stage_index_pos_);
+  }
+
+  // Uniform blocks share stage_buffer_ unless the device caps ask for a
+  // separate uniform buffer.
+  if (separate_uniform_buffer_ && stage_uniform_pos_ > 0) {
+    blit_pass->UploadBufferData(gpu_uniform_buffer_.get(),
+                                stage_uniform_buffer_.data(),
+                                stage_uniform_pos_);
   }
 
   blit_pass->End();
