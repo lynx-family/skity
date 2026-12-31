@@ -30,6 +30,8 @@ class AtlasTextureArray {
 
   uint32_t GetHeight() const { return height_; }
 
+  bool EnsureTexture(uint32_t index);
+
   bool UploadAtlas(GPUBlitPass* blit_pass, uint32_t index, uint32_t x,
                    uint32_t y, uint32_t width, uint32_t height, uint8_t* data);
 

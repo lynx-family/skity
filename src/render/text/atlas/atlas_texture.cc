@@ -34,18 +34,22 @@ std::shared_ptr<GPUTexture> AtlasTextureArray::CreateTexture() const {
   return gpu_device_ ? gpu_device_->CreateTexture(descriptor) : nullptr;
 }
 
+bool AtlasTextureArray::EnsureTexture(uint32_t index) {
+  if (index >= textures_.size()) {
+    return false;
+  }
+  if (!textures_[index]) {
+    textures_[index] = CreateTexture();
+  }
+  return textures_[index] != nullptr;
+}
+
 bool AtlasTextureArray::UploadAtlas(GPUBlitPass* blit_pass, uint32_t index,
                                     uint32_t x, uint32_t y, uint32_t width,
                                     uint32_t height, uint8_t* data) {
-  if (!blit_pass || index >= textures_.size()) {
-    return false;
-  }
-  auto& texture = textures_[index];
-  if (!texture) {
-    texture = CreateTexture();
-  }
-  return texture &&
-         blit_pass->UploadTextureData(texture, x, y, width, height, data);
+  return blit_pass && EnsureTexture(index) &&
+         blit_pass->UploadTextureData(textures_[index], x, y, width, height,
+                                      data);
 }
 
 }  // namespace skity

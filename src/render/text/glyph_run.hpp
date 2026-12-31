@@ -67,6 +67,7 @@ struct GlyphDrawContext {
   Matrix raster_to_layer;
   Matrix local_to_layer;
   bool linear_filter;
+  bool defer_atlas_uploads = false;
 };
 
 // All metadata describes this operation, including paint-expanded layer bounds.

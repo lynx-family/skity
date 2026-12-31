@@ -185,6 +185,26 @@ class AtlasCorrectnessMetalTest : public ::testing::Test {
   std::vector<GlyphID> glyphs_;
 };
 
+TEST_F(AtlasCorrectnessMetalTest, CacheHitOnSecondSurfaceUploadsBeforeFirstDraw) {
+  auto a = MakeTarget(*context_, 2 * kCell, kCell);
+  auto b = MakeTarget(*context_, kCell, kCell);
+  ASSERT_TRUE(a.surface && b.surface);
+  auto* first = a.Begin();
+  Draw(first, 0, 2);
+  auto* second = b.Begin();
+  Draw(second, 0, 1);
+  ASSERT_EQ(GetAtlas().GetStats().upload_calls, 0u);
+  b.Flush(second);
+  ASSERT_EQ(GetAtlas().GetStats().upload_calls, 1u);
+  a.Flush(first);
+  ASSERT_EQ(GetAtlas().GetStats().upload_calls, 2u);
+  const auto expected_a = Reference(0, 2, 2 * kCell, kCell);
+  const auto expected_b = Reference(0, 1, kCell, kCell);
+  CheckInk(expected_a, 2 * kCell, 2);
+  ExpectPixels(Read(a), expected_a, 2 * kCell);
+  ExpectPixels(Read(b), expected_b, kCell);
+}
+
 TEST_F(AtlasCorrectnessMetalTest, InterleavedTwoSurfacesProtectUnflushedPixels) {
   auto a = MakeTarget(*context_, kCell, kCell);
   auto b = MakeTarget(*context_, kCell, kCell);
@@ -495,6 +515,9 @@ TEST_F(AtlasCorrectnessMetalTest, RecycledTileLinearFilterHasNoStaleBleed) {
       ASSERT_TRUE(old.IsReady());
       ASSERT_EQ(old.region.index_in_group, id);
     }
+    // Populate the neighboring tiles too. Drawing the victim alone now only
+    // uploads the tile referenced by this surface.
+    ASSERT_TRUE(atlas.UploadAtlas(0));
     draw(target, victim);
     auto old_pixels = Read(target);
     ASSERT_EQ(old_pixels.size(), width * height);

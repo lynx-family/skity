@@ -80,7 +80,11 @@ bool RecordAtlasBatch(Atlas& atlas, const AtlasGlyphBatch& batch,
     return false;
   }
 
-  if (!atlas.UploadAtlas(batch.group_index)) {
+  if (context.defer_atlas_uploads) {
+    if (!atlas.PrepareForDraw(batch.group_index, context.arena)) {
+      return false;
+    }
+  } else if (!atlas.UploadAtlas(batch.group_index)) {
     return false;
   }
   const auto& textures = atlas.GetGPUTexture(batch.group_index);

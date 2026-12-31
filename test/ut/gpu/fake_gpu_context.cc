@@ -32,8 +32,15 @@ class FakeBlitPass : public GPUBlitPass {
   bool UploadTextureData(std::shared_ptr<GPUTexture> texture, uint32_t x,
                          uint32_t y, uint32_t width, uint32_t height,
                          void* data) override {
+    if (!has_texture_copy_) {
+      has_texture_copy_ = true;
+      ++state_->texture_upload_passes;
+    }
     ++state_->upload_calls;
+    state_->last_upload_width = width;
+    state_->last_upload_height = height;
     state_->last_upload_x = x;
+    state_->last_upload_y = y;
     return state_->upload_calls != state_->fail_upload_call &&
            IsValidTextureUpload(texture.get(), x, y, width, height, data);
   }
@@ -45,6 +52,7 @@ class FakeBlitPass : public GPUBlitPass {
   void End() override {}
 
  private:
+  bool has_texture_copy_ = false;
   std::shared_ptr<FakeGPUState> state_;
 };
 
@@ -56,6 +64,9 @@ class FakeGPUDevice::FakeCommandBuffer : public GPUCommandBuffer {
       : state_(std::move(state)) {}
   std::shared_ptr<GPURenderPass> BeginRenderPass(
       const GPURenderPassDescriptor& desc) override {
+    if (colors_.empty()) {
+      state_->uploads_before_first_render_pass = state_->upload_calls;
+    }
     colors_.push_back(desc.color_attachment);
     return std::make_shared<FakeRenderPass>(desc, instance_counts_,
                                             &index_counts_);

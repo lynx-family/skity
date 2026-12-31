@@ -310,6 +310,310 @@ TEST(AtlasManagerTest, PreparedReplayRefreshesIdleDeadlineWithinFrameZero) {
   EXPECT_EQ(atlas.GetStats().reclaimed_groups, 1u);
 }
 
+TEST(AtlasManagerTest, FrameSharesUploadPassAcrossDrawsFormatsAndGroups) {
+  FakeGPUContext gpu;
+  ASSERT_TRUE(gpu.Init());
+  auto surface = MakeSurface(gpu);
+  Font mask(TileFace(18), 20);
+  Font color(TileFace(1, GlyphFormat::RGBA32), 20);
+  auto& io = gpu.device()->GetState();
+  for (int frame = 0; frame < 2; ++frame) {
+    auto* canvas = surface->LockCanvas();
+    Page(17).Draw(*canvas, mask);
+    Page(1).Draw(*canvas, color);
+    Page(1, 17).Draw(*canvas, mask);
+    EXPECT_EQ(io.upload_calls, frame ? 19u : 0u);
+    EXPECT_EQ(io.submit_calls, static_cast<uint32_t>(frame));
+    auto* a8 = gpu.GetAtlasManager()->GetAtlas(AtlasFormat::A8);
+    ASSERT_NE(a8->GetGPUTexture(1)[0], nullptr);
+    Flush(*canvas, *surface);
+    EXPECT_EQ(io.texture_upload_passes, 1u);
+    EXPECT_EQ(io.upload_calls, 19u);
+    EXPECT_EQ(io.uploads_before_first_render_pass, 19u);
+    EXPECT_EQ(io.submit_calls, static_cast<uint32_t>(frame + 1));
+  }
+}
+
+TEST(AtlasManagerTest, FirstConsumerUploadsSharedTilesButNotUnrelatedTiles) {
+  FakeGPUContext gpu;
+  ASSERT_TRUE(gpu.Init());
+  auto a = MakeSurface(gpu);
+  auto b = MakeSurface(gpu);
+  Font font(TileFace(3), 20);
+  auto& io = gpu.device()->GetState();
+  auto* first = a->LockCanvas();
+  Page(2).Draw(*first, font);
+  auto* second = b->LockCanvas();
+  Page(1).Draw(*second, font);  // Hit a tile that A has not submitted yet.
+  Page(1, 2).Draw(*second, font);
+  ASSERT_EQ(io.upload_calls, 0u);
+  Flush(*second, *b);
+  EXPECT_EQ(io.upload_calls, 2u);
+  EXPECT_EQ(io.texture_upload_passes, 1u);
+  Flush(*first, *a);
+  EXPECT_EQ(io.upload_calls, 3u);
+  EXPECT_EQ(io.texture_upload_passes, 2u);
+  EXPECT_EQ(io.last_upload_x, 512u);
+  EXPECT_EQ(io.submit_calls, 2u);
+}
+
+TEST(AtlasManagerTest, CleanPinPicksUpLaterWritesOnlyOnReuse) {
+  for (bool reuse : {false, true}) {
+    SCOPED_TRACE(reuse);
+    FakeGPUContext gpu;
+    ASSERT_TRUE(gpu.Init());
+    auto first = MakeSurface(gpu);
+    auto second = MakeSurface(gpu);
+    Font large(TileFace(2), 20);
+    Font small(std::make_shared<GlyphTestTypeface>(
+                   std::vector<TestGlyphSpec>{{20, 20}}),
+               20);
+    auto& io = gpu.device()->GetState();
+    auto* warm = first->LockCanvas();
+    Page(1).Draw(*warm, large);
+    Flush(*warm, *first);
+    ASSERT_EQ(io.upload_calls, 1u);
+
+    auto* a = first->LockCanvas();
+    auto* b = second->LockCanvas();
+    Page(1).Draw(*a, large);     // Pin clean tile 0.
+    Page(1).Draw(*b, small);     // Append to tile 0 on the other surface.
+    Page(1, 1).Draw(*a, large);  // Write tile 1 of the same group.
+    if (reuse) {
+      Page(1).Draw(*a, small);  // Reuse the existing pin for tile 0.
+    }
+    auto* atlas = gpu.GetAtlasManager()->GetAtlas(AtlasFormat::A8);
+    ASSERT_EQ(atlas->TilePinCount(0), 2u);
+    ASSERT_EQ(atlas->TilePinCount(1), 1u);
+    Flush(*a, *first);
+    EXPECT_EQ(io.upload_calls, reuse ? 3u : 2u);
+    EXPECT_EQ(io.last_upload_x, 512u);
+    Flush(*b, *second);
+    EXPECT_EQ(io.upload_calls, 3u);
+    EXPECT_EQ(io.texture_upload_passes, reuse ? 2u : 3u);
+  }
+}
+
+TEST(AtlasManagerTest, SharedTileRetiresOnlyTheSubmittedWrites) {
+  FakeGPUContext gpu;
+  ASSERT_TRUE(gpu.Init());
+  auto a = MakeSurface(gpu);
+  auto b = MakeSurface(gpu);
+  Font font(std::make_shared<GlyphTestTypeface>(
+                std::vector<TestGlyphSpec>(3, TestGlyphSpec{20, 20})),
+            20);
+  auto& io = gpu.device()->GetState();
+  auto* first = a->LockCanvas();
+  auto* second = b->LockCanvas();
+  Page(1).Draw(*first, font);
+  Page(1, 1).Draw(*second, font);
+  Flush(*second, *b);
+  ASSERT_EQ(io.upload_calls, 2u);
+  EXPECT_EQ(io.texture_upload_passes, 1u);
+
+  Page(1, 2).Draw(*first, font);
+  io.fail_upload_call = 3;
+  Flush(*first, *a);
+  // A drops both draws. B's earlier submission is still valid.
+  EXPECT_EQ(gpu.device()->last_render_pass_count(), 0u);
+  EXPECT_EQ(io.submit_calls, 1u);
+  EXPECT_EQ(io.upload_calls, 3u);
+  io.fail_upload_call = 0;
+  second = b->LockCanvas();
+  Page(3).Draw(*second, font);
+  Flush(*second, *b);
+  EXPECT_EQ(io.upload_calls, 4u);
+  EXPECT_EQ(gpu.device()->last_instance_counts(), std::vector<uint32_t>{3});
+}
+
+TEST(AtlasManagerTest, SparseFrameTouchesFirstAndLastTileInLargeGroup) {
+  FakeGPUContext gpu;
+  ASSERT_TRUE(gpu.Init());
+  gpu.SetLargerAtlasMask(1);
+  auto a = MakeSurface(gpu);
+  auto b = MakeSurface(gpu);
+  Font font(TileFace(64), 20);
+  auto* first = a->LockCanvas();
+  Page(64).Draw(*first, font);
+  auto* second = b->LockCanvas();
+  Page(1).Draw(*second, font);
+  Page(1, 63).Draw(*second, font);
+  auto& io = gpu.device()->GetState();
+  Flush(*second, *b);
+  EXPECT_EQ(io.upload_calls, 2u);
+  EXPECT_EQ(io.last_upload_x, 3u * 512);
+  // Each tile reserves a one-pixel border outside the padded region.
+  EXPECT_EQ(io.last_upload_y, 3u * 512 + 1);
+  EXPECT_EQ(io.last_upload_height, 256u + Atlas_Padding);
+  Flush(*first, *a);
+  EXPECT_EQ(io.upload_calls, 64u);
+  EXPECT_EQ(io.texture_upload_passes, 2u);
+}
+
+TEST(AtlasManagerTest, FrameRetriesAfterResourceCreationFails) {
+  enum class Fault { kTexture, kCommandBuffer, kBlitPass };
+  for (auto fault :
+       {Fault::kTexture, Fault::kCommandBuffer, Fault::kBlitPass}) {
+    SCOPED_TRACE(static_cast<int>(fault));
+    FakeGPUContext gpu;
+    ASSERT_TRUE(gpu.Init());
+    Font font(TileFace(1), 20);
+    auto surface = MakeSurface(gpu);
+    auto& io = gpu.device()->GetState();
+    auto* canvas = surface->LockCanvas();
+    gpu.device()->set_fail_texture_creation(fault == Fault::kTexture);
+    Page(1).Draw(*canvas, font);
+    gpu.device()->set_fail_texture_creation(false);
+    io.fail_command_buffer = fault == Fault::kCommandBuffer;
+    io.fail_blit_pass = fault == Fault::kBlitPass;
+    Flush(*canvas, *surface);
+    EXPECT_EQ(io.upload_calls, 0u);
+    EXPECT_EQ(io.submit_calls, 0u);
+    EXPECT_EQ(gpu.device()->last_render_pass_count(), 0u);
+
+    io.fail_command_buffer = io.fail_blit_pass = false;
+    canvas = surface->LockCanvas();
+    Page(1).Draw(*canvas, font);
+    Flush(*canvas, *surface);
+    EXPECT_EQ(io.upload_calls, 1u);
+    EXPECT_EQ(io.submit_calls, 1u);
+    EXPECT_EQ(gpu.device()->last_instance_counts(), std::vector<uint32_t>{1});
+  }
+}
+
+TEST(AtlasManagerTest, FailedFrameLeavesAllUpdatesForAnotherSurface) {
+  for (bool fail_submit : {false, true}) {
+    SCOPED_TRACE(fail_submit);
+    FakeGPUContext gpu;
+    ASSERT_TRUE(gpu.Init());
+    Font font(TileFace(2), 20);
+    auto& atlas = *gpu.GetAtlasManager()->GetAtlas(AtlasFormat::A8);
+    auto a = MakeSurface(gpu);
+    auto b = MakeSurface(gpu);
+    auto* first = a->LockCanvas();
+    auto* second = b->LockCanvas();
+    auto& io = gpu.device()->GetState();
+    Page(2).Draw(*first, font);
+    Page(2).Draw(*second, font);
+    io.fail_upload_call = fail_submit ? 0 : 2;
+    io.fail_submit = fail_submit;
+    Flush(*second, *b);
+    EXPECT_EQ(io.submit_calls, fail_submit ? 1u : 0u);
+    EXPECT_EQ(atlas.GetStats().blit_submits, io.submit_calls);
+    EXPECT_EQ(atlas.GetStats().upload_failures, 1u);
+    EXPECT_EQ(atlas.GroupPinCount(0), 1u);
+    EXPECT_EQ(io.upload_calls, 2u);
+    io.fail_submit = false;
+    io.fail_upload_call = 0;
+    Flush(*first, *a);
+    EXPECT_EQ(io.upload_calls, 4u);
+    EXPECT_EQ(atlas.GroupPinCount(0), 0u);
+    EXPECT_EQ(gpu.device()->last_instance_counts(), std::vector<uint32_t>{2});
+
+    second = b->LockCanvas();
+    Page(2).Draw(*second, font);
+    Flush(*second, *b);
+    EXPECT_EQ(io.upload_calls, 4u);
+    EXPECT_EQ(io.texture_upload_passes, 2u);
+  }
+}
+
+TEST(AtlasManagerTest, FailedCopyDropsMergedTextAndOtherDraws) {
+  FakeGPUContext gpu;
+  ASSERT_TRUE(gpu.Init());
+  gpu.SetEnableMergingDrawCall(true);
+  auto surface = MakeSurface(gpu);
+  Font font(std::make_shared<GlyphTestTypeface>(
+                std::vector<TestGlyphSpec>(3, TestGlyphSpec{20, 20})),
+            20);
+  auto& io = gpu.device()->GetState();
+  auto* canvas = surface->LockCanvas();
+  Page(1).Draw(*canvas, font);
+  Flush(*canvas, *surface);
+
+  canvas = surface->LockCanvas();
+  canvas->DrawRect(Rect::MakeWH(20, 20), Paint{});
+  for (GlyphID i = 0; i < 3; ++i) {
+    Page(1, i).Draw(*canvas, font);
+  }
+  io.fail_upload_call = 3;
+  Flush(*canvas, *surface);
+  // One resident glyph and two new writes to the same tile. Even the
+  // successfully encoded copy belongs to the discarded command buffer.
+  EXPECT_EQ(gpu.device()->last_render_pass_count(), 0u);
+  EXPECT_EQ(io.submit_calls, 1u);
+  EXPECT_EQ(io.upload_calls, 3u);
+  EXPECT_EQ(io.last_upload_width, 512u);
+  EXPECT_EQ(io.last_upload_height, 22u);
+  EXPECT_EQ(io.texture_upload_passes, 2u);
+
+  io.fail_upload_call = 0;
+  canvas = surface->LockCanvas();
+  for (GlyphID i = 0; i < 3; ++i) {
+    Page(1, i).Draw(*canvas, font);
+  }
+  Flush(*canvas, *surface);
+  EXPECT_EQ(io.upload_calls, 5u);
+  EXPECT_EQ(io.submit_calls, 2u);
+  EXPECT_EQ(gpu.device()->last_instance_counts(), std::vector<uint32_t>{3});
+}
+
+TEST(AtlasManagerTest, FailedSnapshotRetriesBothFormatsOnMainSurface) {
+  FakeGPUContext gpu;
+  ASSERT_TRUE(gpu.Init());
+  auto surface = MakeSurface(gpu);
+  Font mask(TileFace(1), 20);
+  Font color(TileFace(1, GlyphFormat::RGBA32), 20);
+  auto* canvas = surface->LockCanvas();
+  Page(1).Draw(*canvas, mask);
+  Page(1).Draw(*canvas, color);
+
+  GPURenderTargetDescriptor desc;
+  desc.width = desc.height = 320;
+  auto target = gpu.CreateRenderTarget(desc);
+  ASSERT_TRUE(target);
+  Page(1).Draw(*target->GetCanvas(), mask);
+  Page(1).Draw(*target->GetCanvas(), color);
+  auto& io = gpu.device()->GetState();
+  io.fail_upload_call = 2;
+  gpu.MakeSnapshot(std::move(target));
+  EXPECT_EQ(gpu.device()->last_render_pass_count(), 0u);
+  EXPECT_EQ(io.upload_calls, 2u);
+  EXPECT_EQ(io.submit_calls, 0u);
+  auto* a8 = gpu.GetAtlasManager()->GetAtlas(AtlasFormat::A8);
+  auto* rgba = gpu.GetAtlasManager()->GetAtlas(AtlasFormat::RGBA32);
+  EXPECT_EQ(a8->GetStats().blit_submits, 0u);
+  EXPECT_EQ(rgba->GetStats().blit_submits, 0u);
+
+  io.fail_upload_call = 0;
+  Flush(*canvas, *surface);
+  EXPECT_EQ(io.upload_calls, 4u);
+  EXPECT_EQ(io.submit_calls, 1u);
+  EXPECT_EQ(a8->GetStats().blit_submits, 1u);
+  EXPECT_EQ(rgba->GetStats().blit_submits, 1u);
+}
+
+TEST(AtlasManagerTest, AbandonedWriterCanBeReusedByAnotherSurface) {
+  FakeGPUContext gpu;
+  ASSERT_TRUE(gpu.Init());
+  Font font(TileFace(1), 20);
+  auto& io = gpu.device()->GetState();
+  {
+    auto a = MakeSurface(gpu);
+    Page(1).Draw(*a->LockCanvas(), font);
+  }
+  EXPECT_EQ(io.upload_calls, 0u);
+  auto b = MakeSurface(gpu);
+  auto* canvas = b->LockCanvas();
+  Page(1).Draw(*canvas, font);
+  Flush(*canvas, *b);
+  EXPECT_EQ(io.upload_calls, 1u);
+  EXPECT_EQ(io.submit_calls, 1u);
+  EXPECT_EQ(
+      gpu.GetAtlasManager()->GetAtlas(AtlasFormat::A8)->GetStats().glyph_hits,
+      1u);
+}
+
 TEST(AtlasManagerTest, InterleavedSurfacesReleaseOnlyTheirOwnPins) {
   FakeGPUContext gpu;
   ASSERT_TRUE(gpu.Init());

@@ -96,6 +96,56 @@ TEST(SoftwareTextGolden, PositionedGlyphs) {
       }));
 }
 
+TEST(TextGolden, MultipleBlobsMatchOnePositionedDraw) {
+  using namespace skity;
+  auto* env = skity::testing::GoldenTestEnv::GetInstance();
+  if (env->GetBackend() == skity::testing::Backend::kSoftware) {
+    GTEST_SKIP() << "Exercises GPU atlas uploads";
+  }
+  auto face = Typeface::MakeFromFile(kRobotoRegular);
+  ASSERT_TRUE(face);
+  const Font font(face, 23.f);
+  const GlyphID glyphs[] = {
+      face->UnicharToGlyph('A'), face->UnicharToGlyph('B'),
+      face->UnicharToGlyph('C'), face->UnicharToGlyph('A')};
+  const float x[] = {3.f, 27.f, 51.f, 75.f};
+  const float y[] = {25.f, 25.f, 25.f, 25.f};
+  Paint paint;
+  paint.SetAntiAlias(true);
+  paint.SetColor(Color_BLACK);
+  auto render = [&](bool split) {
+    auto texture = env->RenderToTexture(96, 32, [&](Canvas* canvas) {
+      canvas->Clear(Color_WHITE);
+      if (split) {
+        for (size_t i = 0; i < 4; ++i) {
+          TextBlob label({TextRun(font, {glyphs[i]})});
+          canvas->DrawTextBlob(&label, x[i], y[i], paint);
+        }
+      } else {
+        canvas->DrawGlyphs(4, glyphs, x, y, font, paint);
+      }
+    });
+    return texture ? texture->ReadPixels() : nullptr;
+  };
+  auto split = render(true);
+  auto combined = render(false);
+  ASSERT_TRUE(split);
+  ASSERT_TRUE(combined);
+  EXPECT_EQ(
+      skity::testing::ComparePixelsExact(split, combined).diff_pixel_count, 0u);
+  // A missing upload in both frames must not pass the comparison.
+  Bitmap bitmap(split);
+  for (int start = 0; start < 96; start += 24) {
+    bool ink = false;
+    for (int j = 0; j < 32 && !ink; ++j) {
+      for (int i = start; i < start + 24; ++i) {
+        ink |= bitmap.GetPixel(i, j) != Color_WHITE;
+      }
+    }
+    EXPECT_TRUE(ink) << start;
+  }
+}
+
 TEST(TextGolden, BlobRunPositions) {
   using namespace skity;
   auto typeface = Typeface::MakeFromFile(kRobotoRegular);
