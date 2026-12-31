@@ -186,6 +186,65 @@ TEST(SWAccel, SolidSpansMatchScalarReference) {
   }
 }
 
+// The two ends of a kSrcOver source color are settled without the row: an
+// opaque source is the result whatever the row holds, a fully transparent
+// one (premul, so all zero) leaves the row as it is. Every other alpha
+// blends by the scalar formula - the neighbors of the ends included - over
+// row lengths around the vector sizes.
+TEST(SWAccel, SolidSrcOverSettlesTheAlphaEndsWithoutTheRow) {
+  const uint32_t alphas[] = {0u, 1u, 127u, 128u, 254u, 255u};
+  const uint32_t colors[] = {0x000000u, 0x102030u, 0x808080u, 0xffffffu};
+  const int32_t lengths[] = {1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33, 71};
+  constexpr size_t kRow = 71;
+
+  for (uint32_t a : alphas) {
+    for (uint32_t rgb : colors) {
+      // Premultiplied: no channel above the alpha.
+      const uint32_t src_pm =
+          (a << 24) | (std::min((rgb >> 16) & 0xffu, a) << 16) |
+          (std::min((rgb >> 8) & 0xffu, a) << 8) | std::min(rgb & 0xffu, a);
+      SCOPED_TRACE(testing::Message() << "src " << std::hex << src_pm);
+      std::vector<uint32_t> row_a(kRow), row_b(kRow);
+      for (size_t i = 0; i < kRow; i++) {
+        row_a[i] = 0xff204060u ^ (static_cast<uint32_t>(i) * 0x01010101u);
+        row_b[i] = i % 3 == 0 ? 0x00000000u : 0xffffffffu;
+      }
+      const std::vector<uint32_t> origins[2] = {row_a, row_b};
+      const uint32_t source_mem = skity::PMColorSwapRB(src_pm);
+
+      for (int32_t len : lengths) {
+        SCOPED_TRACE(testing::Message() << "len " << len);
+        std::vector<uint32_t>* rows[2] = {&row_a, &row_b};
+        for (int which = 0; which < 2; which++) {
+          *rows[which] = origins[which];
+          const Span span{0, 0, len, 255};
+          ASSERT_TRUE(FillSolidSpans(
+              BlendMode::kSrcOver, src_pm,
+              reinterpret_cast<uint8_t*>(rows[which]->data()), kRow * 4,
+              static_cast<int32_t>(kRow), 1, &span, 1));
+          for (size_t i = 0; i < kRow; i++) {
+            const uint32_t origin = origins[which][i];
+            if (static_cast<int32_t>(i) >= len) {
+              EXPECT_EQ((*rows[which])[i], origin) << "past the span";
+              continue;
+            }
+            EXPECT_EQ((*rows[which])[i],
+                      ReferenceBlend(BlendMode::kSrcOver, src_pm, origin))
+                << "pixel " << i << " row " << which;
+            if (a == 255u) {
+              EXPECT_EQ((*rows[which])[i], source_mem)
+                  << "an opaque source is the result";
+            } else if (a == 0u) {
+              EXPECT_EQ((*rows[which])[i], origin)
+                  << "a transparent source leaves the row";
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST(SWAccel, SolidSpansClampOutOfBounds) {
   std::vector<uint32_t> actual(kWidth * kHeight, 0xff00ff00u);
   std::vector<uint32_t> expect = actual;
