@@ -51,7 +51,7 @@ If you have no idea whom to invite to review your changes,
 the GitHub branch protection rules and `git blame` are the right places to start.
 
 While any contributor can review your changes, at least one of the authors from
-[default reviewers](./DEFAULT_REVIEWERS) should be on the reviewer list.
+[default reviewers](.github/CODEOWNERS) should be on the reviewer list.
 Default reviewers can help trigger the CI workflow run to verify the changes
 (if this is your first PR for Skity, you'll see a pending approval on the PR discussion area after you submit the PR)
 and then start the landing process.
