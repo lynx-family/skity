@@ -13,6 +13,8 @@
 #include <limits>
 #include <skity/effect/color_filter.hpp>
 #include <skity/effect/image_filter.hpp>
+#include <skity/effect/mask_filter.hpp>
+#include <skity/effect/path_effect.hpp>
 #include <skity/effect/shader.hpp>
 #include <skity/geometry/stroke.hpp>
 #include <skity/graphic/bitmap.hpp>
@@ -1729,6 +1731,556 @@ TEST(SWCanvas, IntegerRectFillMatchesThePathFill) {
         }
       }
     }
+  }
+}
+
+namespace {
+
+// Canvas states a fill is drawn under. `transforms` is set when the state
+// moves the user space.
+struct CanvasSetup {
+  const char* name;
+  std::function<void(skity::Canvas*)> apply;
+  std::function<void(skity::Canvas*)> undo;
+  bool transforms;
+};
+
+const std::vector<CanvasSetup>& RectFillSetups() {
+  static const std::vector<CanvasSetup> setups = {
+      {"identity", [](skity::Canvas*) {}, [](skity::Canvas*) {}, false},
+      {"integer translate", [](skity::Canvas* c) { c->Translate(3.f, 5.f); },
+       [](skity::Canvas*) {}, true},
+      {"fractional translate",
+       [](skity::Canvas* c) { c->Translate(3.5f, 5.f); }, [](skity::Canvas*) {},
+       true},
+      {"scale", [](skity::Canvas* c) { c->Scale(2.f, 0.5f); },
+       [](skity::Canvas*) {}, true},
+      {"quarter turn",
+       [](skity::Canvas* c) {
+         c->Concat(skity::Matrix::RotateDeg(90.f, skity::Vec2{24.f, 24.f}));
+       },
+       [](skity::Canvas*) {}, true},
+      {"skewed",
+       [](skity::Canvas* c) {
+         skity::Matrix skew{};
+         skew[1][0] = 1.f;
+         c->Concat(skew);
+       },
+       [](skity::Canvas*) {}, true},
+      {"bounds clip",
+       [](skity::Canvas* c) {
+         c->ClipRect(skity::Rect::MakeXYWH(6.f, 2.f, 20.f, 30.f));
+       },
+       [](skity::Canvas*) {}, false},
+      {"fractional clip",
+       [](skity::Canvas* c) {
+         c->ClipRect(skity::Rect::MakeXYWH(6.5f, 2.f, 20.f, 30.f));
+       },
+       [](skity::Canvas*) {}, false},
+      // Whole-pixel in device pixels, though not in the user's.
+      {"translated clip",
+       [](skity::Canvas* c) {
+         c->Translate(3.5f, 5.f);
+         c->ClipRect(skity::Rect::MakeXYWH(2.5f, -3.f, 20.f, 30.f));
+       },
+       [](skity::Canvas*) {}, true},
+      {"path clip",
+       [](skity::Canvas* c) {
+         skity::Path clip;
+         clip.AddCircle(24.f, 24.f, 18.f);
+         c->ClipPath(clip);
+       },
+       [](skity::Canvas*) {}, false},
+      {"subtracted clip",
+       [](skity::Canvas* c) {
+         c->ClipRect(skity::Rect::MakeXYWH(0.f, 0.f, 40.f, 40.f));
+         c->ClipRect(skity::Rect::MakeXYWH(6.f, 6.f, 10.f, 10.f),
+                     skity::Canvas::ClipOp::kDifference);
+       },
+       [](skity::Canvas*) {}, false},
+      {"clip outside the surface",
+       [](skity::Canvas* c) {
+         c->ClipRect(skity::Rect::MakeXYWH(100.f, 100.f, 8.f, 8.f));
+       },
+       [](skity::Canvas*) {}, false},
+      {"layer",
+       [](skity::Canvas* c) {
+         skity::Paint layer_paint;
+         layer_paint.SetAlphaF(0.5f);
+         c->SaveLayer(skity::Rect::MakeXYWH(2.f, 2.f, 44.f, 44.f), layer_paint);
+         c->Translate(1.f, 1.f);
+       },
+       [](skity::Canvas* c) { c->Restore(); }, true},
+  };
+  return setups;
+}
+
+// The same rectangle, built by hand: not of the type AddRect gives a path,
+// so nothing singles it out for a fast path.
+skity::Path HandBuiltRect(const skity::Rect& r) {
+  skity::Path path;
+  path.MoveTo(r.Left(), r.Top())
+      .LineTo(r.Right(), r.Top())
+      .LineTo(r.Right(), r.Bottom())
+      .LineTo(r.Left(), r.Bottom())
+      .Close();
+  return path;
+}
+
+// A 16x16 image of colored tiles, one of them translucent.
+std::shared_ptr<skity::Image> MakeTileImage() {
+  skity::Bitmap tiles(16, 16, skity::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&tiles);
+  skity::Paint paint;
+  paint.SetColor(skity::ColorSetARGB(255, 230, 20, 60));
+  canvas->Clear(skity::ColorSetARGB(255, 20, 200, 60));
+  canvas->DrawRect(skity::Rect::MakeXYWH(0.f, 0.f, 8.f, 8.f), paint);
+  paint.SetColor(skity::ColorSetARGB(120, 20, 20, 230));
+  canvas->DrawRect(skity::Rect::MakeXYWH(8.f, 8.f, 8.f, 8.f), paint);
+  return skity::Image::MakeImage(tiles.GetPixmap());
+}
+
+}  // namespace
+
+// A solid fill of the whole surface is drawn without a path too: the rows
+// of the surface rectangle go to the kernels as they are. It has to come out
+// as the path pipeline draws that rectangle, under every transform - which
+// the fill ignores - and every clip and paint, including those that send the
+// fill back to the path.
+TEST(SWCanvas, SolidDrawPaintMatchesThePathFill) {
+  using namespace skity;
+  const Color kBackground = ColorSetARGB(255, 40, 120, 200);
+
+  const std::vector<std::shared_ptr<const ColorSpace>> spaces = {
+      nullptr, ColorSpace::DisplayP3()};
+  // `reference` is the paint the path goes by where it differs from the one
+  // that fills.
+  const auto draw_both = [&](const CanvasSetup& setup, const Paint& paint,
+                             const Paint& reference,
+                             const std::shared_ptr<const ColorSpace>& space,
+                             int width, int height) {
+    Bitmap direct(width, height, kPremul_AlphaType);
+    Bitmap through_path(width, height, kPremul_AlphaType);
+    TagSurface(&direct, space);
+    TagSurface(&through_path, space);
+    auto a = Canvas::MakeSoftwareCanvas(&direct);
+    auto b = Canvas::MakeSoftwareCanvas(&through_path);
+    for (Canvas* canvas : {a.get(), b.get()}) {
+      canvas->Clear(kBackground);
+      setup.apply(canvas);
+    }
+    a->DrawPaint(paint);
+    // The reference is the surface rectangle under the identity transform:
+    // the fill takes no notice of the canvas transform.
+    b->Save();
+    b->ResetMatrix();
+    Path path;
+    path.AddRect(Rect::MakeWH(width, height));
+    b->DrawPath(path, reference);
+    b->Restore();
+    for (Canvas* canvas : {a.get(), b.get()}) {
+      setup.undo(canvas);
+    }
+    for (int y = 0; y < height; y++) {
+      for (int x = 0; x < width; x++) {
+        if (direct.GetPixel(x, y) != through_path.GetPixel(x, y)) {
+          ADD_FAILURE() << "pixel (" << x << ", " << y
+                        << "): " << direct.GetPixel(x, y) << " vs "
+                        << through_path.GetPixel(x, y);
+          return;
+        }
+      }
+    }
+  };
+
+  Paint opaque;
+  opaque.SetColor(ColorSetARGB(255, 230, 20, 60));
+  Paint translucent;
+  translucent.SetColor(ColorSetARGB(140, 230, 20, 60));
+  Paint antialiased = translucent;
+  antialiased.SetAntiAlias(true);
+  // The alpha set apart from the color scales the fill color.
+  Paint alpha_scaled = antialiased;
+  alpha_scaled.SetColor(ColorSetARGB(255, 230, 20, 60));
+  alpha_scaled.SetAlphaF(0.5f);
+  Paint transparent = antialiased;
+  transparent.SetColor(ColorSetARGB(0, 230, 20, 60));
+  Paint source = antialiased;
+  source.SetBlendMode(BlendMode::kSrc);
+  Paint destination = antialiased;
+  destination.SetBlendMode(BlendMode::kDst);
+  Paint plus = antialiased;
+  plus.SetBlendMode(BlendMode::kPlus);
+  Paint clear = antialiased;
+  clear.SetBlendMode(BlendMode::kClear);
+  Paint filtered = antialiased;
+  const float matrix[20] = {0.f, 0.f, 1.f, 0.f, 24.f / 255.f, 0.f, 1.f,
+                            0.f, 0.f, 0.f, 1.f, 0.f,          0.f, 0.f,
+                            0.f, 0.f, 0.f, 0.f, 1.f,          0.f};
+  filtered.SetColorFilter(ColorFilters::Matrix(matrix));
+  // The fill neither strokes nor takes the stroke color.
+  Paint stroked = antialiased;
+  stroked.SetStyle(Paint::kStroke_Style);
+  stroked.SetStrokeWidth(3.f);
+  stroked.SetStrokeColor(ColorSetARGB(255, 20, 200, 230));
+  Paint stroked_as_fill = stroked;
+  stroked_as_fill.SetStyle(Paint::kFill_Style);
+  // A stroke color on a fill paint is not what gets filled with.
+  Paint stroke_colored = antialiased;
+  stroke_colored.SetStrokeColor(ColorSetARGB(255, 20, 200, 230));
+  Paint shaded = antialiased;
+  const Point points[] = {{0.f, 0.f, 0.f, 1.f}, {48.f, 0.f, 0.f, 1.f}};
+  const Color4f colors[] = {Color4f{1.f, 0.f, 0.f, 1.f},
+                            Color4f{0.f, 0.f, 1.f, 1.f}};
+  shaded.SetShader(Shader::MakeLinear(points, colors, nullptr, 2));
+
+  struct Case {
+    const char* name;
+    Paint paint;
+    Paint reference;
+  };
+  const std::vector<Case> paints = {
+      {"opaque", opaque, opaque},
+      {"translucent", translucent, translucent},
+      {"antialiased", antialiased, antialiased},
+      {"alpha scaled", alpha_scaled, alpha_scaled},
+      {"transparent", transparent, transparent},
+      {"source", source, source},
+      {"destination", destination, destination},
+      {"plus", plus, plus},
+      {"clear", clear, clear},
+      {"filtered", filtered, filtered},
+      {"stroked", stroked, stroked_as_fill},
+      {"stroke colored", stroke_colored, stroke_colored},
+  };
+
+  const std::pair<int, int> sizes[] = {{48, 48}, {37, 29}};
+
+  for (const auto& setup : RectFillSetups()) {
+    SCOPED_TRACE(setup.name);
+    for (const auto& space : spaces) {
+      SCOPED_TRACE(space ? "Display-P3 surface" : "sRGB surface");
+      for (const auto& paint_case : paints) {
+        SCOPED_TRACE(paint_case.name);
+        for (const auto& size : sizes) {
+          SCOPED_TRACE(testing::Message() << size.first << "x" << size.second);
+          draw_both(setup, paint_case.paint, paint_case.reference, space,
+                    size.first, size.second);
+        }
+      }
+      // A shader maps through the canvas transform, which the reference
+      // resets along with its geometry: the two agree only where that
+      // transform is the identity's.
+      if (!setup.transforms) {
+        SCOPED_TRACE("shaded");
+        for (const auto& size : sizes) {
+          SCOPED_TRACE(testing::Message() << size.first << "x" << size.second);
+          draw_both(setup, shaded, shaded, space, size.first, size.second);
+        }
+      }
+    }
+  }
+}
+
+// A path that is nothing but a rectangle with whole-pixel edges under the
+// transform is filled without walking it. It has to come out as the walk of
+// the same rectangle built by hand, under every transform, clip and paint -
+// including those that send it back to the walk.
+TEST(SWCanvas, RectPathFillMatchesTheWalk) {
+  using namespace skity;
+  constexpr int kSize = 48;
+  const Color kBackground = ColorSetARGB(255, 40, 120, 200);
+
+  const auto image = MakeTileImage();
+  const std::vector<std::shared_ptr<const ColorSpace>> spaces = {
+      nullptr, ColorSpace::DisplayP3()};
+  const auto draw_both = [&](const CanvasSetup& setup, const Rect& rect,
+                             const Paint& paint,
+                             const std::shared_ptr<const ColorSpace>& space) {
+    Path fast;
+    fast.AddRect(rect);
+    ASSERT_EQ(fast.GetIsAType(), Path::IsAType::kRect);
+    const Path walked = HandBuiltRect(rect);
+    ASSERT_NE(walked.GetIsAType(), Path::IsAType::kRect);
+
+    Bitmap direct(kSize, kSize, kPremul_AlphaType);
+    Bitmap through_walk(kSize, kSize, kPremul_AlphaType);
+    TagSurface(&direct, space);
+    TagSurface(&through_walk, space);
+    auto a = Canvas::MakeSoftwareCanvas(&direct);
+    auto b = Canvas::MakeSoftwareCanvas(&through_walk);
+    for (Canvas* canvas : {a.get(), b.get()}) {
+      canvas->Clear(kBackground);
+      setup.apply(canvas);
+    }
+    a->DrawPath(fast, paint);
+    b->DrawPath(walked, paint);
+    for (Canvas* canvas : {a.get(), b.get()}) {
+      setup.undo(canvas);
+    }
+    for (int y = 0; y < kSize; y++) {
+      for (int x = 0; x < kSize; x++) {
+        if (direct.GetPixel(x, y) != through_walk.GetPixel(x, y)) {
+          ADD_FAILURE() << "pixel (" << x << ", " << y
+                        << "): " << direct.GetPixel(x, y) << " vs "
+                        << through_walk.GetPixel(x, y);
+          return;
+        }
+      }
+    }
+  };
+
+  Paint opaque;
+  opaque.SetColor(ColorSetARGB(255, 230, 20, 60));
+  Paint translucent;
+  translucent.SetColor(ColorSetARGB(140, 230, 20, 60));
+  Paint antialiased = translucent;
+  antialiased.SetAntiAlias(true);
+  Paint filtered = antialiased;
+  const float matrix[20] = {0.f, 0.f, 1.f, 0.f, 24.f / 255.f, 0.f, 1.f,
+                            0.f, 0.f, 0.f, 1.f, 0.f,          0.f, 0.f,
+                            0.f, 0.f, 0.f, 0.f, 1.f,          0.f};
+  filtered.SetColorFilter(ColorFilters::Matrix(matrix));
+  Paint source = antialiased;
+  source.SetBlendMode(BlendMode::kSrc);
+  Paint plus = antialiased;
+  plus.SetBlendMode(BlendMode::kPlus);
+  Paint gradient = antialiased;
+  const Point points[] = {{0.f, 0.f, 0.f, 1.f}, {kSize * 1.f, 0.f, 0.f, 1.f}};
+  const Color4f colors[] = {Color4f{1.f, 0.f, 0.f, 1.f},
+                            Color4f{0.f, 0.f, 1.f, 0.5f}};
+  gradient.SetShader(Shader::MakeLinear(points, colors, nullptr, 2));
+  // The image over the surface, pixel for pixel; past its edge the decal
+  // tiles leave the destination as it is.
+  Paint image_fill = antialiased;
+  image_fill.SetShader(Shader::MakeShader(image, SamplingOptions{},
+                                          TileMode::kDecal, TileMode::kDecal));
+  Paint filled_and_stroked = antialiased;
+  filled_and_stroked.SetStyle(Paint::kStrokeAndFill_Style);
+  filled_and_stroked.SetStrokeWidth(3.f);
+  filled_and_stroked.SetStrokeColor(ColorSetARGB(255, 20, 200, 230));
+  Paint stroked = filled_and_stroked;
+  stroked.SetStyle(Paint::kStroke_Style);
+  // A dash leaves a fill as it is; a discrete effect moves its edges.
+  Paint dashed = antialiased;
+  const float intervals[] = {4.f, 3.f};
+  dashed.SetPathEffect(PathEffect::MakeDashPathEffect(intervals, 2, 0.f));
+  Paint jittered = antialiased;
+  jittered.SetPathEffect(PathEffect::MakeDiscretePathEffect(3.f, 2.f));
+  Paint blurred = opaque;
+  blurred.SetMaskFilter(MaskFilter::MakeBlur(BlurStyle::kNormal, 2.f));
+
+  struct Case {
+    const char* name;
+    Paint paint;
+    // A mask filter takes the bounds of its source for its own surface: on
+    // the rectangle beyond the coordinate range, two million pixels on a
+    // side, that surface cannot be had.
+    bool skips_the_huge_rectangle;
+  };
+  const std::vector<Case> paints = {
+      {"opaque", opaque, false},
+      {"translucent", translucent, false},
+      {"antialiased", antialiased, false},
+      {"filtered", filtered, false},
+      {"source", source, false},
+      {"plus", plus, false},
+      {"gradient", gradient, false},
+      {"image", image_fill, false},
+      {"filled and stroked", filled_and_stroked, false},
+      {"stroked", stroked, false},
+      {"dashed", dashed, false},
+      {"jittered", jittered, false},
+      {"blurred", blurred, true}};
+
+  const std::vector<Rect> rects = {
+      Rect::MakeLTRB(4.f, 6.f, 24.f, 18.f),
+      // Fractional edges: back to the walk, where antialiasing shows.
+      Rect::MakeLTRB(4.5f, 6.f, 24.5f, 18.f),
+      Rect::MakeLTRB(-10.f, -10.f, 10.f, 10.f),
+      Rect::MakeLTRB(0.f, 0.f, 0.f, 12.f),
+      Rect::MakeLTRB(40.f, 30.f, 60.f, 70.f),
+      // Beyond the rasterizer's coordinate range: the walk clips the edges.
+      Rect::MakeLTRB(-1e6f, -1e6f, 1e6f, 1e6f)};
+
+  for (const auto& setup : RectFillSetups()) {
+    SCOPED_TRACE(setup.name);
+    for (const auto& space : spaces) {
+      SCOPED_TRACE(space ? "Display-P3 surface" : "sRGB surface");
+      for (const auto& paint_case : paints) {
+        SCOPED_TRACE(paint_case.name);
+        for (size_t r = 0; r < rects.size(); r++) {
+          if (r + 1 == rects.size() && paint_case.skips_the_huge_rectangle) {
+            continue;
+          }
+          SCOPED_TRACE(testing::Message() << "rect " << r);
+          draw_both(setup, rects[r], paint_case.paint, space);
+        }
+      }
+    }
+  }
+}
+
+// An image drawn into a destination rectangle with whole-pixel edges takes
+// the same road. It has to come out as its shader - mapped the way
+// DrawImageRect maps it - painted over the same rectangle built by hand.
+TEST(SWCanvas, ImageRectMatchesTheWalk) {
+  using namespace skity;
+  constexpr int kSize = 48;
+  const Color kBackground = ColorSetARGB(255, 40, 120, 200);
+  const auto image = MakeTileImage();
+
+  const auto draw_both = [&](const CanvasSetup& setup, const Rect& src,
+                             const Rect& dst, const SamplingOptions& sampling,
+                             const Paint& paint) {
+    Bitmap direct(kSize, kSize, kPremul_AlphaType);
+    Bitmap through_walk(kSize, kSize, kPremul_AlphaType);
+    auto a = Canvas::MakeSoftwareCanvas(&direct);
+    auto b = Canvas::MakeSoftwareCanvas(&through_walk);
+    for (Canvas* canvas : {a.get(), b.get()}) {
+      canvas->Clear(kBackground);
+      setup.apply(canvas);
+    }
+    a->DrawImageRect(image, src, dst, sampling, &paint);
+    // What DrawImageRect makes of it, on a path nothing singles out.
+    Paint reference = paint;
+    reference.SetStyle(Paint::kFill_Style);
+    const Matrix local =
+        Matrix::Translate(dst.Left(), dst.Top()) *
+        Matrix::Scale(dst.Width() / src.Width(), dst.Height() / src.Height()) *
+        Matrix::Translate(-src.Left(), -src.Top());
+    reference.SetShader(Shader::MakeShader(image, sampling, TileMode::kDecal,
+                                           TileMode::kDecal, local));
+    b->DrawPath(HandBuiltRect(dst), reference);
+    for (Canvas* canvas : {a.get(), b.get()}) {
+      setup.undo(canvas);
+    }
+    for (int y = 0; y < kSize; y++) {
+      for (int x = 0; x < kSize; x++) {
+        if (direct.GetPixel(x, y) != through_walk.GetPixel(x, y)) {
+          ADD_FAILURE() << "pixel (" << x << ", " << y
+                        << "): " << direct.GetPixel(x, y) << " vs "
+                        << through_walk.GetPixel(x, y);
+          return;
+        }
+      }
+    }
+  };
+
+  Paint plain;
+  Paint tinted;
+  const float matrix[20] = {0.f, 0.f, 1.f, 0.f, 24.f / 255.f, 0.f, 1.f,
+                            0.f, 0.f, 0.f, 1.f, 0.f,          0.f, 0.f,
+                            0.f, 0.f, 0.f, 0.f, 1.f,          0.f};
+  tinted.SetColorFilter(ColorFilters::Matrix(matrix));
+  Paint translucent = tinted;
+  translucent.SetAlphaF(0.6f);
+  Paint source = translucent;
+  source.SetBlendMode(BlendMode::kSrc);
+  const std::vector<std::pair<const char*, Paint>> paints = {
+      {"plain", plain},
+      {"tinted", tinted},
+      {"translucent", translucent},
+      {"source", source}};
+
+  const Rect whole = Rect::MakeWH(16.f, 16.f);
+  const Rect part = Rect::MakeLTRB(2.f, 3.f, 10.f, 11.f);
+  // Whole-pixel edges, unscaled and scaled, in place and past the surface's
+  // origin; then fractional edges, which go back to the walk.
+  const std::vector<Rect> dsts = {Rect::MakeLTRB(4.f, 6.f, 20.f, 22.f),
+                                  Rect::MakeLTRB(4.f, 6.f, 12.f, 14.f),
+                                  Rect::MakeLTRB(-5.f, -5.f, 11.f, 11.f),
+                                  Rect::MakeLTRB(40.f, 30.f, 60.f, 50.f),
+                                  Rect::MakeLTRB(4.5f, 6.f, 20.f, 22.f)};
+  const SamplingOptions samplings[] = {
+      SamplingOptions{},
+      SamplingOptions{FilterMode::kLinear, MipmapMode::kNone}};
+
+  for (const auto& setup : RectFillSetups()) {
+    SCOPED_TRACE(setup.name);
+    for (const auto& src : {whole, part}) {
+      SCOPED_TRACE(testing::Message()
+                   << "src " << src.Left() << "," << src.Top() << ","
+                   << src.Right() << "," << src.Bottom());
+      for (const auto& named_paint : paints) {
+        SCOPED_TRACE(named_paint.first);
+        for (size_t d = 0; d < dsts.size(); d++) {
+          SCOPED_TRACE(testing::Message() << "dst " << d);
+          for (const SamplingOptions& sampling : samplings) {
+            SCOPED_TRACE(sampling.filter == FilterMode::kNearest ? "nearest"
+                                                                 : "linear");
+            draw_both(setup, src, dsts[d], sampling, named_paint.second);
+          }
+        }
+      }
+    }
+  }
+}
+
+// A rectangle with whole-pixel edges in device pixels is rasterized straight
+// into rows. They have to be the rows the walk of the same rectangle gives:
+// every span and the bounds, under any clip bounds.
+TEST(SWCanvas, IntRectRasterMatchesThePathWalk) {
+  const skity::Rect rects[] = {
+      skity::Rect::MakeLTRB(4.f, 6.f, 24.f, 18.f),
+      skity::Rect::MakeLTRB(-10.f, -10.f, 10.f, 10.f),
+      // No width, no height.
+      skity::Rect::MakeLTRB(0.f, 0.f, 0.f, 12.f),
+      skity::Rect::MakeLTRB(4.f, 6.f, 24.f, 6.f),
+      skity::Rect::MakeLTRB(30.f, 40.f, 60.f, 70.f),
+      skity::Rect::MakeLTRB(100.f, 100.f, 108.f, 108.f),
+      // At the edge of the rasterizer's coordinate range, and all of it.
+      skity::Rect::MakeLTRB(4000.f, 10.f, 4095.f, 60.f),
+      skity::Rect::MakeLTRB(-4095.f, -4095.f, 4095.f, 4095.f)};
+  const skity::Rect clips[] = {
+      skity::SWRaster::kCullRect, skity::Rect::MakeWH(48.f, 48.f),
+      skity::Rect::MakeLTRB(6.f, 2.f, 26.f, 32.f),
+      skity::Rect::MakeLTRB(6.5f, 2.25f, 26.75f, 32.5f),
+      // Fractional below the origin: floor and truncation part ways there.
+      skity::Rect::MakeLTRB(-6.5f, -2.25f, 20.f, 30.f),
+      skity::Rect::MakeLTRB(-5.f, -5.f, 5.f, 5.f),
+      skity::Rect::MakeLTRB(1000.f, 1000.f, 1008.f, 1008.f)};
+  const auto name = [](const skity::Rect& r) {
+    return testing::Message() << r.Left() << "," << r.Top() << "," << r.Right()
+                              << "," << r.Bottom();
+  };
+
+  for (const skity::Rect& rect : rects) {
+    SCOPED_TRACE(name(rect));
+    for (const skity::Rect& clip : clips) {
+      SCOPED_TRACE(name(clip));
+      skity::Path path;
+      path.AddRect(rect);
+      skity::SWRaster walked;
+      walked.RastePath(path, skity::Matrix{}, clip);
+      skity::SWRaster rows;
+      ASSERT_TRUE(rows.RasterIntRect(rect, clip));
+      const std::vector<skity::Span>& expected = walked.CurrentSpans();
+      const std::vector<skity::Span>& actual = rows.CurrentSpans();
+      ASSERT_EQ(actual.size(), expected.size());
+      for (size_t i = 0; i < expected.size(); i++) {
+        SCOPED_TRACE(testing::Message() << "span " << i);
+        EXPECT_EQ(actual[i].x, expected[i].x);
+        EXPECT_EQ(actual[i].y, expected[i].y);
+        EXPECT_EQ(actual[i].len, expected[i].len);
+        EXPECT_EQ(actual[i].cover, expected[i].cover);
+      }
+      EXPECT_EQ(rows.GetBounds().Left(), walked.GetBounds().Left());
+      EXPECT_EQ(rows.GetBounds().Top(), walked.GetBounds().Top());
+      EXPECT_EQ(rows.GetBounds().Right(), walked.GetBounds().Right());
+      EXPECT_EQ(rows.GetBounds().Bottom(), walked.GetBounds().Bottom());
+    }
+  }
+
+  // Beyond the range the path clips its edges: the rows are left to it.
+  for (const skity::Rect& rect :
+       {skity::Rect::MakeLTRB(4000.f, 10.f, 4096.f, 60.f),
+        skity::Rect::MakeLTRB(-4096.f, 10.f, 10.f, 60.f),
+        skity::Rect::MakeLTRB(10.f, 40000.f, 110.f, 40060.f),
+        skity::Rect::MakeLTRB(10.f, -40060.f, 110.f, -40000.f)}) {
+    SCOPED_TRACE(name(rect));
+    skity::SWRaster rows;
+    EXPECT_FALSE(rows.RasterIntRect(rect));
   }
 }
 

@@ -575,8 +575,44 @@ static void BM_SWDrawManySmallRects(benchmark::State& state) {
 }
 BENCHMARK(BM_SWDrawManySmallRects)->Unit(benchmark::kMicrosecond);
 
+// Ten thousand small images into whole-pixel destination rectangles, 1:1:
+// the per-draw overhead of the path an image shader fills.
+static void BM_SWDrawManySmallImages(benchmark::State& state) {
+  skity::Bitmap bitmap(1000, 800, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  skity::Bitmap tiles(16, 16, skity::AlphaType::kPremul_AlphaType);
+  auto tile_canvas = skity::Canvas::MakeSoftwareCanvas(&tiles);
+  skity::Paint paint;
+  paint.SetColor(skity::ColorSetARGB(255, 230, 20, 60));
+  tile_canvas->Clear(skity::ColorSetARGB(255, 20, 200, 60));
+  tile_canvas->DrawRect(skity::Rect::MakeXYWH(0.f, 0.f, 8.f, 8.f), paint);
+  std::shared_ptr<skity::Image> image =
+      skity::Image::MakeImage(tiles.GetPixmap());
+  const skity::Rect src = skity::Rect::MakeWH(16.f, 16.f);
+
+  constexpr int kRows = 100;
+  constexpr int kCols = 100;
+  std::vector<skity::Rect> dsts;
+  dsts.reserve(kRows * kCols);
+  for (int r = 0; r < kRows; r++) {
+    for (int c = 0; c < kCols; c++) {
+      dsts.push_back(skity::Rect::MakeXYWH(
+          static_cast<float>(c * 10), static_cast<float>(r * 8), 6.f, 5.f));
+    }
+  }
+
+  for (auto _ : state) {
+    for (const skity::Rect& dst : dsts) {
+      canvas->DrawImageRect(image, src, dst, skity::SamplingOptions{}, nullptr);
+    }
+  }
+  state.SetItemsProcessed(state.iterations() * kRows * kCols);
+}
+BENCHMARK(BM_SWDrawManySmallImages)->Unit(benchmark::kMicrosecond);
+
 // Antialiased solid fills: two grids at fractional coordinates, so every rect
-// has partial-coverage edge spans around an antialiased interior. The
+// has partial-coverage edge spans around an antialiased interior (`dx`/`dy`
+// at zero give whole-pixel edges instead). The
 // accelerator used to hand such draws back to the scalar brush as a whole, so
 // the _Legacy arms (kernels disabled) are what these fills cost before.
 // `gradient` fills the rects with a linear gradient instead of the color:
@@ -585,7 +621,8 @@ BENCHMARK(BM_SWDrawManySmallRects)->Unit(benchmark::kMicrosecond);
 static void DrawAARects(benchmark::State& state, int cols, int rows, float w,
                         float h,
                         const skity::SoftwareCanvasOptions& canvas_options = {},
-                        bool gradient = false, bool color_filter = false) {
+                        bool gradient = false, bool color_filter = false,
+                        float dx = 0.4f, float dy = 0.6f) {
   skity::Bitmap bitmap(1000, 800, skity::AlphaType::kPremul_AlphaType);
   auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap, canvas_options);
   skity::Paint paint;
@@ -616,8 +653,8 @@ static void DrawAARects(benchmark::State& state, int cols, int rows, float w,
   rects.reserve(static_cast<size_t>(rows) * cols);
   for (int r = 0; r < rows; r++) {
     for (int c = 0; c < cols; c++) {
-      rects.push_back(skity::Rect::MakeXYWH(c * (1000.f / cols) + 0.4f,
-                                            r * (800.f / rows) + 0.6f, w, h));
+      rects.push_back(skity::Rect::MakeXYWH(c * (1000.f / cols) + dx,
+                                            r * (800.f / rows) + dy, w, h));
     }
   }
 
@@ -638,6 +675,55 @@ static void BM_SWDrawLargeAARects(benchmark::State& state) {
   DrawAARects(state, 10, 8, 96.5f, 96.2f);
 }
 BENCHMARK(BM_SWDrawLargeAARects)->Unit(benchmark::kMicrosecond);
+
+// A gradient over whole-pixel rectangles: no fast path of its own, the fill
+// goes through the path, which a rectangle now skips.
+static void BM_SWDrawManySmallIntGradientRects(benchmark::State& state) {
+  DrawAARects(state, 100, 100, 6.f, 5.f, {}, true, false, 0.f, 0.f);
+}
+BENCHMARK(BM_SWDrawManySmallIntGradientRects)->Unit(benchmark::kMicrosecond);
+
+// A solid fill of the whole surface, on its own: every frame starts with one,
+// so its fixed cost is not amortized over other draws. `small` is a surface
+// where the walk of the surface rectangle costs more than its pixels,
+// `translucent` blends instead of overwriting, and `clipped` narrows the fill
+// with an integer clip.
+static void DrawSolidPaint(benchmark::State& state, int width, int height,
+                           uint8_t alpha, bool clipped) {
+  skity::Bitmap bitmap(width, height, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  skity::Paint paint;
+  paint.SetColor(skity::ColorSetARGB(alpha, 230, 20, 60));
+  if (clipped) {
+    const float inset = 20.f;
+    canvas->ClipRect(skity::Rect::MakeXYWH(inset, inset, width - 2 * inset,
+                                           height - 2 * inset));
+  }
+  for (auto _ : state) {
+    canvas->DrawPaint(paint);
+    benchmark::ClobberMemory();
+  }
+}
+
+static void BM_SWDrawPaintSolid(benchmark::State& state) {
+  DrawSolidPaint(state, 1000, 800, 255, false);
+}
+BENCHMARK(BM_SWDrawPaintSolid)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawPaintSolidSmall(benchmark::State& state) {
+  DrawSolidPaint(state, 300, 200, 255, false);
+}
+BENCHMARK(BM_SWDrawPaintSolidSmall)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawPaintSolidSmallTranslucent(benchmark::State& state) {
+  DrawSolidPaint(state, 300, 200, 140, false);
+}
+BENCHMARK(BM_SWDrawPaintSolidSmallTranslucent)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawPaintSolidSmallClipped(benchmark::State& state) {
+  DrawSolidPaint(state, 300, 200, 255, true);
+}
+BENCHMARK(BM_SWDrawPaintSolidSmallClipped)->Unit(benchmark::kMicrosecond);
 
 #ifdef SKITY_SW_ACCEL
 static void BM_SWDrawManySmallAARects_Legacy(benchmark::State& state) {
