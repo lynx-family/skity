@@ -27,10 +27,16 @@ namespace skity {
 struct AtlasPinState {
   struct ArenaGroupPin {
     bool full_group = false;
+    bool texture_failed = false;
     uint64_t tile_mask = 0;
+    uint64_t upload_tiles = 0;
+    uint64_t encoded_through = 0;
 
-    // Only newly pinned tiles need their shared counts incremented.
-    uint64_t AddTiles(uint64_t mask) {
+    uint64_t AddTiles(uint64_t mask, uint64_t pending_tiles) {
+      // A pin outlives the draw. Only pick up writes already pending when
+      // this draw uses the tile, even if the arena pinned it earlier.
+      upload_tiles |= mask & pending_tiles;
+      // Only newly pinned tiles need their shared counts incremented.
       const uint64_t added = mask & ~tile_mask;
       tile_mask |= mask;
       return added;
@@ -525,8 +531,10 @@ AtlasGlyphResult Atlas::AcquireWritableTile(const GlyphKey& key,
       }
       // Reset discards any pending upload, even if the replacement fails.
       const uint32_t capacity = atlas_config_.max_num_bitmap_per_atlas;
-      groups_[cold / capacity]->dirty_tiles &=
-          ~(uint64_t{1} << (cold % capacity));
+      auto& group = *groups_[cold / capacity];
+      const uint64_t bit = uint64_t{1} << (cold % capacity);
+      group.dirty_tiles &= ~bit;
+      group.Retire(bit, upload_sequence_);
       ++stats_.recycled_tiles;
       return bitmap.InsertGlyph(cold, key, glyph_bitmap, image);
     }
@@ -581,75 +589,214 @@ uint32_t Atlas::NextTileIndex() const {
   return first_empty * capacity;
 }
 
+void Atlas::Group::Retire(uint64_t tiles, uint64_t through) {
+  if (!(pending_tiles & tiles)) {
+    return;
+  }
+  if (!(pending_tiles & ~tiles) && pending.back().sequence <= through) {
+    pending.clear();
+    pending_tiles = 0;
+    return;
+  }
+  pending_tiles = 0;
+  pending.erase(
+      std::remove_if(pending.begin(), pending.end(),
+                     [&](const PendingUpload& upload) {
+                       const uint64_t bit = uint64_t{1} << upload.tile;
+                       if ((tiles & bit) && upload.sequence <= through) {
+                         return true;
+                       }
+                       pending_tiles |= bit;
+                       return false;
+                     }),
+      pending.end());
+}
+
+void Atlas::SealUploads(Group& group, uint32_t group_index) {
+  // Preserve each original upload boundary. A single bounding box across
+  // multiple draws can span a large, otherwise untouched part of the tile.
+  const auto& config = atlas_config_;
+  const size_t base = size_t(group_index) * config.max_num_bitmap_per_atlas;
+  uint64_t writes = group.dirty_tiles;
+  while (writes) {
+    const uint32_t i = PopFirstTile(writes);
+    auto& bitmap = *atlas_bitmap_[base + i];
+    const auto bounds = bitmap.DirtyRect();
+    assert(bounds);
+    group.pending.push_back({++upload_sequence_, i, *bounds});
+    group.pending_tiles |= uint64_t{1} << i;
+    // The new writes now belong to pending until a successful submission.
+    bitmap.SetAllClean();
+    group.dirty_tiles = writes;
+  }
+}
+
+bool Atlas::PrepareForDraw(uint32_t group_index, ArenaAllocator& arena) {
+  if (group_index >= groups_.size() || !groups_[group_index]) {
+    return false;
+  }
+  auto& group = *groups_[group_index];
+  if (!group.dirty_tiles && !group.pending_tiles) {
+    return true;
+  }
+  auto& pin = GetOrCreateGroupPin(pin_state_, group_index, arena);
+  // Materialize the same slot array the original group upload would bind.
+  const uint32_t per_texture = atlas_config_.max_num_bitmap_per_texture;
+  for (uint32_t i = 0; i < group.tile_count; i += per_texture) {
+    if (!group.textures.EnsureTexture(i / per_texture)) {
+      pin.texture_failed = true;
+      ++stats_.upload_failures;
+      return false;
+    }
+  }
+  // A run can append new glyphs after its first pin of the same tile.
+  // Include those writes without taking on other surfaces' pending tiles.
+  pin.upload_tiles |= pin.full_group ? group.dirty_tiles | group.pending_tiles
+                                     : pin.tile_mask & group.dirty_tiles;
+  SealUploads(group, group_index);
+  return true;
+}
+
+bool Atlas::EncodeUploads(Group& group, uint32_t group_index, uint64_t tiles,
+                          GPUBlitPass* pass, uint64_t& through) {
+  const auto& config = atlas_config_;
+  const size_t base = size_t(group_index) * config.max_num_bitmap_per_atlas;
+  const uint32_t side = config.max_bitmap_size;
+  for (const auto& upload : group.pending) {
+    if (!(tiles & (uint64_t{1} << upload.tile))) {
+      continue;
+    }
+    const auto& bitmap = *atlas_bitmap_[base + upload.tile];
+    const uint32_t slot = upload.tile / config.max_num_bitmap_per_texture;
+    const uint32_t local = upload.tile % config.max_num_bitmap_per_texture;
+    const uint32_t x = side * (local & config.col_mask);
+    const uint32_t y = side * (local >> config.row_shift);
+    const auto& rect = upload.bounds;
+    ++stats_.upload_calls;
+    if (!group.textures.UploadAtlas(
+            pass, slot, x, y + rect.y, side, rect.w - rect.y,
+            bitmap.MemData() + size_t(side) * rect.y * bytes_per_pixel_)) {
+      return false;
+    }
+    through = upload.sequence;
+  }
+  return true;
+}
+
+bool AtlasManager::EncodeUploads(ArenaAllocator& arena, GPUCommandBuffer& cmd) {
+  SKITY_TRACE_EVENT(Atlas_UploadAtlas);
+  std::shared_ptr<GPUBlitPass> pass;
+  for (auto& atlas : atlas_) {
+    if (!atlas) {
+      continue;
+    }
+    auto& arenas = atlas->pin_state_->arena_groups;
+    const auto it = arenas.find(&arena);
+    if (it == arenas.end()) {
+      continue;
+    }
+    for (auto& [index, pin] : it->second) {
+      if (pin.texture_failed) {
+        if (pass) {
+          pass->End();
+        }
+        return false;
+      }
+      auto& group = *atlas->groups_[index];
+      // A different surface may have submitted the same updates first.
+      const auto needed = pin.upload_tiles & group.pending_tiles;
+      if (!needed) {
+        continue;
+      }
+      if (!pass) {
+        pass = cmd.BeginBlitPass();
+      }
+      if (!pass || !atlas->EncodeUploads(group, index, needed, pass.get(),
+                                         pin.encoded_through)) {
+        if (pass) {
+          pass->End();
+        }
+        ++atlas->stats_.upload_failures;
+        return false;
+      }
+    }
+  }
+  if (pass) {
+    pass->End();
+  }
+  return true;
+}
+
+void AtlasManager::FinishUploads(ArenaAllocator& arena, FrameResult result) {
+  for (auto& atlas : atlas_) {
+    if (!atlas) {
+      continue;
+    }
+    auto& arenas = atlas->pin_state_->arena_groups;
+    const auto it = arenas.find(&arena);
+    if (it == arenas.end()) {
+      continue;
+    }
+    bool encoded = false;
+    for (auto& [index, pin] : it->second) {
+      if (pin.encoded_through) {
+        encoded = true;
+        if (result == FrameResult::kSubmitted) {
+          atlas->groups_[index]->Retire(pin.upload_tiles, pin.encoded_through);
+        }
+      }
+      pin.upload_tiles = 0;
+      pin.encoded_through = 0;
+      pin.texture_failed = false;
+    }
+    if (encoded && result != FrameResult::kDiscarded) {
+      ++atlas->stats_.blit_submits;
+      if (result == FrameResult::kSubmitFailed) {
+        ++atlas->stats_.upload_failures;
+      }
+    }
+  }
+}
+
 bool Atlas::UploadAtlas(uint32_t group_index) {
   SKITY_TRACE_EVENT(Atlas_UploadAtlas);
   if (group_index >= groups_.size() || !groups_[group_index]) {
     return false;
   }
   auto& group = *groups_[group_index];
-  const size_t start =
-      size_t(group_index) * atlas_config_.max_num_bitmap_per_atlas;
-  if (start >= atlas_bitmap_.size() || !group.tile_count) {
-    return false;
-  }
-  if (!group.dirty_tiles) {
+  if (!group.dirty_tiles && !group.pending_tiles) {
     return true;
   }
-
-  auto cmd_buffer = gpu_device_ ? gpu_device_->CreateCommandBuffer() : nullptr;
-  if (!cmd_buffer) {
+  auto cmd = gpu_device_ ? gpu_device_->CreateCommandBuffer() : nullptr;
+  if (!cmd) {
     ++stats_.upload_failures;
     return false;
   }
-  cmd_buffer->SetLabel("AtlasTexture Upload CommandBuffer");
-  auto blit_pass = cmd_buffer->BeginBlitPass();
-  if (!blit_pass) {
+  cmd->SetLabel("AtlasTexture Upload CommandBuffer");
+  auto pass = cmd->BeginBlitPass();
+  if (!pass) {
     ++stats_.upload_failures;
     return false;
   }
-
-  uint64_t encoded_tiles = 0;
-  uint64_t pending = group.dirty_tiles;
-  for (uint32_t i = 0; pending; ++i, pending >>= 1) {
-    if (!(pending & 1)) {
-      continue;
-    }
-    auto& bitmap = *atlas_bitmap_[start + i];
-    const auto dirty = bitmap.DirtyRect();
-    assert(dirty);
-    const uint32_t slot = i / atlas_config_.max_num_bitmap_per_texture;
-    const uint32_t in_texture = i % atlas_config_.max_num_bitmap_per_texture;
-    const uint32_t side = atlas_config_.max_bitmap_size;
-    const uint32_t x = side * (in_texture & atlas_config_.col_mask);
-    const uint32_t y = side * (in_texture >> atlas_config_.row_shift);
-    ++stats_.upload_calls;
-    if (!group.textures.UploadAtlas(
-            blit_pass.get(), slot, x, y + dirty->y, side, dirty->w - dirty->y,
-            bitmap.MemData() + size_t(side) * dirty->y * bytes_per_pixel_)) {
-      break;
-    }
-    encoded_tiles |= uint64_t{1} << i;
-  }
-  blit_pass->End();
-  // Submit the successful prefix even if a later copy could not be encoded.
-  if (encoded_tiles) {
+  uint64_t through = 0;
+  SealUploads(group, group_index);
+  const auto tiles = group.pending_tiles;
+  const bool complete =
+      EncodeUploads(group, group_index, tiles, pass.get(), through);
+  pass->End();
+  // Standalone uploads still submit the successful prefix on a copy failure.
+  if (through) {
     ++stats_.blit_submits;
-    if (!cmd_buffer->Submit()) {
+    if (!cmd->Submit()) {
       ++stats_.upload_failures;
       return false;
     }
-    group.dirty_tiles &= ~encoded_tiles;
-    for (uint32_t i = 0; encoded_tiles; ++i, encoded_tiles >>= 1) {
-      if (encoded_tiles & 1) {
-        atlas_bitmap_[start + i]->SetAllClean();
-      }
-    }
+    group.Retire(tiles, through);
   }
-  if (group.dirty_tiles) {
+  if (!complete) {
     ++stats_.upload_failures;
-    return false;
   }
-  return true;
+  return complete;
 }
 
 Vec2 Atlas::CalculateUV(uint32_t bitmap_index, uint32_t x, uint32_t y) {
@@ -734,7 +881,8 @@ bool Atlas::PinTile(uint32_t tile_index, ArenaAllocator& arena) {
     return false;
   }
   auto& pin = GetOrCreateGroupPin(pin_state_, group_index, arena);
-  if (pin.AddTiles(uint64_t{1} << local_tile)) {
+  if (pin.AddTiles(uint64_t{1} << local_tile,
+                   groups_[group_index]->pending_tiles)) {
     ++pin_state_->tile_pins[tile_index];
   }
   return true;
@@ -761,7 +909,7 @@ bool Atlas::UsePreparedTiles(uint32_t group_index, uint64_t tile_mask,
   }
 
   auto& pin = GetOrCreateGroupPin(pin_state_, group_index, arena);
-  const uint64_t added = pin.AddTiles(tile_mask);
+  const uint64_t added = pin.AddTiles(tile_mask, group.pending_tiles);
   while (tile_mask) {
     const uint32_t local = PopFirstTile(tile_mask);
     if (added & (uint64_t{1} << local)) {

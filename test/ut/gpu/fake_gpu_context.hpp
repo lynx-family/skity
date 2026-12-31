@@ -21,6 +21,11 @@ namespace skity::test {
 struct FakeGPUState {
   uint32_t upload_calls = 0;
   uint32_t last_upload_x = 0;
+  uint32_t last_upload_y = 0;
+  uint32_t last_upload_width = 0;
+  uint32_t last_upload_height = 0;
+  uint32_t texture_upload_passes = 0;
+  uint32_t uploads_before_first_render_pass = 0;
   uint32_t submit_calls = 0;
   uint32_t texture_destroys = 0;
   // One-based absolute copy number. Zero disables the fault.

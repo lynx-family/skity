@@ -528,11 +528,11 @@ TEST_F(PreparedTextCacheTest, NoPartialBatchForSpacesOrMultipleGroups) {
   EXPECT_EQ(gpu.device()->last_instance_counts().size(), 3u);
 }
 
-TEST_F(PreparedTextCacheTest, NoPublicationOnSamplerOrUploadFailure) {
+TEST_F(PreparedTextCacheTest, NoPublicationOnSamplerFailure) {
   auto& io = gpu.device()->GetState();
   gpu.SetEnableTextLinearFilter(false);
   Frame();
-  size_t index = cache->BytesUsed();
+  const auto index = cache->BytesUsed();
   gpu.SetEnableTextLinearFilter(true);
   io.fail_sampler = true;
   Frame();
@@ -540,20 +540,106 @@ TEST_F(PreparedTextCacheTest, NoPublicationOnSamplerOrUploadFailure) {
   io.fail_sampler = false;
   Frame();
   EXPECT_GT(cache->BytesUsed(), index);
-  // Make a previously unused glyph dirty before the next cache hit.
-  auto result = atlas->GetGlyphRegion(font, PackedGlyphID(1), paint, false, 2.f,
-                                      Matrix{});
-  ASSERT_TRUE(result.IsReady());
-  auto before = Lookups();
+}
+
+TEST_F(PreparedTextCacheTest, UploadFailuresKeepPreparedLabelForRetry) {
+  Frame();
+  const auto index = cache->BytesUsed();
+  auto& io = gpu.device()->GetState();
+  const auto initial = io.upload_calls;
+  // Capture a new subpixel phase. Its placement survives a failed copy.
+  io.fail_upload_call = initial + 1;
+  Frame(8, .625f);
+  io.fail_upload_call = 0;
+  const auto prepared = cache->BytesUsed();
+  ASSERT_GT(prepared, index);
+  ASSERT_EQ(io.upload_calls, initial + 1);
+  const auto lookups = Lookups();
+
+  // Exercise failures on replay as well as on the original capture.
   io.fail_blit_pass = true;
-  Frame();
-  EXPECT_EQ(atlas->GetStats().upload_failures, 1u);
-  EXPECT_EQ(Lookups(), before);
-  EXPECT_EQ(cache->BytesUsed(), index);
+  Frame(8, .625f);
   io.fail_blit_pass = false;
-  Frame();
-  EXPECT_EQ(Lookups(), before + 2);
+  EXPECT_EQ(io.upload_calls, initial + 1);
+  EXPECT_EQ(cache->BytesUsed(), prepared);
+  io.fail_submit = true;
+  Frame(8, .625f);
+  io.fail_submit = false;
+  EXPECT_EQ(io.upload_calls, initial + 2);
+  EXPECT_EQ(cache->BytesUsed(), prepared);
+
+  Frame(8, .625f);
+  EXPECT_EQ(io.upload_calls, initial + 3);
   EXPECT_EQ(gpu.device()->last_instance_counts(), std::vector<uint32_t>{2});
+  Frame(8, .625f);
+  EXPECT_EQ(io.upload_calls, initial + 3);
+  EXPECT_EQ(Lookups(), lookups);
+}
+
+TEST_F(PreparedTextCacheTest, AbandonedCaptureRetriesOnAnotherSurface) {
+  Frame();
+  const auto index = cache->BytesUsed();
+  auto& io = gpu.device()->GetState();
+  const auto initial = io.upload_calls;
+  {
+    auto writer = Surface(1);
+    Draw(writer->LockCanvas(), 8, .625f);
+    ASSERT_GT(cache->BytesUsed(), index);
+    EXPECT_EQ(io.upload_calls, initial);
+  }
+  EXPECT_GT(cache->BytesUsed(), index);
+  EXPECT_EQ(atlas->TilePinCount(0), 0u);
+  const auto lookups = Lookups();
+  Frame(8, .625f);
+  EXPECT_EQ(io.upload_calls, initial + 1);
+  EXPECT_EQ(gpu.device()->last_instance_counts(), std::vector<uint32_t>{2});
+  Frame(8, .625f);
+  EXPECT_EQ(io.upload_calls, initial + 1);
+  EXPECT_EQ(Lookups(), lookups);
+}
+
+TEST_F(PreparedTextCacheTest, FirstPreparedReaderUploadsOnceAcrossSurfaces) {
+  Frame();
+  auto& io = gpu.device()->GetState();
+  const auto initial = io.upload_calls;
+  auto writer = Surface(1);
+  auto* first = writer->LockCanvas();
+  Draw(first, 8, .625f);
+  const auto lookups = Lookups();
+  auto* second = surface->LockCanvas();
+  Draw(second, 8, .625f);
+  Draw(second, 8, .625f);
+  ASSERT_EQ(Lookups(), lookups);
+  EXPECT_EQ(atlas->TilePinCount(0), 2u);
+  EXPECT_EQ(io.upload_calls, initial);
+  Finish(second, *surface);
+  EXPECT_EQ(io.upload_calls, initial + 1);
+  EXPECT_EQ(atlas->TilePinCount(0), 1u);
+  Finish(first, *writer);
+  EXPECT_EQ(io.upload_calls, initial + 1);
+  EXPECT_EQ(atlas->TilePinCount(0), 0u);
+}
+
+TEST_F(PreparedTextCacheTest, CleanReplayDoesNotUploadLaterWritesToSameTile) {
+  Frame();
+  Frame();
+  auto& io = gpu.device()->GetState();
+  const auto initial = io.upload_calls;
+  const auto passes = io.texture_upload_passes;
+  const auto lookups = Lookups();
+  auto* reader = surface->LockCanvas();
+  Draw(reader);
+  ASSERT_EQ(Lookups(), lookups);
+  auto writer = Surface(1);
+  auto* other = writer->LockCanvas();
+  Draw(other, 8, .625f);
+  ASSERT_EQ(atlas->TilePinCount(0), 2u);
+  Finish(reader, *surface);
+  EXPECT_EQ(io.upload_calls, initial);
+  EXPECT_EQ(io.texture_upload_passes, passes);
+  Finish(other, *writer);
+  EXPECT_EQ(io.upload_calls, initial + 1);
+  EXPECT_EQ(io.texture_upload_passes, passes + 1);
 }
 
 TEST_F(PreparedTextCacheTest, PurgeDuringSubmissionCannotRepublishOldData) {

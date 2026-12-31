@@ -462,9 +462,9 @@ void HWCanvas::OnDrawBlob(const std::shared_ptr<TextBlob>& blob, float x,
       !NeesOffScreenLayer(paint)) {
     GlyphRunBuildContext build{manager, *arena_allocator_, ctx_scale_,
                                CurrentMatrix()};
-    const GlyphDrawContext draw{*arena_allocator_, Matrix{},
-                                build.local_to_raster,
-                                gpu->IsEnableTextLinearFilter()};
+    const GlyphDrawContext draw{
+        *arena_allocator_, Matrix{}, build.local_to_raster,
+        gpu->IsEnableTextLinearFilter(), /*defer_atlas_uploads=*/true};
     PreparedTextCapture capture;
     if (cache.TryRecord(blob, x, y, paint, build, draw, *this, capture)) {
       return;
@@ -621,7 +621,8 @@ bool HWCanvas::TryDrawBlurredText(const Paint& paint, VisitRuns visit_runs) {
   }
   const GlyphDrawContext draw_context{
       *arena_allocator_, glyph_to_layer, transform,
-      surface_->GetGPUContext()->IsEnableTextLinearFilter()};
+      surface_->GetGPUContext()->IsEnableTextLinearFilter(),
+      /*defer_atlas_uploads=*/true};
   for (const auto* run : pending) {
     run->Record(draw_context, *this);
   }
@@ -640,7 +641,8 @@ void HWCanvas::DrawGlyphsInternal(const GlyphRunInput& input,
       ctx_scale_, glyph_transform};
   const GlyphDrawContext draw_context{
       *arena_allocator_, glyph_to_layer, transform,
-      surface_->GetGPUContext()->IsEnableTextLinearFilter()};
+      surface_->GetGPUContext()->IsEnableTextLinearFilter(),
+      /*defer_atlas_uploads=*/true};
   auto glyph_runs = GlyphRunBuilder::Build(input, paint, build_context);
   for (const auto* run : glyph_runs) {
     run->Record(draw_context, *this);
@@ -1041,6 +1043,9 @@ void HWCanvas::OnFlush() {
   if (layer_stack_.empty()) {
     return;
   }
+  auto* atlas = surface_->GetGPUContext()->GetAtlasManager();
+  using FrameResult = AtlasManager::FrameResult;
+  auto result = FrameResult::kDiscarded;
   if (root_layer_->IsValid()) {
     HWRenderTargetCache::Pool pool(
         surface_->GetGPUContext()->GetRenderTargetCache());
@@ -1081,6 +1086,10 @@ void HWCanvas::OnFlush() {
       LOGE(
           "HWCanvas::OnFlush: GPU resource allocation failed, discarding "
           "frame");
+    } else if (!atlas->EncodeUploads(*arena_allocator_, *cmd)) {
+      // The blit and all draws share this command buffer. Retry every
+      // unsubmitted update when its tile is next used.
+      LOGE("HWCanvas::OnFlush: atlas upload failed, discarding frame");
     } else {
       // currently root layer must contain stencil attachment
       root_layer_->GenerateCommand(&draw_context, state);
@@ -1094,10 +1103,13 @@ void HWCanvas::OnFlush() {
 
       root_layer_->Draw(nullptr, cmd.get());
 
-      cmd->Submit(surface_->GetSubmitInfo());
+      result = cmd->Submit(surface_->GetSubmitInfo())
+                   ? FrameResult::kSubmitted
+                   : FrameResult::kSubmitFailed;
     }
   }
 
+  atlas->FinishUploads(*arena_allocator_, result);
   check_initial_clear_ = false;
   layer_stack_.clear();
 }
