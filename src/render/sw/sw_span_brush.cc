@@ -824,12 +824,57 @@ std::unique_ptr<GradientColorBrush> GradientColorBrush::MakeGradientColorBrush(
 #ifdef SKITY_SW_ACCEL
 namespace {
 
-// The brush's color filter over one materialized image row (memory words).
-void ApplyImageRowFilter(uint32_t* row, size_t count, const void* ctx) {
-  const auto* filter = static_cast<const ColorFilter*>(ctx);
+// The brush's color filter over one materialized image row, in place over
+// its memory words, one stage at a time: a blend stage rides the solid
+// kernels, a matrix or gamma stage its row kernel, a composition walks its
+// stages innermost first, and anything the accelerator cannot run goes
+// through FilterColor, the brush's own call. Every stage hands the next
+// one the bytes the scalar chain would.
+void ApplyColorFilterStages(uint32_t* row, size_t count,
+                            const ColorFilter* filter) {
+  const ColorFilterBase* base = As_CFB(filter);
+  switch (base->GetType()) {
+    case ColorFilterType::kBlend: {
+      auto* blend = static_cast<const BlendColorFilter*>(base);
+      if (sw_accel::BlendColorFilterRow(row, count, blend->GetPMColor(),
+                                        blend->GetBlendMode())) {
+        return;
+      }
+      break;
+    }
+    case ColorFilterType::kMatrix:
+      if (sw_accel::ApplyMatrixColorFilterRow(
+              row, count,
+              static_cast<const MatrixColorFilter*>(base)->GetMatrixI16())) {
+        return;
+      }
+      break;
+    case ColorFilterType::kLinearToSRGBGamma:
+    case ColorFilterType::kSRGBToLinearGamma:
+      if (sw_accel::ApplyGammaColorFilterRow(
+              row, count,
+              static_cast<const SRGBGammaColorFilter*>(base)->GetTable())) {
+        return;
+      }
+      break;
+    case ColorFilterType::kCompose:
+      for (const ColorFilter* stage :
+           static_cast<const ComposeColorFilter*>(base)->GetFilters()) {
+        ApplyColorFilterStages(row, count, stage);
+      }
+      return;
+    default:
+      break;
+  }
   for (size_t i = 0; i < count; i++) {
     row[i] = PMColorSwapRB(filter->FilterColor(PMColorSwapRB(row[i])));
   }
+}
+
+// The callback contract works on destination-order memory words; the
+// stage walk takes the filter as its context.
+void ApplyImageRowFilter(uint32_t* row, size_t count, const void* ctx) {
+  ApplyColorFilterStages(row, count, static_cast<const ColorFilter*>(ctx));
 }
 
 }  // namespace
@@ -901,7 +946,8 @@ PixmapBrush::PixmapBrush(PixmapBrushArgs args)
     // The brush filters every sampled color (BrushH); the kernels filter
     // the materialized row instead. A blend filter is a constant color
     // composited over the row, which the kernels do themselves; any other
-    // filter runs through FilterColor, the brush's own call.
+    // filter runs through the stage walk above, a row kernel per matrix
+    // and gamma stage.
     if (args.draw.color_filter != nullptr) {
       auto* base = As_CFB(args.draw.color_filter);
       if (base->GetType() == ColorFilterType::kBlend) {

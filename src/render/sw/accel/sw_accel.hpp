@@ -216,6 +216,31 @@ struct ColorFilterParams {
   const void* callback_ctx = nullptr;
 };
 
+// A blend color filter over `count` words of a row in place: the filter's
+// color, a PMColor word, composited over every pixel with its blend mode
+// through the full-coverage kernels of FillSolidSpans. The words are
+// ColorType::kRGBA memory (0xAABBGGRR). Returns false (without touching
+// pixels) when the accelerator is unavailable (Validate fuse), in which
+// case the caller runs the filter's scalar call.
+SW_ACCEL_ENTRY_API bool BlendColorFilterRow(uint32_t* words, size_t count,
+                                            uint32_t color_pm, BlendMode mode);
+
+// The matrix color filter's per-pixel math as a row kernel over `count`
+// in-place kRGBA memory words: the unpremultiplication through the
+// reciprocal table, the int16 coefficient dot, the truncating /255, the
+// offset and the clamp, then the premultiplication, byte for byte the
+// filter's scalar call. matrix is the filter's row-major int16 form
+// ([out channel][R, G, B, A, offset]). Same return contract as
+// BlendColorFilterRow.
+SW_ACCEL_ENTRY_API bool ApplyMatrixColorFilterRow(uint32_t* words, size_t count,
+                                                  const int16_t* matrix);
+
+// The same for the sRGB gamma color filters: lut is the filter's shared
+// 256-entry table for the straight color channels, the alpha passes
+// through.
+SW_ACCEL_ENTRY_API bool ApplyGammaColorFilterRow(uint32_t* words, size_t count,
+                                                 const uint8_t* lut);
+
 // Precomputed, POD description of one image draw, built by the software
 // brush from the shader's pixmap, transform and sampling options. The fetch
 // reproduces the legacy PixmapBrush chain bit-exactly (the sampled color and

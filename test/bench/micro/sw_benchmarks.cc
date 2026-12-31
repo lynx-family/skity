@@ -544,6 +544,44 @@ static void BM_SWMorphErodeR15Legacy(benchmark::State& state) {
 BENCHMARK(BM_SWMorphErodeR15Legacy)->Unit(benchmark::kMicrosecond);
 #endif
 
+// An image under a matrix color filter: the filter is a row stage between
+// the fetch and the blend with the accelerator, a per-pixel call without.
+static void DrawImageWithColorFilter(
+    benchmark::State& state,
+    const skity::SoftwareCanvasOptions& canvas_options = {}) {
+  skity::Bitmap bitmap(256, 256, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap, canvas_options);
+  skity::Paint bg;
+  bg.SetColor(skity::Color_WHITE);
+  canvas->DrawPaint(bg);
+  skity::example::basic::draw_canvas(canvas.get());
+  auto image = skity::Image::MakeImage(bitmap.GetPixmap());
+
+  const float matrix[20] = {0.7f,  -0.2f, 0.1f,  0.f,  10.f,  -0.3f, 0.9f,
+                            -0.1f, 0.f,   -20.f, 0.1f, -0.2f, 0.8f,  0.1f,
+                            5.f,   0.f,   0.f,   0.f,  1.f,   0.f};
+  skity::Paint paint;
+  paint.SetColorFilter(skity::ColorFilters::Matrix(matrix));
+  for (auto _ : state) {
+    canvas->DrawImage(image, skity::Rect::MakeXYWH(28, 28, 200, 200),
+                      skity::SamplingOptions{skity::FilterMode::kLinear,
+                                             skity::MipmapMode::kNone},
+                      &paint);
+  }
+}
+
+static void BM_SWImageColorFilter(benchmark::State& state) {
+  DrawImageWithColorFilter(state);
+}
+BENCHMARK(BM_SWImageColorFilter)->Unit(benchmark::kMicrosecond);
+
+#ifdef SKITY_SW_ACCEL
+static void BM_SWImageColorFilterLegacy(benchmark::State& state) {
+  DrawImageWithColorFilter(state, kLegacyCanvas);
+}
+BENCHMARK(BM_SWImageColorFilterLegacy)->Unit(benchmark::kMicrosecond);
+#endif
+
 // Down-scaled linear sampling: the fetch costs per pixel, not per source
 // image, so a half-size destination isolates the scaled-sampling path from
 // the 1:1 blit measured by BM_SWDrawBigImageLinear.

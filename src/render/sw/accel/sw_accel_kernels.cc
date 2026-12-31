@@ -2191,6 +2191,259 @@ void TintShadowRowKernel(uint8_t* HWY_RESTRICT dst, size_t count,
 }
 
 // ---------------------------------------------------------------------------
+// ColorFilter row programs (ColorFilters::Matrix / SRGBGamma): one u32 lane
+// per pixel in PMColor convention, bit-exact with the scalar OnFilterColor
+// chain - the int16 coefficient quantization ((int16_t)(f * 255)), the
+// truncating /255, the clamp order, the UnPreMultiply reciprocal table and
+// the 256-entry gamma tables are all replicated exactly.
+
+// kRGBA memory word (0xAABBGGRR) <-> PMColor (0xAARRGGBB): bytes 0 and 2
+// trade places; G and A stay put.
+template <class D32>
+static inline hn::VFromD<D32> ColorFilterSwapRB(D32 d32, hn::VFromD<D32> w) {
+  const auto keep = hn::Set(d32, uint32_t{0xFF00FF00});
+  const auto rb = hn::AndNot(keep, w);
+  return hn::Or(hn::And(w, keep),
+                hn::Or(hn::ShiftLeft<16>(rb), hn::ShiftRight<16>(rb)));
+}
+
+// c' = (UnPreMultiply::ApplyScale(g_table_[a], c)): the scale multiply and
+// shift stay vectorized; the value-indexed table read itself has no vector
+// form on this repo's targets, so the alpha vector takes a short stack
+// round trip (buffers live in the caller, reused per row).
+template <class D32>
+static inline hn::VFromD<D32> ColorFilterScaleGather(
+    D32 d32, hn::VFromD<D32> alpha, const uint32_t* HWY_RESTRICT scale_table,
+    uint32_t* HWY_RESTRICT alpha_buf, uint32_t* HWY_RESTRICT scale_buf) {
+  const size_t vl = hn::Lanes(d32);
+  hn::StoreU(alpha, d32, alpha_buf);
+  for (size_t k = 0; k < vl; k++) {
+    scale_buf[k] = scale_table[alpha_buf[k]];
+  }
+  return hn::LoadU(d32, scale_buf);
+}
+
+template <class D32>
+static inline hn::VFromD<D32> ColorFilterUnpremul(D32 d32,
+                                                  hn::VFromD<D32> scale,
+                                                  hn::VFromD<D32> channel) {
+  return hn::ShiftRight<24>(
+      hn::Add(hn::Mul(scale, channel), hn::Set(d32, uint32_t{1} << 23)));
+}
+
+// Exact int32 trunc-toward-zero /255 for the matrix filter's bounded sums
+// (|x| <= 255 * 32767 * 4): sign split, then the two-term decomposition
+// x = 65536 * hi + lo with x / 255 = 257 * hi + (hi + lo) / 255 (65536 =
+// 255 * 257 + 1), where (hi + lo) <= 66044 and the i32-range magic
+// (t * 32897) >> 23 is exact over exactly that domain (first failure at
+// t = 66299; the fuse sweeps the whole t domain). All native 32-bit ops,
+// no widening.
+template <class DI>
+static inline hn::VFromD<DI> ColorFilterTruncDiv255(DI di, hn::VFromD<DI> v) {
+  const hn::RebindToUnsigned<DI> du;
+  const auto neg = hn::Lt(v, hn::Zero(di));
+  const auto mag = hn::BitCast(du, hn::Abs(v));
+  const auto hi = hn::ShiftRight<16>(mag);
+  const auto t = hn::Add(hi, hn::And(mag, hn::Set(du, uint32_t{0xffff})));
+  const auto q = hn::BitCast(
+      di, hn::ShiftRight<23>(hn::Mul(t, hn::Set(du, uint32_t{32897}))));
+  const auto total =
+      hn::Add(hn::BitCast(di, hn::Mul(hi, hn::Set(du, uint32_t{257}))), q);
+  return hn::IfThenElse(neg, hn::Sub(hn::Zero(di), total), total);
+}
+
+// MatrixColorFilter::OnFilterColor as a row kernel: unpremul via the
+// reciprocal table, the int16 matrix dot with truncating /255 + offset +
+// clamp per output channel, then re-premultiply. matrix is the filter's
+// row-major [out channel][cR, cG, cB, cA, offset] int16 form.
+void MatrixColorFilterRowKernel(uint32_t* HWY_RESTRICT words, size_t count,
+                                const int16_t* HWY_RESTRICT matrix,
+                                const uint32_t* HWY_RESTRICT scale_table,
+                                int32_t swap_rb) {
+  const hn::ScalableTag<uint32_t> d32;
+  const hn::Rebind<int32_t, decltype(d32)> di;
+  const size_t vl = hn::Lanes(d32);
+  const auto k255 = hn::Set(di, int32_t{255});
+  const auto k0 = hn::Zero(di);
+
+  hn::VFromD<decltype(di)> coef[4][4];
+  hn::VFromD<decltype(di)> offset[4];
+  for (int32_t j = 0; j < 4; j++) {
+    for (int32_t c = 0; c < 4; c++) {
+      coef[j][c] = hn::Set(di, static_cast<int32_t>(matrix[j * 5 + c]));
+    }
+    offset[j] = hn::Set(di, static_cast<int32_t>(matrix[j * 5 + 4]));
+  }
+
+  alignas(64) uint32_t alpha_buf[4 * (HWY_MAX_BYTES / 4)];
+  alignas(64) uint32_t scale_buf[4 * (HWY_MAX_BYTES / 4)];
+
+  // One pixel vector's full math, PMColor convention in and out.
+  auto process = [&](hn::VFromD<decltype(d32)> w,
+                     hn::VFromD<decltype(d32)> scale) SKITY_LAMBDA_ATTR {
+    const auto ur = ColorFilterUnpremul(
+        d32, scale,
+        hn::And(hn::ShiftRight<16>(w), hn::Set(d32, uint32_t{255})));
+    const auto ug = ColorFilterUnpremul(
+        d32, scale, hn::And(hn::ShiftRight<8>(w), hn::Set(d32, uint32_t{255})));
+    const auto ub = ColorFilterUnpremul(
+        d32, scale, hn::And(w, hn::Set(d32, uint32_t{255})));
+    const auto uri = hn::BitCast(di, ur);
+    const auto ugi = hn::BitCast(di, ug);
+    const auto ubi = hn::BitCast(di, ub);
+    const auto ai = hn::BitCast(di, hn::ShiftRight<24>(w));
+    hn::VFromD<decltype(di)> outv[4];
+    for (int32_t j = 0; j < 4; j++) {
+      const auto sum =
+          hn::Add(hn::Add(hn::Mul(uri, coef[j][0]), hn::Mul(ugi, coef[j][1])),
+                  hn::Add(hn::Mul(ubi, coef[j][2]), hn::Mul(ai, coef[j][3])));
+      outv[j] = hn::Min(
+          hn::Max(hn::Add(ColorFilterTruncDiv255(di, sum), offset[j]), k0),
+          k255);
+    }
+    const auto av = hn::BitCast(d32, outv[3]);
+    return hn::Or(
+        hn::ShiftLeft<24>(av),
+        hn::Or(hn::ShiftLeft<16>(RoundMul(hn::BitCast(d32, outv[0]), av)),
+               hn::Or(hn::ShiftLeft<8>(RoundMul(hn::BitCast(d32, outv[1]), av)),
+                      RoundMul(hn::BitCast(d32, outv[2]), av))));
+  };
+
+  size_t i = 0;
+  // Groups of four vectors share one scale gather: the store-to-load
+  // round trip pays its latency once per 4 * vl pixels.
+  for (; i + 4 * vl <= count; i += 4 * vl) {
+    hn::VFromD<decltype(d32)> w[4];
+    hn::VFromD<decltype(d32)> scale[4];
+    for (size_t k = 0; k < 4; k++) {
+      w[k] = hn::LoadU(d32, words + i + k * vl);
+      if (swap_rb != 0) {
+        w[k] = ColorFilterSwapRB(d32, w[k]);
+      }
+      hn::StoreU(hn::ShiftRight<24>(w[k]), d32, alpha_buf + k * vl);
+    }
+    for (size_t k = 0; k < 4 * vl; k++) {
+      scale_buf[k] = scale_table[alpha_buf[k]];
+    }
+    for (size_t k = 0; k < 4; k++) {
+      scale[k] = hn::LoadU(d32, scale_buf + k * vl);
+      auto res = process(w[k], scale[k]);
+      if (swap_rb != 0) {
+        res = ColorFilterSwapRB(d32, res);
+      }
+      hn::StoreU(res, d32, words + i + k * vl);
+    }
+  }
+  for (; i + vl <= count; i += vl) {
+    auto w = hn::LoadU(d32, words + i);
+    if (swap_rb != 0) {
+      w = ColorFilterSwapRB(d32, w);
+    }
+    const auto scale = ColorFilterScaleGather(
+        d32, hn::ShiftRight<24>(w), scale_table, alpha_buf, scale_buf);
+    auto res = process(w, scale);
+    if (swap_rb != 0) {
+      res = ColorFilterSwapRB(d32, res);
+    }
+    hn::StoreU(res, d32, words + i);
+  }
+  // Scalar tail: the OnFilterColor body itself (swizzle included), so the
+  // two forms cross-check on every call.
+  for (; i < count; i++) {
+    const uint32_t src_mem = words[i];
+    const uint32_t src_pm =
+        swap_rb != 0 ? ((src_mem & 0xFF00FF00u) | ((src_mem & 0xFFu) << 16) |
+                        ((src_mem >> 16) & 0xFFu))
+                     : src_mem;
+    const Color src = PMColorToColor(src_pm);
+    const int32_t src_u32[4] = {
+        int32_t(ColorGetR(src)), int32_t(ColorGetG(src)),
+        int32_t(ColorGetB(src)), int32_t(ColorGetA(src))};
+    uint8_t dst_u8[4];
+    for (size_t j = 0; j < 4; ++j) {
+      const int32_t mul_u32 =
+          src_u32[0] * matrix[j * 5] + src_u32[1] * matrix[j * 5 + 1] +
+          src_u32[2] * matrix[j * 5 + 2] + src_u32[3] * matrix[j * 5 + 3];
+      dst_u8[j] = static_cast<uint8_t>(
+          std::clamp(mul_u32 / 255 + matrix[j * 5 + 4], 0, 255));
+    }
+    const uint32_t out_pm = ColorToPMColor(
+        ColorSetARGB(dst_u8[3], dst_u8[0], dst_u8[1], dst_u8[2]));
+    words[i] = swap_rb != 0
+                   ? ((out_pm & 0xFF00FF00u) | ((out_pm & 0xFFu) << 16) |
+                      ((out_pm >> 16) & 0xFFu))
+                   : out_pm;
+  }
+}
+
+// SRGBGammaColorFilter::OnFilterColor as a row kernel: unpremul via the
+// reciprocal table, one 256-entry straight-channel table lookup per RGB
+// (value-indexed like the scale gather, through a stack round trip), alpha
+// passthrough, re-premultiply.
+void GammaColorFilterRowKernel(uint32_t* HWY_RESTRICT words, size_t count,
+                               const uint8_t* HWY_RESTRICT lut,
+                               const uint32_t* HWY_RESTRICT scale_table,
+                               int32_t swap_rb) {
+  const hn::ScalableTag<uint32_t> d32;
+  const size_t vl = hn::Lanes(d32);
+
+  alignas(64) uint32_t chan_buf[3][HWY_MAX_BYTES / 4];
+  alignas(64) uint32_t alpha_buf[HWY_MAX_BYTES / 4];
+  alignas(64) uint32_t scale_buf[HWY_MAX_BYTES / 4];
+  size_t i = 0;
+  for (; i + vl <= count; i += vl) {
+    auto w = hn::LoadU(d32, words + i);
+    if (swap_rb != 0) {
+      w = ColorFilterSwapRB(d32, w);
+    }
+    const auto a = hn::ShiftRight<24>(w);
+    const auto scale =
+        ColorFilterScaleGather(d32, a, scale_table, alpha_buf, scale_buf);
+    const auto ur = ColorFilterUnpremul(
+        d32, scale,
+        hn::And(hn::ShiftRight<16>(w), hn::Set(d32, uint32_t{255})));
+    const auto ug = ColorFilterUnpremul(
+        d32, scale, hn::And(hn::ShiftRight<8>(w), hn::Set(d32, uint32_t{255})));
+    const auto ub = ColorFilterUnpremul(
+        d32, scale, hn::And(w, hn::Set(d32, uint32_t{255})));
+
+    hn::StoreU(ur, d32, chan_buf[0]);
+    hn::StoreU(ug, d32, chan_buf[1]);
+    hn::StoreU(ub, d32, chan_buf[2]);
+    for (size_t k = 0; k < vl; k++) {
+      chan_buf[0][k] = lut[chan_buf[0][k]];
+      chan_buf[1][k] = lut[chan_buf[1][k]];
+      chan_buf[2][k] = lut[chan_buf[2][k]];
+    }
+    const auto lr = RoundMul(hn::LoadU(d32, chan_buf[0]), a);
+    const auto lg = RoundMul(hn::LoadU(d32, chan_buf[1]), a);
+    const auto lb = RoundMul(hn::LoadU(d32, chan_buf[2]), a);
+    auto res =
+        hn::Or(hn::ShiftLeft<24>(a),
+               hn::Or(hn::ShiftLeft<16>(lr), hn::Or(hn::ShiftLeft<8>(lg), lb)));
+    if (swap_rb != 0) {
+      res = ColorFilterSwapRB(d32, res);
+    }
+    hn::StoreU(res, d32, words + i);
+  }
+  for (; i < count; i++) {
+    const uint32_t src_mem = words[i];
+    const uint32_t src_pm =
+        swap_rb != 0 ? ((src_mem & 0xFF00FF00u) | ((src_mem & 0xFFu) << 16) |
+                        ((src_mem >> 16) & 0xFFu))
+                     : src_mem;
+    const Color src = PMColorToColor(src_pm);
+    const uint32_t out_pm =
+        ColorToPMColor(ColorSetARGB(ColorGetA(src), lut[ColorGetR(src)],
+                                    lut[ColorGetG(src)], lut[ColorGetB(src)]));
+    words[i] = swap_rb != 0
+                   ? ((out_pm & 0xFF00FF00u) | ((out_pm & 0xFFu) << 16) |
+                      ((out_pm >> 16) & 0xFFu))
+                   : out_pm;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Morphology (ImageFilters::Erode / Dilate): per-byte-channel clamped-window
 // min (erode) / max (dilate). min/max are idempotent, commutative and
 // associative, so any window decomposition matches the scalar morph<> loop

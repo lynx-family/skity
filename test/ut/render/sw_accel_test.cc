@@ -24,6 +24,7 @@
 #include <skity/text/text_blob.hpp>
 #include <vector>
 
+#include "src/effect/color_filter_base.hpp"
 #include "src/graphic/bitmap_sampler.hpp"
 #include "src/graphic/blend_mode_priv.hpp"
 #include "src/graphic/color_priv.hpp"
@@ -3020,6 +3021,234 @@ TEST(SWAccel, MorphologyCanvasAccelMatchesLegacy) {
   skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
   auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
   DrawMorphologyScene(accel_canvas.get());
+
+  const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
+  const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
+  for (size_t i = 0; i < static_cast<size_t>(kW) * kH; i++) {
+    ASSERT_EQ(lp[i], ap[i])
+        << "pixel " << i << " (x " << (i % kW) << ", y " << (i / kW) << ")"
+        << std::hex << ": legacy " << lp[i] << " accel " << ap[i];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Color filter rows
+// ---------------------------------------------------------------------------
+
+// A row of memory words. The color filters unpremultiply through a table
+// and take any bytes; the blends mix the operands, which is byte-exact
+// only on premul ones (the accelerator's input domain), so the blend row
+// keeps every channel under the alpha.
+std::vector<uint32_t> ColorFilterRow(uint32_t& state, size_t count,
+                                     bool premul_only) {
+  std::vector<uint32_t> row(count);
+  for (auto& w : row) {
+    w = NextRandom(state);
+    if (premul_only || NextRandom(state) % 4 == 0) {
+      const uint32_t a = NextRandom(state) % 256;
+      const auto channel = [&]() {
+        return a == 0 ? 0u : NextRandom(state) % (a + 1);
+      };
+      w = (a << 24) | (channel() << 16) | (channel() << 8) | channel();
+    }
+  }
+  return row;
+}
+
+// The matrix and gamma row kernels against the filters' own scalar call:
+// coefficient sets that stress the int16 quantization, the truncating /255
+// and both clamp directions, rows past the vector and across the tail.
+// Bit-exact. The words are kRGBA memory, the scalar call takes a PMColor.
+TEST(SWAccel, ColorFilterMatrixGammaRowsMatchScalar) {
+  ASSERT_TRUE(skity::sw_accel::Available());
+  constexpr size_t kN = 73;
+  uint32_t state = 0x5d3a81cfu;
+  const std::vector<uint32_t> row = ColorFilterRow(state, kN, false);
+  const auto scalar = [](const skity::ColorFilter& filter, uint32_t word) {
+    return skity::PMColorSwapRB(filter.FilterColor(skity::PMColorSwapRB(word)));
+  };
+
+  const float kMatrices[][20] = {
+      {1.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f,
+       0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f},
+      {0.7f, -0.2f, 0.1f, 0.f,  10.f, -0.3f, 0.9f, -0.1f, 0.f, -20.f,
+       0.1f, -0.2f, 0.8f, 0.1f, 5.f,  0.f,   0.f,  0.f,   1.f, 0.f},
+      {128.4f, 0.f, 0.f,   0.f,   -16000.f, 0.f,  -128.4f, 0.f,  0.f,   16000.f,
+       0.f,    0.f, 64.2f, 64.2f, -8000.f,  0.5f, 0.5f,    0.5f, -1.5f, 127.f},
+  };
+  for (const auto& coefficients : kMatrices) {
+    // Constructed directly: the factory folds the identity to nullptr.
+    const skity::MatrixColorFilter filter(coefficients);
+    SCOPED_TRACE(testing::Message()
+                 << "matrix " << std::hex
+                 << *reinterpret_cast<const uint32_t*>(coefficients));
+    std::vector<uint32_t> actual = row;
+    ASSERT_TRUE(skity::sw_accel::ApplyMatrixColorFilterRow(
+        actual.data(), kN, filter.GetMatrixI16()));
+    for (size_t i = 0; i < kN; i++) {
+      ASSERT_EQ(scalar(filter, row[i]), actual[i])
+          << "matrix filter word " << i << std::hex << " want "
+          << scalar(filter, row[i]) << " actual " << actual[i];
+    }
+  }
+
+  const std::shared_ptr<skity::ColorFilter> gammas[] = {
+      skity::ColorFilters::LinearToSRGBGamma(),
+      skity::ColorFilters::SRGBToLinearGamma()};
+  for (const auto& filter : gammas) {
+    ASSERT_NE(filter, nullptr);
+    const auto* gamma =
+        static_cast<const skity::SRGBGammaColorFilter*>(As_CFB(filter.get()));
+    std::vector<uint32_t> actual = row;
+    ASSERT_TRUE(skity::sw_accel::ApplyGammaColorFilterRow(actual.data(), kN,
+                                                          gamma->GetTable()));
+    for (size_t i = 0; i < kN; i++) {
+      ASSERT_EQ(scalar(*filter, row[i]), actual[i])
+          << "gamma filter word " << i << std::hex << " want "
+          << scalar(*filter, row[i]) << " actual " << actual[i];
+    }
+  }
+}
+
+// The blend stage gives the top-level blend color filter's words (see
+// ImageRowsTakeTheColorFilter): SrcOver through the exact row kernel,
+// PorterDuffBlend itself; every other mode through the solid kernels,
+// whose scalar twin truncates a few coefficient modes, and whose Sqrt for
+// kSoftLight is an approximation.
+TEST(SWAccel, BlendColorFilterRowMatchesScalar) {
+  ASSERT_TRUE(skity::sw_accel::Available());
+  constexpr size_t kN = 73;
+  uint32_t state = 0x5d3a81cfu;
+  const std::vector<uint32_t> row = ColorFilterRow(state, kN, true);
+  // Premul colors, as a blend color filter's word always is: the scalar
+  // PorterDuffBlend adds whole words, so a channel over its alpha would
+  // carry into the next one.
+  for (BlendMode mode : AllBlendModes()) {
+    for (uint32_t color :
+         {0xff204060u, 0x80407030u, 0x01010101u, 0xffffffffu, 0x00000000u}) {
+      SCOPED_TRACE(testing::Message() << "mode " << static_cast<int>(mode)
+                                      << " color " << std::hex << color);
+      std::vector<uint32_t> actual = row;
+      ASSERT_TRUE(
+          skity::sw_accel::BlendColorFilterRow(actual.data(), kN, color, mode));
+      std::vector<uint32_t> expect(kN);
+      for (size_t i = 0; i < kN; i++) {
+        const uint32_t src_pm = skity::PMColorSwapRB(row[i]);
+        expect[i] = skity::PMColorSwapRB(
+            mode == BlendMode::kSrcOver
+                ? skity::PorterDuffBlend(color, src_pm, mode)
+                : skity::sw_accel::CoeffBlendPM(color, src_pm, mode));
+      }
+      ExpectSolidReference(expect, actual, mode, "blend color filter row");
+    }
+  }
+}
+
+// What the entries refuse: nothing is written, and false comes back.
+TEST(SWAccel, ColorFilterRowsRefuseWhatTheyCannotRun) {
+  ASSERT_TRUE(skity::sw_accel::Available());
+  std::vector<uint32_t> row(16, 0x8040c020u);
+  const std::vector<uint32_t> before = row;
+  int16_t matrix[20] = {};
+  uint8_t lut[256] = {};
+
+  EXPECT_FALSE(skity::sw_accel::BlendColorFilterRow(nullptr, 16, 0xff204060u,
+                                                    BlendMode::kSrcOver));
+  EXPECT_FALSE(skity::sw_accel::BlendColorFilterRow(row.data(), 0, 0xff204060u,
+                                                    BlendMode::kSrcOver));
+  EXPECT_FALSE(skity::sw_accel::ApplyMatrixColorFilterRow(nullptr, 16, matrix));
+  EXPECT_FALSE(
+      skity::sw_accel::ApplyMatrixColorFilterRow(row.data(), 16, nullptr));
+  EXPECT_FALSE(
+      skity::sw_accel::ApplyMatrixColorFilterRow(row.data(), 0, matrix));
+  EXPECT_FALSE(skity::sw_accel::ApplyGammaColorFilterRow(nullptr, 16, lut));
+  EXPECT_FALSE(
+      skity::sw_accel::ApplyGammaColorFilterRow(row.data(), 16, nullptr));
+  EXPECT_FALSE(skity::sw_accel::ApplyGammaColorFilterRow(row.data(), 0, lut));
+  ASSERT_EQ(row, before);
+}
+
+void DrawColorFilterScene(skity::Canvas* canvas) {
+  // A texture with every alpha and unrelated channels.
+  skity::Bitmap tex(48, 48, skity::AlphaType::kPremul_AlphaType);
+  uint32_t state = 0x2468ace0u;
+  for (uint32_t y = 0; y < tex.Height(); y++) {
+    for (uint32_t x = 0; x < tex.Width(); x++) {
+      const uint32_t a = NextRandom(state) % 256;
+      const auto channel = [&]() {
+        return static_cast<uint8_t>(a == 0 ? 0 : NextRandom(state) % (a + 1));
+      };
+      const uint8_t r = channel();
+      const uint8_t g = channel();
+      const uint8_t b = channel();
+      tex.SetPixel(x, y, skity::ColorSetARGB(static_cast<uint8_t>(a), r, g, b));
+    }
+  }
+  auto image = skity::Image::MakeImage(tex.GetPixmap());
+  const skity::SamplingOptions linear{skity::FilterMode::kLinear,
+                                      skity::MipmapMode::kNone};
+
+  const float kTint[20] = {0.7f,  -0.2f, 0.1f,  0.f,  10.f,  -0.3f, 0.9f,
+                           -0.1f, 0.f,   -20.f, 0.1f, -0.2f, 0.8f,  0.1f,
+                           5.f,   0.f,   0.f,   0.f,  1.f,   0.f};
+  const float kGray[20] = {0.3f, 0.6f, 0.1f, 0.f,  0.f,  0.3f, 0.6f,
+                           0.1f, 0.f,  0.f,  0.3f, 0.6f, 0.1f, 0.f,
+                           0.f,  0.f,  0.f,  0.f,  1.f,  0.f};
+  const std::shared_ptr<skity::ColorFilter> kFilters[] = {
+      skity::ColorFilters::Matrix(kTint),
+      skity::ColorFilters::LinearToSRGBGamma(),
+      skity::ColorFilters::SRGBToLinearGamma(),
+      skity::ColorFilters::Compose(skity::ColorFilters::Matrix(kGray),
+                                   skity::ColorFilters::LinearToSRGBGamma()),
+      skity::ColorFilters::Compose(
+          skity::ColorFilters::Blend(skity::ColorSetARGB(255, 40, 200, 120),
+                                     skity::BlendMode::kMultiply),
+          skity::ColorFilters::Matrix(kTint)),
+      skity::ColorFilters::Compose(
+          skity::ColorFilters::LinearToSRGBGamma(),
+          skity::ColorFilters::Compose(
+              skity::ColorFilters::Matrix(kGray),
+              skity::ColorFilters::Blend(
+                  skity::ColorSetARGB(128, 255, 255, 255),
+                  skity::BlendMode::kSrcOver))),
+  };
+
+  skity::Paint paint;
+  int32_t slot = 0;
+  for (const auto& filter : kFilters) {
+    ASSERT_NE(filter, nullptr);
+    const float x = 4.f + 60.f * (slot % 3);
+    const float y = 4.f + 60.f * (slot / 3);
+    // Scaled with linear sampling, in place, and as the color filter image
+    // filter (which draws the layer through the same brush).
+    paint.SetColorFilter(filter);
+    canvas->DrawImageRect(image, skity::Rect::MakeWH(48.f, 48.f),
+                          skity::Rect::MakeXYWH(x, y, 56.f, 56.f), linear);
+    canvas->Save();
+    canvas->Translate(x, y);
+    paint.SetImageFilter(skity::ImageFilters::ColorFilter(filter));
+    canvas->DrawImage(image, 0.f, 0.f, linear, &paint);
+    canvas->Restore();
+    paint.SetColorFilter(nullptr);
+    paint.SetImageFilter(nullptr);
+    slot++;
+  }
+}
+
+// Canvas-level A/B: images under matrix, gamma and composed color filters
+// must be pixel-identical with the accelerator on and off.
+TEST(SWAccel, ColorFilterCanvasAccelMatchesLegacy) {
+  constexpr int32_t kW = 184;
+  constexpr int32_t kH = 124;
+
+  skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto legacy_canvas =
+      skity::Canvas::MakeSoftwareCanvas(&legacy, kScalarCanvas);
+  DrawColorFilterScene(legacy_canvas.get());
+
+  skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
+  DrawColorFilterScene(accel_canvas.get());
 
   const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
   const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());

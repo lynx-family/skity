@@ -107,4 +107,8 @@ PMColor ColorToPMColor(Color c) {
                                ColorGetB(c));
 }
 
+const uint32_t* GetUnPreMultiplyScaleTable() {
+  return UnPreMultiply::GetScaleTable();
+}
+
 }  // namespace skity

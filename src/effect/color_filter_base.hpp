@@ -127,6 +127,13 @@ class MatrixColorFilter : public ColorFilterBase {
 
   ColorFilterType GetType() const override { return ColorFilterType::kMatrix; }
 
+#ifdef SKITY_CPU
+  // The CPU OnFilterColor math quantizes to these int16 coefficients
+  // ((int16_t)(f * 255)) and truncates; the SIMD row kernel replicates this
+  // form, not the float matrix. Row-major [out channel][R, G, B, A, offset].
+  const int16_t* GetMatrixI16() const { return &matrix_i16_[0][0]; }
+#endif
+
   bool IsAlphaUnchanged() const override {
     return matrix_[15] == 0.f && matrix_[16] == 0.f && matrix_[17] == 0.f &&
            matrix_[18] == 1.f && matrix_[19] == 0.f;
@@ -152,6 +159,12 @@ class SRGBGammaColorFilter : public ColorFilterBase {
   ColorFilterType GetType() const override { return type_; }
 
   bool IsAlphaUnchanged() const override { return true; }
+
+#ifdef SKITY_CPU
+  // The shared 256-entry straight-channel table OnFilterColor looks up;
+  // the SIMD row kernel gathers from the same bytes.
+  const uint8_t* GetTable() const;
+#endif
 
   std::string_view ProcName() const override;
 
