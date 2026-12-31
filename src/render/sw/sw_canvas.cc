@@ -158,6 +158,29 @@ static bool AtWholePixels(const Rect& r) {
          std::floor(r.Bottom()) == r.Bottom();
 }
 
+// The rectangle under the transform the path pipeline rasterizes with: the
+// total matrix moved by the layer offset (its w row is the identity's, so
+// CurrentTransform() folds nothing in), mapped as Matrix::MapRect maps a
+// scale and translate, so the edges come out at the same values. False
+// under any other transform.
+static bool MapToScanRect(const Rect& rect, const Matrix& ctm,
+                          const Vec2& global_offset, Rect* region) {
+  if (!ctm.OnlyScaleAndTranslate()) {
+    return false;
+  }
+  const Vec2 scale{ctm[0][0], ctm[1][1]};
+  const Vec2 translate{ctm[3][0] - global_offset.x,
+                       ctm[3][1] - global_offset.y};
+  Vec2 p0 = scale * Vec2{rect.Left(), rect.Top()};
+  Vec2 p1 = scale * Vec2{rect.Right(), rect.Bottom()};
+  p0 += translate;
+  p1 += translate;
+  const Vec2 lo = Vec2::Min(p0, p1);
+  const Vec2 hi = Vec2::Max(p0, p1);
+  *region = Rect::MakeLTRB(lo.x, lo.y, hi.x, hi.y);
+  return true;
+}
+
 // A rectangle already in device pixels, with whole-pixel edges, in a solid
 // fill: its scan is one full-coverage span per row, which the solid kernels
 // take as they are. A bounds clip narrows the rows; shaders, filters and
@@ -223,34 +246,53 @@ bool SWCanvas::FillSolidDeviceRect(Rect region, const Paint& paint) {
 // A bounds clip narrows the rows; everything else - strokes, shaders,
 // filters, fractional or tilted edges, clips with coverage - takes the path.
 bool SWCanvas::TryAccelerateSolidRect(const Rect& rect, const Paint& paint) {
-  // The geometry first: it settles most draws either way. A rectangle stays
-  // one with straight edges under a scale and translate.
-  const Matrix ctm = GetTotalMatrix();
-  if (!ctm.OnlyScaleAndTranslate()) {
-    return false;
-  }
-  // The rectangle under the transform the path pipeline rasterizes with:
-  // the total matrix moved by the layer offset (its w row is the identity's,
-  // so CurrentTransform() folds nothing in), mapped as Matrix::MapRect maps
-  // a scale and translate, so the edges come out at the same values.
-  const Vec2 scale{ctm[0][0], ctm[1][1]};
-  const Vec2 translate{ctm[3][0] - global_offset_.x,
-                       ctm[3][1] - global_offset_.y};
-  Vec2 p0 = scale * Vec2{rect.Left(), rect.Top()};
-  Vec2 p1 = scale * Vec2{rect.Right(), rect.Bottom()};
-  p0 += translate;
-  p1 += translate;
-  const Vec2 lo = Vec2::Min(p0, p1);
-  const Vec2 hi = Vec2::Max(p0, p1);
-  Rect region = Rect::MakeLTRB(lo.x, lo.y, hi.x, hi.y);
+  // The geometry first: it settles most draws either way.
+  Rect region;
   // Antialiasing changes nothing at whole pixels. A stroke is not a fill of
   // the rectangle. Anything else takes the path before anything else is
   // looked at.
-  if (!rect.IsFinite() || !AtWholePixels(region) ||
-      paint.GetStyle() != Paint::kFill_Style) {
+  if (!rect.IsFinite() ||
+      !MapToScanRect(rect, GetTotalMatrix(), global_offset_, &region) ||
+      !AtWholePixels(region) || paint.GetStyle() != Paint::kFill_Style) {
     return false;
   }
   return FillSolidDeviceRect(region, paint);
+}
+
+// A path that is nothing but a rectangle with whole-pixel edges under the
+// transform fills one full-coverage span per row. The rows go into the
+// raster as the walk of the rectangle would have given them, and the brush
+// takes them from there: whatever the clip, the shader or the blend, the
+// pixels are the walk's. Every other path, fractional or tilted edges and
+// path effects take the walk.
+bool SWCanvas::TryAccelerateRectPath(const Path& path, const Paint& paint) {
+  // The type first: one look settles every other path. A path effect changes
+  // the geometry before it is rasterized.
+  if (path.GetIsAType() != Path::IsAType::kRect || !AccelEnabled() ||
+      paint.GetPathEffect()) {
+    return false;
+  }
+  // The geometry on the bounds: a rectangle path's bounds are the
+  // rectangle. IsRect confirms it once the rows are worth writing.
+  const Rect bounds = path.GetBounds();
+  Rect region;
+  if (!bounds.IsFinite() ||
+      !MapToScanRect(bounds, GetTotalMatrix(), global_offset_, &region) ||
+      !AtWholePixels(region)) {
+    return false;
+  }
+  Rect rect;
+  if (!path.IsRect(&rect) || rect.Left() != bounds.Left() ||
+      rect.Top() != bounds.Top() || rect.Right() != bounds.Right() ||
+      rect.Bottom() != bounds.Bottom()) {
+    return false;
+  }
+  SWRaster raster;
+  if (!raster.RasterIntRect(region, GetScanClipBounds())) {
+    return false;
+  }
+  DoBrush(raster, paint, false);
+  return true;
 }
 #endif
 
@@ -453,6 +495,12 @@ void SWCanvas::OnDrawPath(const Path& path, const Paint& paint) {
   bool need_stroke = paint.GetStyle() != Paint::kFill_Style;
 
   auto draw_fill = [&]() {
+#ifdef SKITY_SW_ACCEL
+    if (TryAccelerateRectPath(path, paint)) {
+      return;
+    }
+#endif
+
     SWRaster raster;
 
     Path temp;

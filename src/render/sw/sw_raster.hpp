@@ -28,6 +28,12 @@ class SWRaster {
   void SetEvenOdd(bool even_odd) { even_odd_ = even_odd; }
   void RastePath(Path const& path, Matrix const& transform,
                  const Rect& clip_bounds = kCullRect);
+  // What RastePath gives for a rectangle with whole-pixel edges in device
+  // pixels under the identity transform: one full-coverage span per row
+  // inside the clip bounds, and the rectangle as the bounds. False leaves
+  // both alone: the rectangle lies outside the rasterizer's coordinate
+  // range, where the path clips its edges.
+  bool RasterIntRect(const Rect& rect, const Rect& clip_bounds = kCullRect);
 
   std::vector<Span> const& CurrentSpans() const { return spans_; }
 

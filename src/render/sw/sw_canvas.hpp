@@ -247,6 +247,11 @@ class SWCanvas : public Canvas {
   // The same for a rectangle already in device pixels: the caller mapped it.
   // True when the rectangle is drawn, or the clip leaves nothing to draw.
   bool FillSolidDeviceRect(Rect region, const Paint& paint);
+
+  // Draws the fill of a path that is a rectangle with whole-pixel edges
+  // under the transform without walking it. False leaves the draw to the
+  // caller.
+  bool TryAccelerateRectPath(const Path& path, const Paint& paint);
 #endif
 
   Bitmap* bitmap_;

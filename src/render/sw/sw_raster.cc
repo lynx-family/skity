@@ -670,4 +670,33 @@ void SWRaster::RastePath(Path const& path, Matrix const& transform,
   spans_ = coverage_buffer.TakeSpans();
 }
 
+bool SWRaster::RasterIntRect(const Rect& rect, const Rect& clip_bounds) {
+  // RastePath clips the edges to this range. Inside it the walk of the
+  // rectangle is exactly the rows written below; outside it the clipped
+  // edges are the path's to deal with.
+  constexpr float kMaxEdgeCoord = 4095.f;
+  if (!(rect.Left() >= -kMaxEdgeCoord && rect.Top() >= -kMaxEdgeCoord &&
+        rect.Right() <= kMaxEdgeCoord && rect.Bottom() <= kMaxEdgeCoord)) {
+    return false;
+  }
+  bounds_ = Rect::MakeLTRB(std::floor(rect.Left()), std::floor(rect.Top()),
+                           std::ceil(rect.Right()), std::ceil(rect.Bottom()));
+  spans_.clear();
+  // Rows above the scan bounds are dropped on the way into the coverage
+  // buffer, rows below its end are never walked.
+  Rect scan = rect;
+  if (!scan.Intersect(clip_bounds)) {
+    return true;
+  }
+  const int32_t left = static_cast<int32_t>(std::floor(scan.Left()));
+  const int32_t top = static_cast<int32_t>(std::floor(scan.Top()));
+  const int32_t right = static_cast<int32_t>(std::ceil(scan.Right()));
+  const int32_t bottom = static_cast<int32_t>(std::ceil(scan.Bottom()));
+  spans_.reserve(static_cast<size_t>(std::max(0, bottom - top)));
+  for (int32_t y = top; y < bottom; y++) {
+    spans_.push_back(Span{left, y, right - left, 255});
+  }
+  return true;
+}
+
 }  // namespace skity
