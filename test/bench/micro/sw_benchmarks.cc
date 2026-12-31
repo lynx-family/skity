@@ -582,6 +582,37 @@ static void BM_SWImageColorFilterLegacy(benchmark::State& state) {
 BENCHMARK(BM_SWImageColorFilterLegacy)->Unit(benchmark::kMicrosecond);
 #endif
 
+// A square through an outer blur mask filter: the layer is blurred, then
+// the style pass clears whatever the square covers.
+static void DrawRectWithOuterBlur(
+    benchmark::State& state,
+    const skity::SoftwareCanvasOptions& canvas_options = {}) {
+  skity::Bitmap bitmap(256, 256, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap, canvas_options);
+  skity::Paint bg;
+  bg.SetColor(skity::Color_WHITE);
+  canvas->DrawPaint(bg);
+  skity::Paint paint;
+  paint.SetColor(skity::ColorSetARGB(255, 200, 40, 80));
+  paint.SetMaskFilter(
+      skity::MaskFilter::MakeBlur(skity::BlurStyle::kOuter, 8.f));
+  for (auto _ : state) {
+    canvas->DrawRect(skity::Rect::MakeXYWH(28, 28, 200, 200), paint);
+  }
+}
+
+static void BM_SWDrawRectWithOuterBlur(benchmark::State& state) {
+  DrawRectWithOuterBlur(state);
+}
+BENCHMARK(BM_SWDrawRectWithOuterBlur)->Unit(benchmark::kMicrosecond);
+
+#ifdef SKITY_SW_ACCEL
+static void BM_SWDrawRectWithOuterBlurLegacy(benchmark::State& state) {
+  DrawRectWithOuterBlur(state, kLegacyCanvas);
+}
+BENCHMARK(BM_SWDrawRectWithOuterBlurLegacy)->Unit(benchmark::kMicrosecond);
+#endif
+
 // Down-scaled linear sampling: the fetch costs per pixel, not per source
 // image, so a half-size destination isolates the scaled-sampling path from
 // the 1:1 blit measured by BM_SWDrawBigImageLinear.

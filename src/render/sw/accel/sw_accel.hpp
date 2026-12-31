@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <skity/effect/mask_filter.hpp>
 #include <skity/graphic/blend_mode.hpp>
 #include <skity/graphic/tile_mode.hpp>
 #include <skity/macros.hpp>
@@ -240,6 +241,22 @@ SW_ACCEL_ENTRY_API bool ApplyMatrixColorFilterRow(uint32_t* words, size_t count,
 // through.
 SW_ACCEL_ENTRY_API bool ApplyGammaColorFilterRow(uint32_t* words, size_t count,
                                                  const uint8_t* lut);
+
+// The pass of a blur mask filter after the blur, for the solid, outer and
+// inner styles: the blurred image (`blurred`, 4-byte pixels, in place)
+// against the raw layer it was blurred from (`raw`, 4-byte pixels, read
+// only; both images width x height with their row strides). A solid style
+// keeps the raw color wherever the raw layer has alpha; an outer style
+// clears wherever the raw alpha is at least the blurred alpha; an inner
+// style scales the blurred color by both alphas and clears the rest.
+// Bit-exact with the scalar per-pixel loops the filter keeps as its
+// fallback. The normal style has no such pass. Same return contract as
+// BlendColorFilterRow, and false for the normal style.
+SW_ACCEL_ENTRY_API bool MaskFilterStyleRows(const uint8_t* raw,
+                                            size_t raw_row_bytes,
+                                            uint8_t* blurred, size_t row_bytes,
+                                            int32_t width, int32_t height,
+                                            BlurStyle style);
 
 // Precomputed, POD description of one image draw, built by the software
 // brush from the shader's pixmap, transform and sampling options. The fetch

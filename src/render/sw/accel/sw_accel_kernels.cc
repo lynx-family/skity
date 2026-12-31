@@ -2748,6 +2748,96 @@ void MorphVerticalKernel(const uint8_t* src, size_t src_row_bytes, uint8_t* dst,
 }
 
 // ---------------------------------------------------------------------------
+// Mask filter styles (BlurStyle::kSolid / kOuter / kInner): the pass after
+// the blur, in place over the blurred words with the raw layer's words as
+// the mask. Per byte channel, bit-exact with the scalar per-pixel loops:
+//   kSolid: a pixel the raw layer covers takes the raw layer's word.
+//   kOuter: a pixel the raw layer covers at least as strongly as the blur
+//           is cleared.
+//   kInner: a pixel the raw layer covers keeps (blurred * scale) >> 8 in
+//           every channel, scale the table's entry for the pair of alphas
+//           (the scalar loop's float expression, evaluated once); a pixel
+//           the raw layer does not cover is cleared.
+// The styles go by bytes, so the channel order does not matter.
+
+void MaskStyleKernel(const uint8_t* HWY_RESTRICT raw, size_t raw_row_bytes,
+                     uint8_t* HWY_RESTRICT blurred, size_t row_bytes,
+                     int32_t width, int32_t height, int32_t style,
+                     const uint8_t* HWY_RESTRICT inner_scale) {
+  const hn::ScalableTag<uint32_t> d32;
+  const size_t vl = hn::Lanes(d32);
+  const auto zero = hn::Zero(d32);
+  const auto packed = hn::Set(d32, uint32_t{0xFF00FF});
+  // The scale lookups of one vector go through the stack: no target in this
+  // repo gathers by lane index.
+  alignas(64) uint32_t index_buf[HWY_MAX_BYTES / 4];
+  alignas(64) uint32_t scale_buf[HWY_MAX_BYTES / 4];
+
+  for (int32_t y = 0; y < height; y++) {
+    const uint32_t* raw32 = reinterpret_cast<const uint32_t*>(
+        raw + static_cast<size_t>(y) * raw_row_bytes);
+    uint32_t* blurred32 = reinterpret_cast<uint32_t*>(
+        blurred + static_cast<size_t>(y) * row_bytes);
+    const size_t count = static_cast<size_t>(width);
+    size_t i = 0;
+    for (; i + vl <= count; i += vl) {
+      const auto raw_word = hn::LoadU(d32, raw32 + i);
+      const auto blurred_word = hn::LoadU(d32, blurred32 + i);
+      const auto raw_a = hn::ShiftRight<24>(raw_word);
+      const auto blurred_a = hn::ShiftRight<24>(blurred_word);
+      hn::VFromD<decltype(d32)> res;
+      if (style == static_cast<int32_t>(BlurStyle::kSolid)) {
+        res = hn::IfThenElse(hn::Eq(raw_a, zero), blurred_word, raw_word);
+      } else if (style == static_cast<int32_t>(BlurStyle::kOuter)) {
+        const auto covered =
+            hn::And(hn::Ne(raw_a, zero), hn::Ge(raw_a, blurred_a));
+        res = hn::IfThenZeroElse(covered, blurred_word);
+      } else {
+        // inner_scale[raw_a * 256 + blurred_a]
+        hn::StoreU(hn::Add(hn::ShiftLeft<8>(raw_a), blurred_a), d32, index_buf);
+        for (size_t k = 0; k < vl; k++) {
+          scale_buf[k] = inner_scale[index_buf[k]];
+        }
+        const auto scale = hn::LoadU(d32, scale_buf);
+        // AlphaMulQ's packed form on the word: (channel * scale) >> 8.
+        const auto rb =
+            hn::ShiftRight<8>(hn::Mul(hn::And(blurred_word, packed), scale));
+        const auto ag =
+            hn::Mul(hn::And(hn::ShiftRight<8>(blurred_word), packed), scale);
+        res = hn::And(rb, packed);
+        res = hn::Or(res, hn::AndNot(packed, ag));
+        res = hn::IfThenZeroElse(hn::Eq(raw_a, zero), res);
+      }
+      hn::StoreU(res, d32, blurred32 + i);
+    }
+    for (; i < count; i++) {
+      const uint32_t raw_word = raw32[i];
+      const uint32_t blurred_word = blurred32[i];
+      const uint32_t raw_a = raw_word >> 24;
+      const uint32_t blurred_a = blurred_word >> 24;
+      uint32_t res = blurred_word;
+      if (style == static_cast<int32_t>(BlurStyle::kSolid)) {
+        if (raw_a > 0) {
+          res = raw_word;
+        }
+      } else if (style == static_cast<int32_t>(BlurStyle::kOuter)) {
+        if (raw_a > 0 && raw_a >= blurred_a) {
+          res = 0;
+        }
+      } else if (raw_a > 0) {
+        const uint32_t scale = inner_scale[raw_a * 256 + blurred_a];
+        const uint32_t rb = ((blurred_word & 0xFF00FFu) * scale) >> 8;
+        const uint32_t ag = ((blurred_word >> 8) & 0xFF00FFu) * scale;
+        res = (rb & 0xFF00FFu) | (ag & ~0xFF00FFu);
+      } else {
+        res = 0;
+      }
+      blurred32[i] = res;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Separable StackBlur kernels (4 bytes per pixel, bit-exact with SWStackBlur)
 // ---------------------------------------------------------------------------
 

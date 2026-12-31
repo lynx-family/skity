@@ -13,6 +13,7 @@
 #include <hwy/foreach_target.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -113,6 +114,7 @@ HWY_EXPORT(MorphHorizontalKernel);
 HWY_EXPORT(MorphVerticalKernel);
 HWY_EXPORT(MatrixColorFilterRowKernel);
 HWY_EXPORT(GammaColorFilterRowKernel);
+HWY_EXPORT(MaskStyleKernel);
 
 namespace {
 
@@ -874,6 +876,7 @@ bool ValidateStackBlur();
 bool ValidateShadowTint();
 bool ValidateMorphology();
 bool ValidateColorFilterProgram();
+bool ValidateMaskStyles();
 
 void ValidateOnce() {
   // Same deterministic pattern shape as the unit tests: rows longer than a
@@ -1070,7 +1073,7 @@ void ValidateOnce() {
   if (!ValidateGradients() || !ValidateImages() || !ValidateMasks() ||
       !ValidateGradientModes() || !ValidateStackBlur() ||
       !ValidateShadowTint() || !ValidateMorphology() ||
-      !ValidateColorFilterProgram()) {
+      !ValidateColorFilterProgram() || !ValidateMaskStyles()) {
     return;
   }
   g_available = true;
@@ -1702,6 +1705,86 @@ bool ValidateColorFilterProgram() {
       if (out[i] != want) {
         return false;
       }
+    }
+  }
+  return true;
+}
+
+// The inner style's scale for every pair of the raw and the blurred alpha:
+// the scalar loop computes (1.f / 255.f) * raw * blurred in float and
+// truncates it to the argument of AlphaMulQ; the table holds that result,
+// evaluated once with the same expression.
+const uint8_t* InnerMaskScaleTable() {
+  static const std::array<uint8_t, 256 * 256> table = [] {
+    std::array<uint8_t, 256 * 256> scales{};
+    constexpr float kFactor = 1.f / 255.f;
+    for (uint32_t raw = 0; raw < 256; raw++) {
+      for (uint32_t blurred = 0; blurred < 256; blurred++) {
+        scales[raw * 256 + blurred] =
+            static_cast<uint8_t>(kFactor * raw * blurred);
+      }
+    }
+    return scales;
+  }();
+  return table.data();
+}
+
+// The style kernel against the scalar loops it stands in for, on a small
+// plane whose raw and blurred alphas both walk the byte range with steps
+// that share no factor.
+bool ValidateMaskStyles() {
+  constexpr int32_t kW = 73;
+  constexpr int32_t kH = 9;
+  std::vector<uint8_t> raw(kW * kH * 4);
+  std::vector<uint8_t> blurred(kW * kH * 4);
+  for (int32_t y = 0; y < kH; y++) {
+    for (int32_t x = 0; x < kW; x++) {
+      const size_t i = (static_cast<size_t>(y) * kW + x) * 4;
+      raw[i + 3] = static_cast<uint8_t>((x * 7 + y * 31) & 0xff);
+      blurred[i + 3] = static_cast<uint8_t>((x * 13 + y * 5) & 0xff);
+      for (int32_t c = 0; c < 3; c++) {
+        raw[i + c] = static_cast<uint8_t>(raw[i + 3] * (c + 1) / 3);
+        blurred[i + c] = static_cast<uint8_t>(blurred[i + 3] * (c + 1) / 3);
+      }
+    }
+  }
+  const uint8_t* inner_scale = InnerMaskScaleTable();
+  std::vector<uint8_t> expect(blurred.size());
+  std::vector<uint8_t> actual(blurred.size());
+  for (BlurStyle style :
+       {BlurStyle::kSolid, BlurStyle::kOuter, BlurStyle::kInner}) {
+    for (size_t i = 0; i < blurred.size(); i += 4) {
+      const uint32_t raw_word = raw[i] | (raw[i + 1] << 8) |
+                                (raw[i + 2] << 16) |
+                                (static_cast<uint32_t>(raw[i + 3]) << 24);
+      const uint32_t blurred_word =
+          blurred[i] | (blurred[i + 1] << 8) | (blurred[i + 2] << 16) |
+          (static_cast<uint32_t>(blurred[i + 3]) << 24);
+      uint32_t res = blurred_word;
+      if (style == BlurStyle::kSolid) {
+        if (raw[i + 3] > 0) {
+          res = raw_word;
+        }
+      } else if (style == BlurStyle::kOuter) {
+        if (raw[i + 3] > 0 && raw[i + 3] >= blurred[i + 3]) {
+          res = 0;
+        }
+      } else if (raw[i + 3] > 0) {
+        // AlphaMulQ on the Color word is the same per channel as on the
+        // memory word.
+        res = AlphaMulQ(blurred_word,
+                        inner_scale[raw[i + 3] * 256 + blurred[i + 3]]);
+      } else {
+        res = 0;
+      }
+      memcpy(&expect[i], &res, 4);
+    }
+    actual = blurred;
+    HWY_DYNAMIC_DISPATCH(MaskStyleKernel)
+    (raw.data(), kW * 4, actual.data(), kW * 4, kW, kH,
+     static_cast<int32_t>(style), inner_scale);
+    if (expect != actual) {
+      return false;
     }
   }
   return true;
@@ -2638,6 +2721,24 @@ bool ApplyGammaColorFilterRow(uint32_t* words, size_t count,
   }
   HWY_DYNAMIC_DISPATCH(GammaColorFilterRowKernel)
   (words, count, lut, GetUnPreMultiplyScaleTable(), 1);
+  return true;
+}
+
+bool MaskFilterStyleRows(const uint8_t* raw, size_t raw_row_bytes,
+                         uint8_t* blurred, size_t row_bytes, int32_t width,
+                         int32_t height, BlurStyle style) {
+  // Same contract as FillSolidSpans: the caller checked the canvas'
+  // accelerator setting.
+  if (!Available() || raw == nullptr || blurred == nullptr || width <= 0 ||
+      height <= 0 || raw_row_bytes < static_cast<size_t>(width) * 4 ||
+      row_bytes < static_cast<size_t>(width) * 4 ||
+      (style != BlurStyle::kSolid && style != BlurStyle::kOuter &&
+       style != BlurStyle::kInner)) {
+    return false;
+  }
+  HWY_DYNAMIC_DISPATCH(MaskStyleKernel)
+  (raw, raw_row_bytes, blurred, row_bytes, width, height,
+   static_cast<int32_t>(style), InnerMaskScaleTable());
   return true;
 }
 
