@@ -461,6 +461,37 @@ static void BM_SWStackBlurLegacy(benchmark::State& state) {
 BENCHMARK(BM_SWStackBlurLegacy)->Unit(benchmark::kMicrosecond);
 #endif
 
+// A shape with a drop shadow: the layer is blurred, tinted into the shadow
+// color and composited twice per draw.
+static void DrawPathWithDropShadow(
+    benchmark::State& state,
+    const skity::SoftwareCanvasOptions& canvas_options = {}) {
+  skity::Bitmap bitmap(440, 340, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap, canvas_options);
+  skity::Paint paint;
+  paint.SetAntiAlias(true);
+  paint.SetColor(skity::ColorSetARGB(255, 40, 90, 200));
+  paint.SetImageFilter(skity::ImageFilters::DropShadow(
+      4.f, 6.f, 8.f, 8.f, skity::ColorSetARGB(160, 20, 40, 60), nullptr));
+  skity::Path path;
+  path.AddRect(skity::Rect::MakeXYWH(20.f, 20.f, 400.f, 300.f));
+  for (auto _ : state) {
+    canvas->DrawPath(path, paint);
+  }
+}
+
+static void BM_SWDrawPathWithDropShadow(benchmark::State& state) {
+  DrawPathWithDropShadow(state);
+}
+BENCHMARK(BM_SWDrawPathWithDropShadow)->Unit(benchmark::kMicrosecond);
+
+#ifdef SKITY_SW_ACCEL
+static void BM_SWDrawPathWithDropShadowLegacy(benchmark::State& state) {
+  DrawPathWithDropShadow(state, kLegacyCanvas);
+}
+BENCHMARK(BM_SWDrawPathWithDropShadowLegacy)->Unit(benchmark::kMicrosecond);
+#endif
+
 // Down-scaled linear sampling: the fetch costs per pixel, not per source
 // image, so a half-size destination isolates the scaled-sampling path from
 // the 1:1 blit measured by BM_SWDrawBigImageLinear.

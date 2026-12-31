@@ -2160,6 +2160,35 @@ void ApplyMaskRunKernel(uint8_t* HWY_RESTRICT dst_row,
   }
 }
 
+// The tint pass of the drop shadow, in place over the blurred words: the
+// top byte (the fourth, the alpha) is the coverage; the new word is the
+// shadow color with the scaled alpha spliced into the top byte, or
+// exactly 0 when the scaled alpha is 0, as the scalar loop's
+// ColorSetA / Color_TRANSPARENT pair writes it.
+void TintShadowRowKernel(uint8_t* HWY_RESTRICT dst, size_t count,
+                         uint32_t rgb_word, uint32_t color_a) {
+  const hn::ScalableTag<uint32_t> d32;
+  const size_t vl = hn::Lanes(d32);
+  uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
+  const auto base = hn::Set(d32, rgb_word);
+  const auto shadow_a = hn::Set(d32, color_a);
+  const auto zero = hn::Set(d32, uint32_t{0});
+  size_t i = 0;
+  for (; i + vl <= count; i += vl) {
+    const auto coverage = hn::ShiftRight<24>(hn::LoadU(d32, dst32 + i));
+    const auto alpha = RoundMul(coverage, shadow_a);
+    hn::StoreU(hn::IfThenZeroElse(hn::Eq(alpha, zero),
+                                  hn::Or(base, hn::ShiftLeft<24>(alpha))),
+               d32, dst32 + i);
+  }
+  for (; i < count; i++) {
+    const auto coverage = static_cast<uint8_t>(dst32[i] >> 24);
+    const uint32_t alpha = static_cast<uint32_t>(
+        MulDiv255Round(coverage, static_cast<uint8_t>(color_a)));
+    dst32[i] = alpha ? (rgb_word | (alpha << 24)) : 0u;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Separable StackBlur kernels (4 bytes per pixel, bit-exact with SWStackBlur)
 // ---------------------------------------------------------------------------

@@ -2631,6 +2631,172 @@ TEST(SWAccel, TextCanvasAccelMatchesLegacyInEveryMode) {
 }
 
 // ---------------------------------------------------------------------------
+// Drop-shadow tint
+// ---------------------------------------------------------------------------
+
+// The drop-shadow tint pass, one pixel: the coverage is the word's fourth
+// byte, the new alpha is MulDiv255Round(coverage, the shadow alpha), the
+// color channels are the shadow color's and a zero alpha writes zero.
+uint32_t TintedShadowRef(uint32_t blurred, uint32_t shadow) {
+  const auto coverage = static_cast<uint8_t>(blurred >> 24);
+  const auto alpha =
+      static_cast<uint8_t>(skity::MulDiv255Round(coverage, ColorGetA(shadow)));
+  return alpha ? skity::PMColorSwapRB(skity::ColorSetA(shadow, alpha)) : 0u;
+}
+
+// Every coverage meets every shadow alpha: a row holds the coverages
+// 0..255 under random color bytes, and each shadow alpha tints a copy.
+TEST(SWAccel, DropShadowTintCoversEveryCoverageAndAlpha) {
+  ASSERT_TRUE(skity::sw_accel::Available());
+  constexpr int32_t kCoverages = 256;
+  constexpr size_t kRowBytes = kCoverages * 4;
+  uint32_t state = 0x160f53b1u;
+  std::vector<uint32_t> blurred(kCoverages);
+  for (int32_t coverage = 0; coverage < kCoverages; coverage++) {
+    blurred[coverage] = (static_cast<uint32_t>(coverage) << 24) |
+                        (NextRandom(state) & 0xffffffu);
+  }
+  for (uint32_t alpha = 0; alpha < 256; alpha++) {
+    const uint32_t shadow = skity::ColorSetARGB(
+        alpha, NextRandom(state) & 0xffu, NextRandom(state) & 0xffu,
+        NextRandom(state) & 0xffu);
+    SCOPED_TRACE(testing::Message() << "shadow " << std::hex << shadow
+                                    << std::dec << " alpha " << alpha);
+    std::vector<uint32_t> row = blurred;
+    ASSERT_TRUE(
+        skity::sw_accel::TintShadowRows(reinterpret_cast<uint8_t*>(row.data()),
+                                        kRowBytes, kCoverages, 1, shadow));
+    for (int32_t coverage = 0; coverage < kCoverages; coverage++) {
+      ASSERT_EQ(row[coverage], TintedShadowRef(blurred[coverage], shadow))
+          << "coverage " << coverage;
+    }
+  }
+}
+
+// Whole rows of random blurred words, longer than a vector and across
+// the tail, with several shadows; and the same through padded rows.
+TEST(SWAccel, DropShadowTintMatchesScalarChain) {
+  ASSERT_TRUE(skity::sw_accel::Available());
+  constexpr int32_t kW = 73;
+  constexpr int32_t kH = 9;
+  constexpr size_t kPadding = 8;
+  constexpr uint8_t kUntouched = 0xa5;
+  uint32_t state = 0x160f53b1u;
+  for (uint32_t color :
+       {0xff204060u, 0x8070a0d0u, 0x01ffffffu, 0x00abcdefu, 0xff000000u}) {
+    SCOPED_TRACE(testing::Message() << "color " << std::hex << color);
+    const size_t row_bytes = kW * 4 + kPadding;
+    std::vector<uint8_t> plane(row_bytes * kH, kUntouched);
+    for (int32_t y = 0; y < kH; y++) {
+      for (int32_t x = 0; x < kW; x++) {
+        uint32_t px = RandomColor(state);
+        // The tint reads the alpha byte only, so any word stands in for
+        // a blurred one; a zero one now and then hits the zero write.
+        if (NextRandom(state) % 16 == 0) {
+          px &= 0x00ffffffu;
+        }
+        memcpy(&plane[y * row_bytes + x * 4], &px, 4);
+      }
+    }
+    const std::vector<uint8_t> before = plane;
+    ASSERT_TRUE(skity::sw_accel::TintShadowRows(plane.data(), row_bytes, kW, kH,
+                                                color));
+    for (int32_t y = 0; y < kH; y++) {
+      // The padding is not a pixel: nothing writes it.
+      for (size_t i = kW * 4; i < row_bytes; i++) {
+        ASSERT_EQ(plane[y * row_bytes + i], kUntouched)
+            << "padding byte " << i << " of row " << y;
+      }
+      for (int32_t x = 0; x < kW; x++) {
+        uint32_t got = 0;
+        uint32_t was = 0;
+        memcpy(&got, &plane[y * row_bytes + x * 4], 4);
+        memcpy(&was, &before[y * row_bytes + x * 4], 4);
+        ASSERT_EQ(got, TintedShadowRef(was, color))
+            << "pixel " << y * kW + x << " (x " << x << ", y " << y << ")";
+      }
+    }
+  }
+}
+
+// What the entry refuses: nothing is written, and false comes back.
+TEST(SWAccel, DropShadowTintEntryRefusesWhatItCannotRun) {
+  ASSERT_TRUE(skity::sw_accel::Available());
+  constexpr int32_t kW = 16;
+  constexpr int32_t kH = 2;
+  constexpr size_t kRowBytes = kW * 4;
+  std::vector<uint8_t> plane(kRowBytes * kH, 0x5a);
+
+  EXPECT_FALSE(
+      skity::sw_accel::TintShadowRows(nullptr, kRowBytes, kW, kH, 0xff204060u));
+  EXPECT_FALSE(skity::sw_accel::TintShadowRows(plane.data(), kRowBytes, 0, kH,
+                                               0xff204060u));
+  EXPECT_FALSE(skity::sw_accel::TintShadowRows(plane.data(), kRowBytes, kW, 0,
+                                               0xff204060u));
+  EXPECT_FALSE(skity::sw_accel::TintShadowRows(plane.data(), kRowBytes - 4, kW,
+                                               kH, 0xff204060u));
+  for (uint8_t b : plane) {
+    ASSERT_EQ(b, 0x5a);
+  }
+}
+
+void DrawDropShadowScene(skity::Canvas* canvas) {
+  skity::Paint paint;
+  paint.SetAntiAlias(true);
+  paint.SetColor(skity::ColorSetARGB(255, 30, 90, 200));
+  skity::Path path;
+  path.AddRect(skity::Rect::MakeXYWH(12.f, 12.f, 60.f, 40.f));
+  path.AddCircle(58.f, 42.f, 22.f);
+  // A shadow per style of offset and blur: down and right, up and tight,
+  // a fully and a barely opaque color.
+  const struct {
+    float dx;
+    float dy;
+    float sigma_x;
+    float sigma_y;
+    skity::Color color;
+  } kShadows[] = {
+      {6.f, -5.f, 4.f, 4.f, skity::ColorSetARGB(160, 20, 40, 60)},
+      {-4.f, 3.f, 1.5f, 6.f, skity::ColorSetARGB(255, 0, 0, 0)},
+      {0.f, 0.f, 0.f, 0.f, skity::ColorSetARGB(1, 255, 255, 255)},
+  };
+  for (const auto& shadow : kShadows) {
+    paint.SetImageFilter(
+        skity::ImageFilters::DropShadow(shadow.dx, shadow.dy, shadow.sigma_x,
+                                        shadow.sigma_y, shadow.color, nullptr));
+    canvas->DrawPath(path, paint);
+  }
+  // The content pass on top exercises the unfiltered DrawImage composite
+  // over the freshly tinted shadow.
+  paint.SetImageFilter(nullptr);
+  canvas->DrawPath(path, paint);
+}
+
+// Canvas-level A/B: the drop shadow with the accelerator on and off must
+// be pixel-identical, blur and tint both.
+TEST(SWAccel, DropShadowCanvasAccelMatchesLegacy) {
+  constexpr int32_t kW = 96;
+  constexpr int32_t kH = 72;
+
+  skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto legacy_canvas =
+      skity::Canvas::MakeSoftwareCanvas(&legacy, kScalarCanvas);
+  DrawDropShadowScene(legacy_canvas.get());
+
+  skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
+  DrawDropShadowScene(accel_canvas.get());
+
+  const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
+  const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
+  for (size_t i = 0; i < static_cast<size_t>(kW) * kH; i++) {
+    ASSERT_EQ(lp[i], ap[i])
+        << "pixel " << i << " (x " << (i % kW) << ", y " << (i / kW) << ")"
+        << std::hex << ": legacy " << lp[i] << " accel " << ap[i];
+  }
+}
+
+// ---------------------------------------------------------------------------
 // StackBlur kernels
 // ---------------------------------------------------------------------------
 

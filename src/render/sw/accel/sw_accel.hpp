@@ -335,6 +335,24 @@ SW_ACCEL_ENTRY_API bool StackBlurVertical(uint8_t* dst, size_t row_bytes,
                                           int32_t radius, int32_t x_begin,
                                           int32_t x_end);
 
+// The tint pass of the drop shadow, in place over the blurred
+// 4-byte-per-pixel image: a pixel's fourth byte (the alpha) is its
+// coverage, its new alpha is MulDiv255Round(coverage, the alpha of
+// shadow_color) and its color channels become shadow_color's, straight
+// (not premultiplied); a pixel whose new alpha is 0 becomes exactly 0.
+// Only the fourth byte is read, so [R, G, B, A] and [B, G, R, A] words
+// both serve. shadow_color is a Color word (0xAARRGGBB, straight).
+// Bit-exact with the scalar per-pixel loop the filter keeps as its
+// fallback.
+//
+// Like FillSolidSpans, the caller must have the accelerator enabled on
+// its canvas. Returns false (without touching pixels) when the arguments
+// are invalid or the accelerator is unavailable (Validate fuse), in which
+// case the caller runs its scalar loop.
+SW_ACCEL_ENTRY_API bool TintShadowRows(uint8_t* dst_base, size_t row_bytes,
+                                       int32_t width, int32_t height,
+                                       uint32_t shadow_color);
+
 }  // namespace sw_accel
 }  // namespace skity
 

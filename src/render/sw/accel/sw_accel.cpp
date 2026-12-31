@@ -107,6 +107,7 @@ HWY_EXPORT(MaskRunSrcOverKernel);
 HWY_EXPORT(ApplyMaskRunKernel);
 HWY_EXPORT(StackBlurHorizontalKernel);
 HWY_EXPORT(StackBlurVerticalKernel);
+HWY_EXPORT(TintShadowRowKernel);
 
 namespace {
 
@@ -865,6 +866,7 @@ bool g_available = false;
 bool ValidateGradients();
 bool ValidateGradientModes();
 bool ValidateStackBlur();
+bool ValidateShadowTint();
 
 void ValidateOnce() {
   // Same deterministic pattern shape as the unit tests: rows longer than a
@@ -1059,7 +1061,8 @@ void ValidateOnce() {
   // stage's `return false` keeps g_available false, so the renderer falls
   // back to the scalar path for the whole process.
   if (!ValidateGradients() || !ValidateImages() || !ValidateMasks() ||
-      !ValidateGradientModes() || !ValidateStackBlur()) {
+      !ValidateGradientModes() || !ValidateStackBlur() ||
+      !ValidateShadowTint()) {
     return;
   }
   g_available = true;
@@ -1447,6 +1450,41 @@ bool ValidateStackBlur() {
     vert(dst, kRowBytes, kH, radius, mul, shr, 3, 19);
     if (!check(radius, before, before, false, 3, 19)) {
       return false;
+    }
+  }
+  return true;
+}
+
+// The drop-shadow tint kernel against the scalar chain it stands in for:
+// blurred words with every coverage edge, shadow alphas that hit the
+// zeroing branch and the pass-through, a row past the vector and across
+// the tail.
+bool ValidateShadowTint() {
+  constexpr size_t kN = 73;
+  uint32_t blurred[kN];
+  for (size_t i = 0; i < kN; i++) {
+    blurred[i] = ColorToPMColor(static_cast<uint32_t>(i * 2654435761u));
+  }
+  static const uint8_t kEdges[] = {0, 1, 64, 128, 254, 255};
+  for (size_t e = 0; e < sizeof(kEdges); e++) {
+    blurred[e] =
+        (blurred[e] & 0x00ffffffu) | (static_cast<uint32_t>(kEdges[e]) << 24);
+  }
+  for (uint32_t color : {0xff204060u, 0x8070a0d0u, 0x01ffffffu, 0x00abcdefu}) {
+    uint32_t row[kN];
+    memcpy(row, blurred, sizeof(row));
+    HWY_DYNAMIC_DISPATCH(TintShadowRowKernel)
+    (reinterpret_cast<uint8_t*>(row), kN, PMColorSwapRB(color) & 0x00ffffffu,
+     ColorGetA(color));
+    for (size_t i = 0; i < kN; i++) {
+      const auto coverage = static_cast<uint8_t>(blurred[i] >> 24);
+      const auto alpha =
+          static_cast<uint8_t>(MulDiv255Round(coverage, ColorGetA(color)));
+      const uint32_t expect =
+          alpha ? PMColorSwapRB(ColorSetA(color, alpha)) : 0u;
+      if (row[i] != expect) {
+        return false;
+      }
     }
   }
   return true;
@@ -2240,6 +2278,28 @@ bool StackBlurVertical(uint8_t* dst, size_t row_bytes, int32_t width,
   (dst, row_bytes, height, radius,
    static_cast<uint32_t>(StackBlurMulSum(radius)), StackBlurShrSum(radius), x0,
    x1);
+  return true;
+}
+
+bool TintShadowRows(uint8_t* dst_base, size_t row_bytes, int32_t width,
+                    int32_t height, uint32_t shadow_color) {
+  // Same contract as FillSolidSpans: the caller checked the canvas'
+  // accelerator setting.
+  if (!Available()) {
+    return false;
+  }
+  if (dst_base == nullptr || width <= 0 || height <= 0 ||
+      row_bytes < static_cast<size_t>(width) * 4) {
+    return false;
+  }
+  const uint32_t color_a = ColorGetA(shadow_color);
+  // The color word's channels in memory order, without the alpha.
+  const uint32_t rgb_word = PMColorSwapRB(shadow_color) & 0x00ffffffu;
+  for (int32_t y = 0; y < height; y++) {
+    HWY_DYNAMIC_DISPATCH(TintShadowRowKernel)
+    (dst_base + static_cast<size_t>(y) * row_bytes, static_cast<size_t>(width),
+     rgb_word, color_a);
+  }
   return true;
 }
 

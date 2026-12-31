@@ -26,6 +26,10 @@
 #include "src/base/fixed_types.hpp"
 #include "src/graphic/color_priv.hpp"
 #include "src/render/sw/sw_stack_blur.hpp"
+
+#ifdef SKITY_SW_ACCEL
+#include "src/render/sw/accel/sw_accel.hpp"
+#endif
 #endif
 
 namespace skity {
@@ -340,12 +344,28 @@ void DropShadowImageFilter::OnFilter(Canvas* canvas, Bitmap& bitmap,
                                             ColorType::kRGBA, target);
   const Color color =
       Color4fToColor(ColorSpace::Convert(color_space_, color_, target));
-  for (size_t y = 0; y < bitmap.Height(); ++y) {
-    for (size_t x = 0; x < bitmap.Width(); ++x) {
-      auto coverage = ColorGetA(filtered_bitmap.GetPixel(x, y));
-      auto alpha = MulDiv255Round(coverage, ColorGetA(color));
-      filtered_bitmap.SetPixel(
-          x, y, alpha ? ColorSetA(color, alpha) : Color_TRANSPARENT);
+  // Over 4-byte pixels the tint pass takes the SIMD kernel; the per-pixel
+  // loop is its fallback and gives the same bytes. The blurred bytes keep
+  // the layout of the source, and the alpha is the fourth byte in both of
+  // the 4-byte types.
+  bool tinted = false;
+#ifdef SKITY_SW_ACCEL
+  if (ctx.accel_enabled && (bitmap.GetColorType() == ColorType::kRGBA ||
+                            bitmap.GetColorType() == ColorType::kBGRA)) {
+    tinted = sw_accel::TintShadowRows(
+        filtered_bitmap.GetPixelAddr(), filtered_bitmap.RowBytes(),
+        static_cast<int32_t>(filtered_bitmap.Width()),
+        static_cast<int32_t>(filtered_bitmap.Height()), color);
+  }
+#endif
+  if (!tinted) {
+    for (size_t y = 0; y < bitmap.Height(); ++y) {
+      for (size_t x = 0; x < bitmap.Width(); ++x) {
+        auto coverage = ColorGetA(filtered_bitmap.GetPixel(x, y));
+        auto alpha = MulDiv255Round(coverage, ColorGetA(color));
+        filtered_bitmap.SetPixel(
+            x, y, alpha ? ColorSetA(color, alpha) : Color_TRANSPARENT);
+      }
     }
   }
 
