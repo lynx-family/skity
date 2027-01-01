@@ -153,6 +153,51 @@ TEST_F(FontManagerFontConfigTest, EnumeratesFamiliesAndStyles) {
   EXPECT_EQ(style_names.size(), 3u);
 }
 
+TEST_F(FontManagerFontConfigTest, CachesFamilyHitsAndMissesPerManager) {
+  auto present = manager_->MatchFamily("Source Sans Pro");
+  auto absent = manager_->MatchFamily("Harness Missing");
+  ASSERT_GT(present->Count(), 0);
+  ASSERT_EQ(absent->Count(), 0);
+  EXPECT_EQ(manager_->MatchFamily("Source Sans Pro"), present);
+  EXPECT_EQ(manager_->MatchFamily("Harness Missing"), absent);
+
+  auto empty =
+      MakeFontManagerFontConfig(WriteConfig("empty.conf", false).c_str());
+  ASSERT_NE(empty, nullptr);
+  EXPECT_EQ(empty->MatchFamily("Source Sans Pro")->Count(), 0);
+
+  std::weak_ptr<FontStyleSet> missing = absent;
+  absent.reset();
+  EXPECT_FALSE(missing.expired());
+  for (int i = 0; i < 64; ++i) {
+    manager_->MatchFamily(("Missing " + std::to_string(i)).c_str());
+  }
+  EXPECT_TRUE(missing.expired());
+  EXPECT_NE(manager_->MatchFamily("Source Sans Pro"), present);
+  EXPECT_NE(present->CreateTypeface(0), nullptr);
+}
+
+TEST_F(FontManagerFontConfigTest, RetriesIncompleteFamilyAfterFileReturns) {
+  const auto bold = root_ / "fonts" / "SourceSansPro-Bold.ttf";
+  const auto hidden = root_ / "hidden.ttf";
+  std::filesystem::rename(bold, hidden);
+  EXPECT_EQ(manager_->MatchFamily("Source Sans Pro")->Count(), 2);
+  std::filesystem::rename(hidden, bold);
+  EXPECT_EQ(manager_->MatchFamily("Source Sans Pro")->Count(), 3);
+}
+
+TEST_F(FontManagerFontConfigTest, CachedStylesKeepDefaultAndVariantsDistinct) {
+  ASSERT_NE(manager_->GetDefaultTypeface(FontStyle()), nullptr);
+  EXPECT_EQ(manager_->MatchFamilyStyle("", FontStyle()), nullptr);
+  for (const auto& style :
+       {FontStyle::Normal(), FontStyle::Bold(), FontStyle::Italic()}) {
+    auto face = manager_->MatchFamilyStyle("Source Sans Pro", style);
+    ASSERT_NE(face, nullptr);
+    EXPECT_EQ(face->GetFontStyle(), style);
+    EXPECT_EQ(manager_->MatchFamilyStyle("Source Sans Pro", style), face);
+  }
+}
+
 TEST_F(FontManagerFontConfigTest, FamilyAndStyleIndicesAreBounded) {
   EXPECT_TRUE(manager_->GetFamilyName(-1).empty());
   EXPECT_TRUE(manager_->GetFamilyName(manager_->CountFamilies()).empty());
